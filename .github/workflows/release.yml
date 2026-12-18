@@ -1,0 +1,161 @@
+name: Release Verdict CLI
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: verdict-darwin-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset: verdict-darwin-x86_64
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            asset: verdict-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: verdict-linux-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release CLI
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage asset
+        run: |
+          mkdir -p dist
+          cp target/${{ matrix.target }}/release/verdict dist/${{ matrix.asset }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt and latest.json
+        working-directory: dist
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          sha256sum verdict-* > SHA256SUMS.txt
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, datetime
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          sha = os.environ["SHA"][:7]
+          assets = {}
+          for p in sorted(pathlib.Path(".").glob("verdict-*")):
+              h = hashlib.sha256(p.read_bytes()).hexdigest()
+              assets[p.name] = {
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{p.name}",
+                  "sha256": h,
+              }
+          manifest = {
+              "version": tag.lstrip("v"),
+              "tag": tag,
+              "git_sha": sha,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "assets": assets,
+          }
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
+
+  homebrew:
+    needs: release
+    runs-on: ubuntu-latest
+    env:
+      HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+      TAG: ${{ github.ref_name }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/checkout@v4
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        with:
+          repository: verdict-build/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Update Formula/verdict.rb
+        if: env.HOMEBREW_TAP_TOKEN != ''
+        run: |
+          python3 - <<'PY'
+          import hashlib, os, pathlib
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          repo = os.environ["REPO"]
+          base = f"https://github.com/{repo}/releases/download/{tag}"
+          sha = lambda name: hashlib.sha256(pathlib.Path("dist", name).read_bytes()).hexdigest()
+          formula = f'''class Verdict < Formula
+            desc "Verifiable <1% noise bare-metal A/B benchmarking CLI"
+            homepage "https://verdict.build"
+            version "{ver}"
+            license "MIT"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "{base}/verdict-darwin-arm64"
+                sha256 "{sha("verdict-darwin-arm64")}"
+              else
+                url "{base}/verdict-darwin-x86_64"
+                sha256 "{sha("verdict-darwin-x86_64")}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "{base}/verdict-linux-arm64"
+                sha256 "{sha("verdict-linux-arm64")}"
+              else
+                url "{base}/verdict-linux-x86_64"
+                sha256 "{sha("verdict-linux-x86_64")}"
+              end
+            end
+
+            def install
+              bin.install Dir["verdict-*"].first => "verdict"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/verdict --version")
+            end
+          end
+          '''
+          out = pathlib.Path("tap/Formula/verdict.rb")
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(formula)
+          PY
+          cd tap
+          git config user.name "verdict-bot"
+          git config user.email "bot@verdict.build"
+          git add Formula/verdict.rb
+          git diff --cached --quiet || (git commit -m "chore(formula): bump verdict to ${TAG}" && git push)

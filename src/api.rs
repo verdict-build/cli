@@ -1,0 +1,104 @@
+//! HTTPS/HTTP API client for the Verdict CLI.
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+#[derive(Clone, Debug)]
+pub struct ApiClient {
+    pub base_url: String,
+    pub bearer_token: Option<String>,
+}
+
+impl ApiClient {
+    pub fn new(base_url: &str, bearer_token: Option<String>) -> Self {
+        let trimmed = base_url.trim().trim_end_matches('/');
+        let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            format!("https://{trimmed}")
+        };
+        Self {
+            base_url: normalized,
+            bearer_token,
+        }
+    }
+
+    fn agent(&self) -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
+            .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+    }
+
+    fn build_request(&self, agent: &ureq::Agent, method: &str, path: &str) -> ureq::Request {
+        let url = format!("{}{}", self.base_url, path);
+        let mut req = agent.request(method, &url);
+        if let Some(tok) = &self.bearer_token {
+            req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        req
+    }
+
+    fn handle_error(err: ureq::Error) -> String {
+        match err {
+            ureq::Error::Status(401, _) => {
+                "Not signed in or session expired. Run `verdict login`.".into()
+            }
+            ureq::Error::Status(code, resp) => {
+                let body = resp.into_string().unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+                    && let Some(msg) = v.get("error").and_then(|e| e.as_str())
+                {
+                    if let Some(req_id) = v.get("request_id").and_then(|r| r.as_str()) {
+                        return format!("{msg} (ref: {req_id})");
+                    }
+                    return msg.to_string();
+                }
+                format!("Request failed (HTTP {code}). Please try again.")
+            }
+            ureq::Error::Transport(t) => {
+                format!("Could not reach Verdict API: {t}")
+            }
+        }
+    }
+
+    pub fn get_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
+        let agent = self.agent();
+        let resp = self
+            .build_request(&agent, "GET", path)
+            .set("Accept", "application/json")
+            .call()
+            .map_err(Self::handle_error)?;
+        resp.into_json()
+            .map_err(|e| format!("Invalid response from server: {e}"))
+    }
+
+    pub fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+    ) -> Result<Resp, String> {
+        let agent = self.agent();
+        let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let resp = self
+            .build_request(&agent, "POST", path)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_bytes(&payload)
+            .map_err(Self::handle_error)?;
+        resp.into_json()
+            .map_err(|e| format!("Invalid response from server: {e}"))
+    }
+
+    pub fn put_bytes(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        let agent = self.agent();
+        let _ = self
+            .build_request(&agent, "PUT", path)
+            .set("Content-Type", "application/octet-stream")
+            .send_bytes(body)
+            .map_err(Self::handle_error)?;
+        Ok(())
+    }
+}
