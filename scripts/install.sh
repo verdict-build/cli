@@ -2,66 +2,115 @@
 # Verdict CLI installer (SHA-256 verified, installs to ~/.local/bin/verdict)
 set -eu
 
-REPO="${VERDICT_RELEASE_REPO:-verdict-build/cli}"
-INSTALL_DIR="${VERDICT_INSTALL_DIR:-$HOME/.local/bin}"
-VERSION="${VERDICT_VERSION:-latest}"
+download_file() {
+  url="$1"
+  dest="$2"
+  if command -v curl >/dev/null 2>&1; then
+    if ! curl -fsSL "$url" -o "$dest"; then
+      return 1
+    fi
+  elif command -v wget >/dev/null 2>&1; then
+    if ! wget -qO "$dest" "$url"; then
+      return 1
+    fi
+  else
+    echo "Error: either curl or wget is required to install Verdict." >&2
+    exit 1
+  fi
+}
 
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m)"
+main() {
+  REPO="${VERDICT_RELEASE_REPO:-verdict-build/cli}"
+  INSTALL_DIR="${VERDICT_INSTALL_DIR:-$HOME/.local/bin}"
+  VERSION="${VERDICT_VERSION:-latest}"
 
-case "$OS" in
-  darwin) OS="darwin" ;;
-  linux)  OS="linux" ;;
-  *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
-esac
+  # Expand leading ~ so VERDICT_INSTALL_DIR='~/bin' installs into $HOME/bin instead of ./~/bin
+  case "$INSTALL_DIR" in
+    "~") INSTALL_DIR="$HOME" ;;
+    "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#~/}" ;;
+  esac
 
-case "$ARCH" in
-  arm64|aarch64) ARCH="arm64" ;;
-  x86_64|amd64)  ARCH="x86_64" ;;
-  *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
-esac
+  OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  ARCH="$(uname -m)"
 
-ASSET="verdict-${OS}-${ARCH}"
+  case "$OS" in
+    darwin) OS="darwin" ;;
+    linux)  OS="linux" ;;
+    mingw*|msys*|cygwin*)
+      echo "Native Windows is not supported directly. Please install Verdict inside WSL2 (Linux)." >&2
+      exit 1
+      ;;
+    *) echo "Unsupported OS: $OS" >&2; exit 1 ;;
+  esac
 
-if [ "$VERSION" = "latest" ]; then
-  BASE_URL="https://github.com/${REPO}/releases/latest/download"
-else
-  BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-fi
+  case "$ARCH" in
+    arm64|aarch64) ARCH="arm64" ;;
+    x86_64|amd64)  ARCH="x86_64" ;;
+    *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+  esac
 
-TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+  ASSET="verdict-${OS}-${ARCH}"
 
-echo "Downloading ${ASSET}..."
-curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}"
-curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt"
+  if [ "$VERSION" = "latest" ]; then
+    BASE_URL="https://github.com/${REPO}/releases/latest/download"
+  else
+    case "$VERSION" in
+      v*) TAG="$VERSION" ;;
+      *)  TAG="v${VERSION}" ;;
+    esac
+    BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+  fi
 
-EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) || $2 == ("./" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-if [ -z "$EXPECTED" ]; then
-  echo "Checksum for ${ASSET} not found in SHA256SUMS.txt" >&2
-  exit 1
-fi
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
 
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
-else
-  echo "Neither sha256sum nor shasum found; cannot verify download." >&2
-  exit 1
-fi
+  echo "Downloading ${ASSET}..."
+  if ! download_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"; then
+    echo "Error: release asset ${ASSET} (${VERSION}) not found at ${BASE_URL}." >&2
+    exit 1
+  fi
+  if ! download_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"; then
+    echo "Error: SHA256SUMS.txt not found for release ${VERSION}." >&2
+    exit 1
+  fi
 
-if [ "$ACTUAL" != "$EXPECTED" ]; then
-  echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}" >&2
-  exit 1
-fi
+  EXPECTED="$(awk -v f="$ASSET" '$2 == f || $2 == ("*" f) || $2 == ("./" f) { print tolower($1); exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+  if [ -z "$EXPECTED" ]; then
+    echo "Checksum for ${ASSET} not found in SHA256SUMS.txt" >&2
+    exit 1
+  fi
 
-mkdir -p "$INSTALL_DIR"
-chmod +x "${TMP_DIR}/${ASSET}"
-mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/verdict"
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "${TMP_DIR}/${ASSET}" | awk '{print tolower($1)}')"
+  else
+    echo "Neither sha256sum nor shasum found; cannot verify download." >&2
+    exit 1
+  fi
 
-echo "Installed $("${INSTALL_DIR}/verdict" --version) to ${INSTALL_DIR}/verdict"
-case ":$PATH:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) echo "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
-esac
+  if [ "$ACTUAL" != "$EXPECTED" ]; then
+    echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}" >&2
+    exit 1
+  fi
+
+  mkdir -p "$INSTALL_DIR"
+  chmod +x "${TMP_DIR}/${ASSET}"
+  mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/verdict"
+
+  echo "Installed $("${INSTALL_DIR}/verdict" --version) to ${INSTALL_DIR}/verdict"
+  case ":$PATH:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *)
+      PROFILE="$HOME/.zshrc"
+      case "${SHELL:-}" in
+        *bash*) PROFILE="$HOME/.bashrc" ;;
+      esac
+      echo "Add ${INSTALL_DIR} to your PATH permanently:"
+      echo "  echo 'export PATH=\"${INSTALL_DIR}:\$PATH\"' >> ${PROFILE} && export PATH=\"${INSTALL_DIR}:\$PATH\""
+      ;;
+  esac
+  echo "Next: run \`verdict login\` to sign in."
+}
+
+main "$@"

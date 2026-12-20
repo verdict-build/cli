@@ -1,6 +1,6 @@
 # Verdict CLI
 
-Verifiable `<1%` noise bare-metal A/B benchmarking from your terminal, CI, or coding agent.
+Bare-metal benchmarks for humans and agents (`<1%` typical noise, `$0.0025 / physical core-minute`).
 
 ## Install
 
@@ -19,16 +19,13 @@ brew install verdict-build/tap/verdict
 ```bash
 verdict login
 verdict init
-verdict diff --share level1
+verdict bench main . --rounds 10
 ```
 
 ## Agent Skills & MCP
 
 ```bash
-# Install `verdict-benchmark/SKILL.md` into ~/.agents/skills/ and ~/.claude/skills/
 verdict skill install
-
-# Run authenticated stdio MCP server (tools + SEP-2640 skill://verdict-benchmark/SKILL.md)
 verdict mcp
 ```
 

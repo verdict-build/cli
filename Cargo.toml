@@ -1,9 +1,9 @@
 [package]
 name = "verdict-cli"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
-description = "Verifiable <1% noise bare-metal A/B benchmarking CLI"
+description = "Bare-metal benchmarks for humans and agents"
 homepage = "https://verdict.build"
 repository = "https://github.com/verdict-build/cli"
 
@@ -13,6 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "=4.5.47", features = ["derive", "env"] }
+clap_complete = "4.5"
+clap_mangen = "0.2"
+ctrlc = "3.4"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.10.9"

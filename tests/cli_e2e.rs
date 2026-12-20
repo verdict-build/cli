@@ -1,6 +1,6 @@
 //! Standalone end-to-end tests for the `verdict` CLI (zero private backend crate dependencies):
 //! - `verdict init` + `.verdict/config.toml`
-//! - `verdict diff --json --share level0` client-side secret/junk deny-list & bundle upload
+//! - `verdict bench --json --share level0` client-side secret/junk deny-list & bundle upload
 //! - `verdict balance` human & JSON output
 //! - `verdict mcp` authenticated stdio JSON-RPC 2.0 bridge
 
@@ -153,6 +153,8 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     // Uncommitted optimization + denied secrets/junk that MUST NOT leave the client!
     fs::write(repo.join("bench.sh"), "sleep 0.01\n").unwrap();
     fs::write(repo.join(".env"), "SECRET=NEVER_UPLOAD\n").unwrap();
+    fs::write(repo.join(".npmrc"), "//registry.npmjs.org/:_authToken=secret\n").unwrap();
+    fs::write(repo.join("service-account-prod.json"), "{}\n").unwrap();
     fs::write(repo.join("private.pem"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
     fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
     fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
@@ -160,36 +162,180 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let (api_addr, uploaded_bytes) = spawn_mock_api();
     let bin = env!("CARGO_BIN_EXE_verdict");
 
-    // 1. `verdict init`
+    // 1. `verdict init` creates `.verdict/verdict.toml` (vanilla default), and `verdict config` works from subdirs!
     let st = Command::new(bin)
         .current_dir(&repo)
         .args(["init", "--base", "main", "--build", "true", "--bench", "sh bench.sh"])
         .status()
         .unwrap();
     assert!(st.success());
-    assert!(repo.join(".verdict/config.toml").exists());
+    assert!(repo.join(".verdict/verdict.toml").exists());
+    assert!(!repo.join("verdict.toml").exists());
 
-    // 2. `verdict diff --json --share level0` (default API bundle upload, zero extra flags)
+    // Verify `.config/` directory auto-detection in a separate temp repo
+    let cfg_repo = tmp.join("dotconfig-repo");
+    fs::create_dir_all(cfg_repo.join(".config")).unwrap();
+    assert!(
+        Command::new(bin)
+            .current_dir(&cfg_repo)
+            .args(["config", "set", "cores", "2"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(cfg_repo.join(".config/verdict.toml").exists());
+
+    assert!(
+        Command::new(bin)
+            .current_dir(&repo)
+            .args(["config", "set", "cores", "4"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let subdir = repo.join("nested/sub");
+    fs::create_dir_all(&subdir).unwrap();
+    let get_cores = Command::new(bin)
+        .current_dir(&subdir)
+        .args(["config", "get", "cores"])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&get_cores.stdout).trim(), "4");
+    assert!(
+        Command::new(bin)
+            .current_dir(&repo)
+            .args(["config", "unset", "cores"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 2a. `verdict bench main . --json --profile runtime,symbols --share runtime` (explicit `.` working tree, blocks secrets!)
     let out = Command::new(bin)
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
-        .args(["diff", "--json", "--share", "level0"])
+        .args([
+            "bench",
+            "main",
+            ".",
+            "--json",
+            "--profile",
+            "runtime,symbols",
+            "--share",
+            "runtime",
+        ])
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "verdict diff failed: {}",
+        "verdict bench main . failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["job"]["status"], "succeeded");
-    assert_eq!(parsed["bundle"]["skipped_denied"], 3);
+    assert_eq!(parsed["status"], "succeeded");
+    assert_eq!(parsed["bundle"]["skipped_denied"], 5);
     assert!(uploaded_bytes.load(Ordering::SeqCst) > 0);
     assert_eq!(
         parsed["share"]["share_url"].as_str().unwrap(),
         "https://verdict.build/s/s_mocktok"
     );
+
+    // 2a-bis. Omitting explicit CANDIDATE must fail cleanly (zero implicit guessing!)
+    let out_missing = Command::new(bin)
+        .current_dir(&repo)
+        .env("VERDICT_API_URL", format!("http://{api_addr}"))
+        .env("VERDICT_TOKEN", "vrd_test_token")
+        .args(["bench", "main"])
+        .output()
+        .unwrap();
+    assert!(!out_missing.status.success());
+
+    // 2b. `verdict bench main opt --json` (branch vs branch!)
+    run_git(&["checkout", "-b", "opt"]);
+    run_git(&["add", "bench.sh"]);
+    run_git(&["commit", "-m", "faster"]);
+    run_git(&["checkout", "main"]);
+    let out2 = Command::new(bin)
+        .current_dir(&repo)
+        .env("VERDICT_API_URL", format!("http://{api_addr}"))
+        .env("VERDICT_TOKEN", "vrd_test_token")
+        .args(["bench", "main", "opt", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out2.status.success(),
+        "verdict bench main opt failed: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    let parsed2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(
+        parsed2["report_url"].as_str().unwrap(),
+        "https://verdict.build/r/verdict-myrepo-abc123"
+    );
+
+    // 2b-bis. Native git worktree support (`verdict bench main ../wt-agent --json`)
+    let wt_dir = tmp.join("wt-agent");
+    run_git(&["worktree", "add", "-b", "agent-wt", wt_dir.to_str().unwrap(), "main"]);
+    fs::write(wt_dir.join("bench.sh"), "sleep 0.005\n").unwrap(); // uncommitted edit inside worktree!
+    let out_wt = Command::new(bin)
+        .current_dir(&repo)
+        .env("VERDICT_API_URL", format!("http://{api_addr}"))
+        .env("VERDICT_TOKEN", "vrd_test_token")
+        .args(["bench", "main", "../wt-agent", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_wt.status.success(),
+        "verdict bench main ../wt-agent failed: {}",
+        String::from_utf8_lossy(&out_wt.stderr)
+    );
+    let parsed_wt: Value = serde_json::from_slice(&out_wt.stdout).unwrap();
+    assert_eq!(parsed_wt["status"], "succeeded");
+
+    // 2b-ter. `--local` / `--dry-run` runs completely offline without API token or upload!
+    let out_local = Command::new(bin)
+        .current_dir(&repo)
+        .args(["bench", "main", "opt", "--local", "--rounds", "2", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out_local.status.success(),
+        "verdict bench --local failed: {}",
+        String::from_utf8_lossy(&out_local.stderr)
+    );
+    let parsed_local: Value = serde_json::from_slice(&out_local.stdout).unwrap();
+    assert_eq!(parsed_local["local"], true);
+    assert_eq!(parsed_local["status"], "succeeded");
+    assert!(parsed_local["comparison"].is_object());
+    assert!(
+        parsed_local["baseline"]["median_ms"]
+            .as_f64()
+            .unwrap()
+            > 0.0
+    );
+
+    // 2c. `verdict bench main opt opt2 --json` (multi-candidate bake-off + >16 limit rejection!)
+    run_git(&["checkout", "-b", "opt2"]);
+    fs::write(repo.join("bench.sh"), "sleep 0.02\n").unwrap();
+    run_git(&["add", "bench.sh"]);
+    run_git(&["commit", "-m", "opt2"]);
+    run_git(&["checkout", "main"]);
+    let out3 = Command::new(bin)
+        .current_dir(&repo)
+        .env("VERDICT_API_URL", format!("http://{api_addr}"))
+        .env("VERDICT_TOKEN", "vrd_test_token")
+        .args(["bench", "main", "opt", "opt2", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        out3.status.success(),
+        "verdict bench main opt opt2 failed: {}",
+        String::from_utf8_lossy(&out3.stderr)
+    );
+    let parsed3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(parsed3["baseline"], "main");
+    assert_eq!(parsed3["results"].as_array().unwrap().len(), 2);
 
     // 3. `verdict balance` human output
     let bal_out = Command::new(bin)
@@ -256,6 +402,12 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
             json!({"jsonrpc":"2.0","id":7,"method":"skills/get","params":{"uri":"skill://does-not-exist/SKILL.md"}})
         )
         .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verdict_status","arguments":{"job_id":"../../v1/me"}}})
+        )
+        .unwrap();
     }
     let mcp_out = mcp.wait_with_output().unwrap();
     assert!(mcp_out.status.success());
@@ -263,7 +415,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         .unwrap()
         .lines()
         .collect();
-    assert_eq!(lines.len(), 7);
+    assert_eq!(lines.len(), 8);
 
     let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
@@ -275,8 +427,8 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
 
     let bal_resp: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(
-        bal_resp["result"]["structuredContent"]["available_microusd"].as_i64(),
-        Some(48_750)
+        bal_resp["result"]["structuredContent"]["available_usd"].as_f64(),
+        Some(0.0488)
     );
 
     // Verify SEP-2640 skills/list + skills/get + resources/read digest & byte-length match!
@@ -309,6 +461,16 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
 
     let unknown_resp: Value = serde_json::from_str(lines[6]).unwrap();
     assert_eq!(unknown_resp["error"]["code"], -32602);
+
+    // Path-traversal run_id MUST be rejected client-side as an MCP isError tool result!
+    let trav_resp: Value = serde_json::from_str(lines[7]).unwrap();
+    assert_eq!(trav_resp["result"]["isError"], true);
+    assert!(
+        trav_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Invalid `run_id`")
+    );
 
     // 5. `verdict skill install --project` writes both `.agents/skills/` and `.claude/skills/`!
     let sk_st = Command::new(bin)

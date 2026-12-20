@@ -41,7 +41,15 @@ impl ApiClient {
         req
     }
 
-    fn handle_error(err: ureq::Error) -> String {
+    fn host_only(&self) -> &str {
+        self.base_url
+            .strip_prefix("https://")
+            .or_else(|| self.base_url.strip_prefix("http://"))
+            .and_then(|s| s.split('/').next())
+            .unwrap_or(&self.base_url)
+    }
+
+    fn handle_error(&self, err: ureq::Error) -> String {
         match err {
             ureq::Error::Status(401, _) => {
                 "Not signed in or session expired. Run `verdict login`.".into()
@@ -59,8 +67,25 @@ impl ApiClient {
                 format!("Request failed (HTTP {code}). Please try again.")
             }
             ureq::Error::Transport(t) => {
-                format!("Could not reach Verdict API: {t}")
+                let host = self.host_only();
+                let lower = t.to_string().to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    format!(
+                        "Could not reach Verdict ({host}): request timed out. Check your network and try again."
+                    )
+                } else {
+                    format!(
+                        "Could not reach Verdict ({host}). Check your network and try again."
+                    )
+                }
             }
+        }
+    }
+
+    fn is_transient_error(err: &ureq::Error) -> bool {
+        match err {
+            ureq::Error::Status(code, _) => matches!(code, 429 | 502 | 503 | 504),
+            ureq::Error::Transport(_) => true,
         }
     }
 
@@ -70,9 +95,37 @@ impl ApiClient {
             .build_request(&agent, "GET", path)
             .set("Accept", "application/json")
             .call()
-            .map_err(Self::handle_error)?;
+            .map_err(|e| self.handle_error(e))?;
         resp.into_json()
             .map_err(|e| format!("Invalid response from server: {e}"))
+    }
+
+    /// GET JSON with automatic backoff retries on transient network / 502 / 503 / 504 errors.
+    pub fn get_json_with_retry<Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        max_retries: usize,
+    ) -> Result<Resp, String> {
+        let agent = self.agent();
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .build_request(&agent, "GET", path)
+                .set("Accept", "application/json")
+                .call()
+            {
+                Ok(resp) => {
+                    return resp
+                        .into_json()
+                        .map_err(|e| format!("Invalid response from server: {e}"));
+                }
+                Err(e) if attempt < max_retries && Self::is_transient_error(&e) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(500 * (attempt as u64)));
+                }
+                Err(e) => return Err(self.handle_error(e)),
+            }
+        }
     }
 
     pub fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -87,18 +140,42 @@ impl ApiClient {
             .set("Content-Type", "application/json")
             .set("Accept", "application/json")
             .send_bytes(&payload)
-            .map_err(Self::handle_error)?;
+            .map_err(|e| self.handle_error(e))?;
         resp.into_json()
             .map_err(|e| format!("Invalid response from server: {e}"))
     }
 
     pub fn put_bytes(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout(Duration::from_secs(300))
+            .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
+            .build();
+        let mut attempt = 0usize;
+        loop {
+            match self
+                .build_request(&agent, "PUT", path)
+                .set("Content-Type", "application/octet-stream")
+                .send_bytes(body)
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < 2 && Self::is_transient_error(&e) => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(750 * (attempt as u64)));
+                }
+                Err(e) => return Err(self.handle_error(e)),
+            }
+        }
+    }
+
+    pub fn delete_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
         let agent = self.agent();
-        let _ = self
-            .build_request(&agent, "PUT", path)
-            .set("Content-Type", "application/octet-stream")
-            .send_bytes(body)
-            .map_err(Self::handle_error)?;
-        Ok(())
+        let resp = self
+            .build_request(&agent, "DELETE", path)
+            .set("Accept", "application/json")
+            .call()
+            .map_err(|e| self.handle_error(e))?;
+        resp.into_json()
+            .map_err(|e| format!("Invalid response from server: {e}"))
     }
 }

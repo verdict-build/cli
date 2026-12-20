@@ -28,13 +28,17 @@ pub struct InstallMeta {
 }
 
 impl InstallMeta {
-    pub fn path() -> PathBuf {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-        PathBuf::from(home).join(".config/verdict/install.toml")
+    pub fn path() -> Option<PathBuf> {
+        let home = std::env::var("HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())?;
+        Some(PathBuf::from(home).join(".config/verdict/install.toml"))
     }
 
     pub fn load() -> Self {
-        let p = Self::path();
+        let Some(p) = Self::path() else {
+            return Self::default();
+        };
         fs::read_to_string(&p)
             .ok()
             .and_then(|s| toml::from_str(&s).ok())
@@ -42,7 +46,8 @@ impl InstallMeta {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path();
+        let p = Self::path()
+            .ok_or_else(|| "HOME is not set; cannot save install metadata.".to_string())?;
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         }
@@ -119,8 +124,6 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 #[derive(Deserialize)]
 struct ReleaseManifest {
     tag: String,
-    #[serde(default)]
-    git_sha: String,
     #[serde(default)]
     assets: HashMap<String, ManifestAsset>,
 }
@@ -209,6 +212,40 @@ pub struct UpdateOptions {
     pub target_version: Option<String>,
     pub from_source: Option<Option<PathBuf>>,
     pub repo_override: Option<String>,
+    pub as_json: bool,
+}
+
+fn format_update_network_err(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, _) => {
+            format!("Release server returned HTTP {code}. Please try again later.")
+        }
+        ureq::Error::Transport(t) => {
+            let msg = t.to_string().to_ascii_lowercase();
+            if msg.contains("timed out") || msg.contains("timeout") {
+                "Timed out reaching the release server. Check your network and try again.".into()
+            } else {
+                "Cannot reach the release server. Check your network and try again.".into()
+            }
+        }
+    }
+}
+
+fn check_target_writable(target_exe: &Path) -> Result<(), String> {
+    let parent = target_exe
+        .parent()
+        .ok_or_else(|| format!("Cannot determine install directory of {}", target_exe.display()))?;
+    let probe = parent.join(format!(".verdict-write-check-{}", std::process::id()));
+    match fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(_) => Err(format!(
+            "Install directory `{}` is not writable. Re-run with `sudo` or reinstall to a writable directory using `VERDICT_INSTALL_DIR`.",
+            parent.display()
+        )),
+    }
 }
 
 pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
@@ -216,19 +253,16 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
         .and_then(fs::canonicalize)
         .map_err(|e| format!("locate current executable: {e}"))?;
 
-    if opts.from_source.is_none() && is_homebrew_managed(&current_exe) {
-        if opts.check_only {
-            // Fall through to report whether a newer version exists
-        } else {
-            return Err(
-                "verdict is managed by Homebrew. Run `brew upgrade verdict-build/tap/verdict` to update."
-                    .into(),
-            );
-        }
+    let homebrew = opts.from_source.is_none() && is_homebrew_managed(&current_exe);
+    if homebrew && !opts.check_only {
+        return Err(
+            "verdict is managed by Homebrew. Run `brew upgrade verdict-build/tap/verdict` to update."
+                .into(),
+        );
     }
 
     if let Some(maybe_dir) = opts.from_source {
-        return update_from_source(&current_exe, maybe_dir);
+        return update_from_source(&current_exe, maybe_dir, opts.check_only, opts.as_json);
     }
 
     let meta = InstallMeta::load();
@@ -257,29 +291,48 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     let manifest: ReleaseManifest = match agent.get(&manifest_url).call() {
         Ok(resp) => resp
             .into_json()
-            .map_err(|e| format!("parse release manifest: {e}"))?,
+            .map_err(|e| format!("Invalid release manifest: {e}"))?,
         Err(ureq::Error::Status(404, _)) => {
+            if let Some(ref ver) = opts.target_version {
+                return Err(format!("No published release found for version `{ver}`."));
+            }
             if meta.source_dir.is_some() {
                 return Err(
-                    "No published release found yet. Run `verdict update --from-source` to update from your local checkout."
+                    "No published release found. Run `verdict update --from-source` to update from your local checkout."
                         .into(),
                 );
             }
-            return Err("No published release found for that version.".into());
+            return Err("No published release found.".into());
         }
-        Err(e) => return Err(format!("Could not check for updates: {e}")),
+        Err(e) => return Err(format_update_network_err(e)),
     };
 
     let latest_tag = manifest.tag.trim().to_string();
-    let newer = is_newer_version(CURRENT_VERSION, &latest_tag)
-        || (!manifest.git_sha.is_empty()
-            && manifest.git_sha != GIT_SHA
-            && latest_tag.trim_start_matches('v') == CURRENT_VERSION);
+    // Only treat a release as newer when its semver is strictly higher than CURRENT_VERSION.
+    // Same-version builds with different git SHAs (e.g. monorepo HEAD vs mirror tag) are NEVER
+    // treated as updates, preventing silent downgrades.
+    let newer = is_newer_version(CURRENT_VERSION, &latest_tag);
 
     if opts.check_only {
+        if opts.as_json {
+            let payload = serde_json::json!({
+                "current_version": CURRENT_VERSION,
+                "current_commit": GIT_SHA,
+                "latest_version": latest_tag.trim_start_matches('v'),
+                "latest_tag": latest_tag,
+                "update_available": newer,
+                "managed_by": if homebrew { "homebrew" } else { "standalone" },
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            return Ok(());
+        }
         if newer {
             println!("Update available: v{CURRENT_VERSION} ({GIT_SHA}) -> {latest_tag}");
-            println!("Run `verdict update` to install.");
+            if homebrew {
+                println!("Run `brew upgrade verdict-build/tap/verdict` to install.");
+            } else {
+                println!("Run `verdict update` to install.");
+            }
         } else {
             println!("verdict v{CURRENT_VERSION} ({GIT_SHA}) is up to date.");
         }
@@ -287,9 +340,20 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     }
 
     if !newer && !opts.force && opts.target_version.is_none() {
-        println!("Already up to date (verdict v{CURRENT_VERSION}).");
+        if opts.as_json {
+            let payload = serde_json::json!({
+                "current_version": CURRENT_VERSION,
+                "latest_version": latest_tag.trim_start_matches('v'),
+                "updated": false,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else {
+            println!("Already up to date (verdict v{CURRENT_VERSION}).");
+        }
         return Ok(());
     }
+
+    check_target_writable(&current_exe)?;
 
     let (bin_url, expected_sha) = if let Some(a) = manifest.assets.get(asset_name) {
         (a.url.clone(), a.sha256.to_ascii_lowercase())
@@ -301,7 +365,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
         (format!("{base_download}/{asset_name}"), sha)
     };
 
-    eprintln!("Downloading verdict {latest_tag} ({asset_name})...");
+    if !opts.as_json {
+        eprintln!("Downloading verdict {latest_tag} ({asset_name})...");
+    }
     let bin_bytes = fetch_bytes(&agent, &bin_url)?;
     let actual_sha = sha256_hex(&bin_bytes);
     if actual_sha != expected_sha {
@@ -311,11 +377,40 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     }
 
     let ver_line = atomic_replace_binary(&current_exe, &bin_bytes)?;
-    println!("Updated {ver_line} at {}", current_exe.display());
+    if opts.as_json {
+        let payload = serde_json::json!({
+            "updated": true,
+            "version": ver_line,
+            "path": current_exe.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!("Updated {ver_line} at {}", current_exe.display());
+    }
     Ok(())
 }
 
-fn update_from_source(current_exe: &Path, maybe_dir: Option<PathBuf>) -> Result<(), String> {
+fn resolve_source_manifest(repo_dir: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let mono = repo_dir.join("cli/Cargo.toml");
+    if mono.is_file() {
+        return Ok((mono, repo_dir.join("cli/target")));
+    }
+    let standalone = repo_dir.join("Cargo.toml");
+    if standalone.is_file() {
+        return Ok((standalone, repo_dir.join("target")));
+    }
+    Err(format!(
+        "No Verdict CLI Cargo.toml found in `{}`.",
+        repo_dir.display()
+    ))
+}
+
+fn update_from_source(
+    current_exe: &Path,
+    maybe_dir: Option<PathBuf>,
+    check_only: bool,
+    as_json: bool,
+) -> Result<(), String> {
     let mut meta = InstallMeta::load();
     let repo_dir = maybe_dir
         .or_else(|| std::env::var("VERDICT_SOURCE_DIR").ok().map(PathBuf::from))
@@ -324,16 +419,42 @@ fn update_from_source(current_exe: &Path, maybe_dir: Option<PathBuf>) -> Result<
             "Specify the source checkout once via `verdict update --from-source /path/to/verdict`."
                 .to_string()
         })?;
-    let manifest = repo_dir.join("cli/Cargo.toml");
-    if !manifest.exists() {
-        return Err(format!(
-            "No Verdict CLI manifest found at {}",
-            manifest.display()
-        ));
+    let (manifest, target_dir) = resolve_source_manifest(&repo_dir)?;
+
+    if check_only {
+        let checkout_sha = Command::new("git")
+            .args(["rev-parse", "--short=8", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "unknown".into());
+        let differs = checkout_sha != "unknown" && checkout_sha != GIT_SHA;
+        if as_json {
+            let payload = serde_json::json!({
+                "current_version": CURRENT_VERSION,
+                "current_commit": GIT_SHA,
+                "source_dir": repo_dir.display().to_string(),
+                "source_commit": checkout_sha,
+                "update_available": differs,
+            });
+            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        } else if differs {
+            println!("Source checkout at {} is at commit {checkout_sha} (installed: {GIT_SHA}).", repo_dir.display());
+            println!("Run `verdict update --from-source {}` to rebuild and install.", repo_dir.display());
+        } else {
+            println!("Installed binary ({GIT_SHA}) already matches source checkout ({checkout_sha}).");
+        }
+        return Ok(());
     }
 
-    eprintln!("Building verdict from {}...", repo_dir.display());
-    let target_dir = repo_dir.join("cli/target");
+    check_target_writable(current_exe)?;
+
+    if !as_json {
+        eprintln!("Building verdict from {}...", repo_dir.display());
+    }
     let status = Command::new("cargo")
         .args(["build", "--release", "--manifest-path"])
         .arg(&manifest)
@@ -351,7 +472,16 @@ fn update_from_source(current_exe: &Path, maybe_dir: Option<PathBuf>) -> Result<
 
     meta.source_dir = Some(repo_dir.display().to_string());
     let _ = meta.save();
-    println!("Updated {ver_line} at {}", current_exe.display());
+    if as_json {
+        let payload = serde_json::json!({
+            "updated": true,
+            "version": ver_line,
+            "path": current_exe.display().to_string(),
+        });
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+    } else {
+        println!("Updated {ver_line} at {}", current_exe.display());
+    }
     Ok(())
 }
 

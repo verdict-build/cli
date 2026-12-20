@@ -1,15 +1,41 @@
+use std::path::PathBuf;
 use std::process::Command;
 
-fn main() {
-    let sha = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+fn git_stdout(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "dev".into());
+}
+
+fn main() {
+    let sha = git_stdout(&["rev-parse", "--short=8", "HEAD"]).unwrap_or_else(|| "dev".into());
     println!("cargo:rustc-env=VERDICT_GIT_SHA={sha}");
-    println!("cargo:rerun-if-changed=.git/HEAD");
+
+    if let Some(git_dir) = git_stdout(&["rev-parse", "--git-dir"]) {
+        let head_path = PathBuf::from(&git_dir).join("HEAD");
+        println!("cargo:rerun-if-changed={}", head_path.display());
+
+        let common_dir = git_stdout(&["rev-parse", "--git-common-dir"])
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&git_dir));
+
+        if let Ok(head_contents) = std::fs::read_to_string(&head_path)
+            && let Some(ref_rel) = head_contents.trim().strip_prefix("ref:")
+        {
+            let ref_path = common_dir.join(ref_rel.trim());
+            println!("cargo:rerun-if-changed={}", ref_path.display());
+        }
+
+        let packed_refs = common_dir.join("packed-refs");
+        if packed_refs.exists() {
+            println!("cargo:rerun-if-changed={}", packed_refs.display());
+        }
+    } else {
+        println!("cargo:rerun-if-changed=../.git/HEAD");
+    }
 }
