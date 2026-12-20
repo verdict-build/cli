@@ -27,8 +27,9 @@ main() {
   # Expand leading ~ so VERDICT_INSTALL_DIR='~/bin' installs into $HOME/bin instead of ./~/bin
   case "$INSTALL_DIR" in
     "~") INSTALL_DIR="$HOME" ;;
-    "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#~/}" ;;
+    "~/"*) INSTALL_DIR="${HOME}/${INSTALL_DIR#\~/}" ;;
   esac
+  INSTALL_DIR="${INSTALL_DIR%/}"
 
   OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
   ARCH="$(uname -m)"
@@ -66,11 +67,11 @@ main() {
 
   echo "Downloading ${ASSET}..."
   if ! download_file "${BASE_URL}/${ASSET}" "${TMP_DIR}/${ASSET}"; then
-    echo "Error: release asset ${ASSET} (${VERSION}) not found at ${BASE_URL}." >&2
+    echo "Error: failed to download ${ASSET} (${VERSION}) from ${BASE_URL}. Check your network connection or release tag." >&2
     exit 1
   fi
   if ! download_file "${BASE_URL}/SHA256SUMS.txt" "${TMP_DIR}/SHA256SUMS.txt"; then
-    echo "Error: SHA256SUMS.txt not found for release ${VERSION}." >&2
+    echo "Error: failed to download SHA256SUMS.txt for release ${VERSION}. Check your network connection." >&2
     exit 1
   fi
 
@@ -96,21 +97,37 @@ main() {
 
   mkdir -p "$INSTALL_DIR"
   chmod +x "${TMP_DIR}/${ASSET}"
+  VER="$("${TMP_DIR}/${ASSET}" --version 2>/dev/null || true)"
+  if [ -z "$VER" ]; then
+    echo "Error: downloaded binary ${ASSET} failed to execute on this machine." >&2
+    exit 1
+  fi
   mv "${TMP_DIR}/${ASSET}" "${INSTALL_DIR}/verdict"
 
-  echo "Installed $("${INSTALL_DIR}/verdict" --version) to ${INSTALL_DIR}/verdict"
+  echo "Installed ${VER} to ${INSTALL_DIR}/verdict"
   case ":$PATH:" in
-    *":${INSTALL_DIR}:"*) ;;
+    *":${INSTALL_DIR}:"*|*":${INSTALL_DIR}/:"*) ;;
     *)
-      PROFILE="$HOME/.zshrc"
       case "${SHELL:-}" in
-        *bash*) PROFILE="$HOME/.bashrc" ;;
+        *fish*)
+          echo "Add ${INSTALL_DIR} to your PATH permanently:"
+          echo "  fish_add_path ${INSTALL_DIR}"
+          ;;
+        *bash*)
+          PROFILE="$HOME/.bashrc"
+          [ "$OS" = "darwin" ] && PROFILE="$HOME/.bash_profile"
+          echo "Add ${INSTALL_DIR} to your PATH permanently:"
+          echo "  echo 'export PATH=\"${INSTALL_DIR}:\$PATH\"' >> ${PROFILE} && export PATH=\"${INSTALL_DIR}:\$PATH\""
+          ;;
+        *)
+          PROFILE="$HOME/.zshrc"
+          echo "Add ${INSTALL_DIR} to your PATH permanently:"
+          echo "  echo 'export PATH=\"${INSTALL_DIR}:\$PATH\"' >> ${PROFILE} && export PATH=\"${INSTALL_DIR}:\$PATH\""
+          ;;
       esac
-      echo "Add ${INSTALL_DIR} to your PATH permanently:"
-      echo "  echo 'export PATH=\"${INSTALL_DIR}:\$PATH\"' >> ${PROFILE} && export PATH=\"${INSTALL_DIR}:\$PATH\""
       ;;
   esac
-  echo "Next: run \`verdict login\` to sign in."
+  printf '%s\n' 'Next: run `verdict login` to sign in.'
 }
 
 main "$@"

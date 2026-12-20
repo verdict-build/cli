@@ -101,12 +101,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({
                 "user_id": 1,
-                "plan": "free",
-                "card_verified": false,
+                "plan": "payg",
+                "card_verified": true,
                 "welcome_microusd": 48750,
                 "weekly_free_microusd": 0,
                 "monthly_plan_microusd": 0,
-                "topup_microusd": 0,
+                "topup_microusd": 10000,
                 "ledger_microusd": 48750,
                 "reserved_slices_microusd": 0,
                 "available_microusd": 48750,
@@ -405,7 +405,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         writeln!(
             stdin,
             "{}",
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verdict_status","arguments":{"job_id":"../../v1/me"}}})
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verdict_status","arguments":{"run_id":"../../v1/me"}}})
         )
         .unwrap();
     }

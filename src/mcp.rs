@@ -2,10 +2,13 @@
 //! with full SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) support.
 
 use crate::api::ApiClient;
+use crate::config::Credentials;
 use crate::update::sha256_hex;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 pub const SKILL_NAME: &str = "verdict-benchmark";
 pub const SKILL_DESCRIPTION: &str = "Run bare-metal A/B benchmarks and verify performance changes with the Verdict CLI (`verdict bench`) or MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`). Use when benchmarking code, verifying speedups or regressions across commits, branches, working trees, or git worktrees, or profiling runtime bottlenecks. Skip for ordinary feature work, bug fixes, or unit tests where performance is not being measured.";
@@ -85,20 +88,14 @@ fn validate_id_token<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
 fn parse_share_include(raw: &str) -> Result<&'static str, String> {
     let mut level: u8 = 0;
     let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() || trimmed == "none" || trimmed == "level0" {
+    if trimmed.is_empty() || trimmed == "none" {
         return Ok("level0");
-    }
-    if trimmed == "level1" {
-        return Ok("level1");
-    }
-    if trimmed == "level2" {
-        return Ok("level2");
     }
     for tok in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         match tok {
             "none" => {}
-            "runtime" | "categories" => level = level.max(1),
-            "symbols" | "perf" => level = level.max(2),
+            "runtime" => level = level.max(1),
+            "symbols" => level = level.max(2),
             other => {
                 return Err(format!(
                     "Invalid `include` value `{}`. Expected `none`, `runtime`, `symbols`, or `runtime,symbols`.",
@@ -182,6 +179,65 @@ fn format_clean_receipt_json(r: &Value) -> Value {
     })
 }
 
+fn friendly_mcp_stop_reason(raw: &str) -> String {
+    match raw.trim() {
+        "spend_cap_reached" => "Spend limit (`max_usd`) reached".into(),
+        "out_of_credits" => "Credits ran out (use `verdict_checkout` to add credits)".into(),
+        "user_cancelled" | "cancelled" => "Cancelled by user".into(),
+        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
+        "free_timeout" => "Reached the 5-minute Free plan duration limit".into(),
+        "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
+        other
+            if other.starts_with("create tmpfs workspace")
+                || other.starts_with("infra_error")
+                || (other.contains("git fetch") && other.contains("from bundle failed")) =>
+        {
+            "Interrupted by an infrastructure issue (not charged; please retry)".into()
+        }
+        other => strip_ansi_mcp(other),
+    }
+}
+
+fn strip_ansi_mcp(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn sanitize_job_summary(job: &Value) -> Value {
     let run_id = job["id"].as_str().unwrap_or("");
     let status = job["status"].as_str().unwrap_or("");
@@ -206,7 +262,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "created_at": job["created_at"],
     });
     if let Some(reason) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-        obj["status_reason"] = Value::String(reason.to_string());
+        obj["status_reason"] = Value::String(friendly_mcp_stop_reason(reason));
     }
     if let Some(pos) = job["queue_position"].as_u64() {
         obj["queue_position"] = json!(pos);
@@ -278,54 +334,152 @@ fn tool_err(message: impl Into<String>) -> Value {
     })
 }
 
-pub fn run_stdio<R: BufRead, W: Write>(
+type ActiveChildren = Arc<Mutex<HashMap<String, u32>>>;
+
+fn terminate_pid(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-s", "TERM", "--", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Reload credentials per request so `verdict login` / `verdict logout` take effect immediately
+/// without restarting `verdict mcp`.
+fn effective_api_client(base: &ApiClient) -> ApiClient {
+    if let Ok(env_tok) = std::env::var("VERDICT_TOKEN")
+        && !env_tok.trim().is_empty()
+    {
+        return ApiClient::new(&base.base_url, Some(env_tok));
+    }
+    match Credentials::load() {
+        Ok(Some(c)) => ApiClient::new(
+            if c.api_url.is_empty() {
+                &base.base_url
+            } else {
+                &c.api_url
+            },
+            Some(c.api_token),
+        ),
+        Ok(None) => ApiClient::new(&base.base_url, base.bearer_token.clone()),
+        Err(_) => base.clone(),
+    }
+}
+
+pub fn run_stdio<R: BufRead, W: Write + Send>(
     api: &ApiClient,
     mut reader: R,
-    mut writer: W,
+    writer: W,
 ) -> io::Result<()> {
-    let mut raw_buf: Vec<u8> = Vec::new();
-    loop {
-        raw_buf.clear();
-        let n = reader.read_until(b'\n', &mut raw_buf)?;
-        if n == 0 {
-            break;
-        }
-        if raw_buf.len() > MAX_RPC_LINE_BYTES {
-            let resp = json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32700, "message": "Request line exceeds 1 MiB limit."}
-            });
-            writeln!(writer, "{resp}")?;
-            writer.flush()?;
-            continue;
-        }
-        let line = match String::from_utf8(raw_buf.clone()) {
-            Ok(s) => s,
-            Err(_) => {
+    let writer_mu = Mutex::new(writer);
+    let active_children: ActiveChildren = Arc::new(Mutex::new(HashMap::new()));
+    let write_resp = |val: &Value| -> io::Result<()> {
+        let mut w = writer_mu.lock().unwrap();
+        writeln!(w, "{val}")?;
+        w.flush()
+    };
+
+    std::thread::scope(|scope| -> io::Result<()> {
+        let mut raw_buf: Vec<u8> = Vec::new();
+        loop {
+            raw_buf.clear();
+            let n = reader.read_until(b'\n', &mut raw_buf)?;
+            if n == 0 {
+                break;
+            }
+            if raw_buf.len() > MAX_RPC_LINE_BYTES {
                 let resp = json!({
                     "jsonrpc": "2.0",
                     "id": null,
-                    "error": {"code": -32700, "message": "Invalid UTF-8 in JSON-RPC request."}
+                    "error": {"code": -32700, "message": "Request line exceeds 1 MiB limit."}
                 });
-                writeln!(writer, "{resp}")?;
-                writer.flush()?;
+                write_resp(&resp)?;
                 continue;
             }
-        };
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+            let line = match String::from_utf8(raw_buf.clone()) {
+                Ok(s) => s,
+                Err(_) => {
+                    let resp = json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": -32700, "message": "Invalid UTF-8 in JSON-RPC request."}
+                    });
+                    write_resp(&resp)?;
+                    continue;
+                }
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            // Handle `notifications/cancelled` immediately without blocking!
+            if let Ok(req_v) = serde_json::from_str::<Value>(trimmed)
+                && req_v.get("id").is_none()
+                && req_v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
+            {
+                if let Some(req_id) = req_v.pointer("/params/requestId") {
+                    let key = req_id.to_string();
+                    if let Some(pid) = active_children.lock().unwrap().remove(&key) {
+                        terminate_pid(pid);
+                    }
+                }
+                continue;
+            }
+            // Dispatch blocking `verdict_bench` calls on a scoped background thread so `ping`,
+            // `verdict_status`, `verdict_runs`, and `notifications/cancelled` are NEVER blocked!
+            let is_long_bench = serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .is_some_and(|v| {
+                    v.get("method").and_then(Value::as_str) == Some("tools/call")
+                        && v.pointer("/params/name").and_then(Value::as_str)
+                            == Some("verdict_bench")
+                });
+            if is_long_bench {
+                let line_owned = trimmed.to_string();
+                let children = Arc::clone(&active_children);
+                let writer_ref = &writer_mu;
+                let api_req = effective_api_client(api);
+                scope.spawn(move || {
+                    if let Some(resp) = handle_rpc_with_children(&api_req, &line_owned, Some(&children))
+                        && let Ok(mut w) = writer_ref.lock()
+                    {
+                        let _ = writeln!(w, "{resp}");
+                        let _ = w.flush();
+                    }
+                });
+            } else {
+                let api_req = effective_api_client(api);
+                if let Some(resp) =
+                    handle_rpc_with_children(&api_req, trimmed, Some(&active_children))
+                {
+                    write_resp(&resp)?;
+                }
+            }
         }
-        if let Some(resp) = handle_rpc(api, trimmed) {
-            writeln!(writer, "{resp}")?;
-            writer.flush()?;
+        // Client closed stdin: cleanly terminate any active bench children so paid runs don't leak.
+        let remaining: Vec<u32> = active_children.lock().unwrap().drain().map(|(_, p)| p).collect();
+        for pid in remaining {
+            terminate_pid(pid);
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
+    handle_rpc_with_children(api, line, None)
+}
+
+fn handle_rpc_with_children(
+    api: &ApiClient,
+    line: &str,
+    active_children: Option<&ActiveChildren>,
+) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -497,12 +651,20 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                             },
                             "build": {"type": "string", "description": "Optional build command override (runs once per target, not timed)."},
                             "bench": {"type": "string", "description": "Optional benchmark command override (fixed-work command)."},
-                            "rounds": {"type": "integer", "minimum": 1, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
-                            "cores": {"type": "integer", "minimum": 1, "description": "Physical CPU cores per benchmark."},
-                            "max_usd": {"type": "number", "exclusiveMinimum": 0, "description": "Hard per-run spend ceiling in USD."},
+                            "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
+                            "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
+                            "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
                             "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
-                            "local": {"type": "boolean", "description": "Run locally without uploading or spending credits."}
+                            "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings)."},
+                            "reuse_baseline": {"type": "boolean", "description": "Reuse cached baseline timings for the same commit and hardware."},
+                            "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
+                            "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
+                            "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
+                            "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
+                            "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
+                            "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
                         },
+                        "additionalProperties": false,
                         "required": ["repo_path", "base", "candidates"]
                     }
                 },
@@ -539,9 +701,9 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                            "job_id": {"type": "string", "description": "Alias for `run_id`."}
-                        }
+                            "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."}
+                        },
+                        "required": ["run_id"]
                     }
                 },
                 {
@@ -553,9 +715,10 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                         "type": "object",
                         "properties": {
                             "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                            "job_id": {"type": "string", "description": "Alias for `run_id`."},
-                            "after": {"type": "integer", "minimum": 0, "description": "Optional event cursor when streaming phase events."}
-                        }
+                            "after": {"type": "integer", "minimum": 0, "description": "Optional event cursor when streaming phase events."},
+                            "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 262144, "description": "Maximum log bytes to return from the tail (default 32768)."}
+                        },
+                        "required": ["run_id"]
                     }
                 },
                 {
@@ -566,9 +729,9 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier to cancel."},
-                            "job_id": {"type": "string", "description": "Alias for `run_id`."}
-                        }
+                            "run_id": {"type": "string", "description": "Run identifier to cancel."}
+                        },
+                        "required": ["run_id"]
                     }
                 },
                 {
@@ -585,10 +748,9 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                                 "enum": ["none", "runtime", "runtime,symbols"],
                                 "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, or `runtime,symbols`."
                             },
-                            "label": {"type": "string", "description": "Optional label for this share link."},
-                            "slug": {"type": "string", "description": "Alias for `run_id`."},
-                            "disclosure_level": {"type": "string", "enum": ["level0", "level1", "level2"], "description": "Legacy alias for `include`."}
-                        }
+                            "label": {"type": "string", "description": "Optional label for this share link."}
+                        },
+                        "required": ["run_id"]
                     }
                 },
                 {
@@ -669,7 +831,8 @@ pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
                     "result": tool_err("Tool `arguments` must be a JSON object.")
                 }));
             }
-            let tool_result = match dispatch_tool(api, name, &args) {
+            let req_key = id.to_string();
+            let tool_result = match dispatch_tool(api, name, &args, &req_key, active_children) {
                 Ok(val) => Ok(tool_ok(val)),
                 Err(ToolDispatchErr::UnknownTool(n)) => {
                     Err((-32602, format!("unknown tool: {}", truncate_echo(&n, 80))))
@@ -697,15 +860,20 @@ enum ToolDispatchErr {
     ToolError(String),
 }
 
-fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, ToolDispatchErr> {
+fn dispatch_tool(
+    api: &ApiClient,
+    name: &str,
+    args: &Value,
+    req_key: &str,
+    active_children: Option<&ActiveChildren>,
+) -> Result<Value, ToolDispatchErr> {
     let run_id_arg = || -> Result<String, ToolDispatchErr> {
         let raw = args
             .get("run_id")
-            .or_else(|| args.get("job_id"))
-            .or_else(|| args.get("slug"))
             .and_then(Value::as_str)
+            .map(str::trim)
             .unwrap_or("");
-        if raw.trim().is_empty() {
+        if raw.is_empty() {
             return Err(ToolDispatchErr::ToolError(
                 "`run_id` is required (e.g. `run_9f0d39a5c5`).".into(),
             ));
@@ -717,6 +885,36 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
 
     match name {
         "verdict_bench" => {
+            // Strict key validation so misspelled caps (`maxusd`) or unsupported params NEVER drop silently!
+            const ALLOWED_BENCH_KEYS: &[&str] = &[
+                "repo_path",
+                "base",
+                "candidates",
+                "build",
+                "bench",
+                "rounds",
+                "cores",
+                "max_usd",
+                "profile",
+                "local",
+                "reuse_baseline",
+                "no_logs",
+                "log_retention",
+                "timeout",
+                "fail_on_regression",
+                "share",
+                "wait",
+            ];
+            if let Some(obj) = args.as_object() {
+                for k in obj.keys() {
+                    if !ALLOWED_BENCH_KEYS.contains(&k.as_str()) {
+                        return Err(ToolDispatchErr::ToolError(format!(
+                            "Unknown argument `{k}` for `verdict_bench`. Allowed arguments: {}.",
+                            ALLOWED_BENCH_KEYS.join(", ")
+                        )));
+                    }
+                }
+            }
             let repo_path = args
                 .get("repo_path")
                 .and_then(Value::as_str)
@@ -725,22 +923,34 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
                 .ok_or_else(|| {
                     ToolDispatchErr::ToolError("`repo_path` must be a non-empty directory path.".into())
                 })?;
+            if !std::path::Path::new(repo_path).is_dir() {
+                return Err(ToolDispatchErr::ToolError(format!(
+                    "`repo_path` does not exist or is not a directory: `{repo_path}`."
+                )));
+            }
             let base = args
                 .get("base")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| ToolDispatchErr::ToolError("`base` target is required.".into()))?;
-            let cands: Vec<String> = args
+            let cands_arr = args
                 .get("candidates")
                 .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
-                        .filter(|s| !s.is_empty())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .ok_or_else(|| {
+                    ToolDispatchErr::ToolError(
+                        "`candidates` must be a non-empty array of target strings.".into(),
+                    )
+                })?;
+            let mut cands: Vec<String> = Vec::with_capacity(cands_arr.len());
+            for v in cands_arr {
+                let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "Every entry in `candidates` must be a non-empty string.".into(),
+                    ));
+                };
+                cands.push(s.to_string());
+            }
             if cands.is_empty() {
                 return Err(ToolDispatchErr::ToolError(
                     "`candidates` must be a non-empty array of target strings.".into(),
@@ -750,63 +960,201 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
                 ToolDispatchErr::ToolError(format!("Could not locate verdict binary: {e}"))
             })?;
             let mut cmd = Command::new(exe);
-            cmd.current_dir(repo_path).arg("--json").arg("bench").arg(base);
-            for c in &cands {
-                cmd.arg(c);
-            }
-            if let Some(b) = args.get("build").and_then(Value::as_str) {
+            cmd.current_dir(repo_path).arg("--json").arg("bench");
+            if let Some(v) = args.get("build") {
+                let Some(b) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`build` must be a string.".into()));
+                };
                 cmd.arg("--build").arg(b);
             }
-            if let Some(b) = args.get("bench").and_then(Value::as_str) {
+            if let Some(v) = args.get("bench") {
+                let Some(b) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`bench` must be a string.".into()));
+                };
                 cmd.arg("--bench").arg(b);
             }
-            if let Some(r) = args.get("rounds").and_then(Value::as_u64) {
+            if let Some(v) = args.get("rounds") {
+                let Some(r) = v.as_u64().filter(|&n| (1..=500).contains(&n)) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`rounds` must be an integer between 1 and 500.".into(),
+                    ));
+                };
                 cmd.arg("--rounds").arg(r.to_string());
             }
-            if let Some(c) = args.get("cores").and_then(Value::as_u64) {
+            if let Some(v) = args.get("cores") {
+                let Some(c) = v.as_u64().filter(|&n| (1..=64).contains(&n)) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`cores` must be an integer between 1 and 64.".into(),
+                    ));
+                };
                 cmd.arg("--cores").arg(c.to_string());
             }
-            if let Some(m) = args.get("max_usd").and_then(Value::as_f64) {
+            if let Some(v) = args.get("max_usd") {
+                let Some(m) = v.as_f64().filter(|&x| x.is_finite() && x > 0.0 && x <= 100_000.0)
+                else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`max_usd` must be a positive number between 0.000001 and 100000.".into(),
+                    ));
+                };
                 cmd.arg("--max-usd").arg(m.to_string());
             }
-            if let Some(p) = args.get("profile").and_then(Value::as_str) {
+            if let Some(v) = args.get("profile") {
+                let Some(p) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`profile` must be a string.".into()));
+                };
                 cmd.arg("--profile").arg(p);
             }
-            if args.get("local").and_then(Value::as_bool) == Some(true) {
-                cmd.arg("--local");
+            let mut is_local = false;
+            if let Some(v) = args.get("local") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError("`local` must be a boolean.".into()));
+                };
+                if b {
+                    is_local = true;
+                    cmd.arg("--local");
+                }
+            }
+            let wait_for_done = match args.get("wait") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`wait` must be a boolean.".into())
+                })?,
+            };
+            if !wait_for_done && !is_local {
+                cmd.arg("--detach");
+            }
+            if let Some(v) = args.get("reuse_baseline") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`reuse_baseline` must be a boolean.".into(),
+                    ));
+                };
+                if b {
+                    cmd.arg("--reuse-baseline");
+                }
+            }
+            if let Some(v) = args.get("no_logs") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError("`no_logs` must be a boolean.".into()));
+                };
+                if b {
+                    cmd.arg("--no-logs");
+                }
+            }
+            if let Some(v) = args.get("log_retention") {
+                let Some(s) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`log_retention` must be a string (e.g. `24h`, `7d`, `0`, `never`).".into(),
+                    ));
+                };
+                cmd.arg("--log-retention").arg(s);
+            }
+            if let Some(v) = args.get("timeout") {
+                let Some(t) = v
+                    .as_u64()
+                    .filter(|&n| n == 0 || (10..=604_800).contains(&n))
+                else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`timeout` must be an integer: 0 (no timeout) or 10..=604800 seconds."
+                            .into(),
+                    ));
+                };
+                cmd.arg("--timeout").arg(t.to_string());
+            }
+            if let Some(v) = args.get("fail_on_regression") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`fail_on_regression` must be a boolean.".into(),
+                    ));
+                };
+                if b {
+                    cmd.arg("--fail-on-regression");
+                }
+            }
+            if let Some(v) = args.get("share") {
+                let Some(s) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`share` must be a string.".into()));
+                };
+                cmd.arg("--share").arg(s);
+            }
+            // Terminate flags with `--` so targets starting with `-` can never be parsed as flags!
+            cmd.arg("--").arg(base);
+            for c in &cands {
+                cmd.arg(c);
             }
             cmd.env("VERDICT_API_URL", &api.base_url);
             if let Some(ref tok) = api.bearer_token {
                 cmd.env("VERDICT_TOKEN", tok);
             }
-            let out = cmd.output().map_err(|e| {
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let child = cmd.spawn().map_err(|e| {
                 ToolDispatchErr::ToolError(format!("Failed to launch benchmark: {e}"))
+            })?;
+            let child_pid = child.id();
+            if let Some(map) = active_children {
+                map.lock().unwrap().insert(req_key.to_string(), child_pid);
+            }
+            let out_res = child.wait_with_output();
+            if let Some(map) = active_children {
+                map.lock().unwrap().remove(req_key);
+            }
+            let out = out_res.map_err(|e| {
+                ToolDispatchErr::ToolError(format!("Failed while waiting for benchmark: {e}"))
             })?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() {
-                if let Ok(err_json) = serde_json::from_str::<Value>(stderr.trim())
-                    && let Some(msg) = err_json.get("error").and_then(Value::as_str)
-                {
-                    return Err(ToolDispatchErr::ToolError(msg.to_string()));
+                let err_msg = serde_json::from_str::<Value>(stderr.trim())
+                    .ok()
+                    .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+                    .unwrap_or_else(|| {
+                        let d = if !stderr.trim().is_empty() {
+                            stderr.trim()
+                        } else {
+                            stdout.trim()
+                        };
+                        truncate_echo(d, 800)
+                    });
+                // Preserve structured partial / multi-candidate stdout JSON so agents NEVER lose
+                // run_ids, costs, or succeeded candidates when one candidate fails!
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+                    if let Some(obj) = parsed.as_object_mut() {
+                        obj.insert("error".into(), Value::String(err_msg));
+                    }
+                    return Err(ToolDispatchErr::ToolError(
+                        serde_json::to_string_pretty(&parsed).unwrap_or_default(),
+                    ));
                 }
-                let detail = if !stderr.trim().is_empty() {
-                    stderr.trim()
-                } else {
-                    stdout.trim()
-                };
-                return Err(ToolDispatchErr::ToolError(truncate_echo(detail, 800)));
+                return Err(ToolDispatchErr::ToolError(err_msg));
             }
-            serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
+            let mut val = serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
                 ToolDispatchErr::ToolError("Benchmark finished but returned non-JSON output.".into())
-            })
+            })?;
+            if !wait_for_done && !is_local && let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "next".into(),
+                    Value::String(
+                        "Run submitted asynchronously (wait=false). Poll `verdict_status` and read `verdict_results` once completed."
+                            .into(),
+                    ),
+                );
+            }
+            Ok(val)
         }
         "verdict_runs" => {
-            let limit = args
-                .get("limit")
-                .and_then(Value::as_u64)
-                .unwrap_or(20)
-                .clamp(1, 100);
+            let limit = match args.get("limit") {
+                None => 20,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| (1..=100).contains(&n))
+                    .ok_or_else(|| {
+                        ToolDispatchErr::ToolError(
+                            "`limit` must be an integer between 1 and 100.".into(),
+                        )
+                    })?,
+            };
             let raw: Value = api
                 .get_json(&format!("/v1/jobs?limit={limit}"))
                 .map_err(ToolDispatchErr::ToolError)?;
@@ -818,9 +1166,32 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
         }
         "verdict_results" => {
             let id = run_id_arg()?;
+            let job_res = api.get_json::<Value>(&format!("/v1/jobs/{id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{id}")) {
-                Ok(raw) => Ok(format_clean_receipt_json(&raw)),
-                Err(_) => match api.get_json::<Value>(&format!("/v1/jobs/{id}")) {
+                Ok(raw) => {
+                    let mut clean = format_clean_receipt_json(&raw);
+                    if let Ok(job) = job_res {
+                        clean["status"] = job["status"].clone();
+                        clean["cost_usd"] =
+                            json!(microusd_to_usd(job["charged_microusd"].as_i64().unwrap_or(0)));
+                        if let Some(c_at) = job["created_at"].as_i64() {
+                            clean["created_at"] = json!(c_at);
+                        }
+                        if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
+                            clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
+                        }
+                        if job["status"].as_str() != Some("succeeded") {
+                            clean["stopped_early"] = json!(true);
+                            if let Some(comp) =
+                                clean.get_mut("comparison").and_then(Value::as_object_mut)
+                            {
+                                comp.insert("verdict".into(), Value::Null);
+                            }
+                        }
+                    }
+                    Ok(clean)
+                }
+                Err(_) => match job_res {
                     Ok(job) => {
                         let st = job["status"].as_str().unwrap_or("unknown");
                         let msg = match st {
@@ -836,7 +1207,9 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
                                 "Run `{id}` is still running. Results will appear once it finishes."
                             ),
                             "failed" | "cancelled" => {
-                                let reason = job["status_reason"].as_str().unwrap_or("failed");
+                                let reason = friendly_mcp_stop_reason(
+                                    job["status_reason"].as_str().unwrap_or("failed"),
+                                );
                                 format!("Run `{id}` ended with status `{st}` ({reason}) and has no result.")
                             }
                             _ => format!("No result available yet for run `{id}`."),
@@ -929,7 +1302,6 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
             let id = run_id_arg()?;
             let inc_raw = args
                 .get("include")
-                .or_else(|| args.get("disclosure_level"))
                 .and_then(Value::as_str)
                 .unwrap_or("none");
             let level_wire = parse_share_include(inc_raw).map_err(ToolDispatchErr::ToolError)?;
@@ -950,7 +1322,12 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
             }))
         }
         "verdict_share_revoke" => {
-            let tok = args.get("token").and_then(Value::as_str).unwrap_or("");
+            let raw_tok = args.get("token").and_then(Value::as_str).unwrap_or("").trim();
+            // Also accept a full `share_url` like `https://verdict.build/s/s_...`.
+            let tok = raw_tok
+                .rsplit('/')
+                .next()
+                .unwrap_or(raw_tok);
             let clean =
                 validate_id_token(tok, "token").map_err(ToolDispatchErr::ToolError)?;
             api.delete_json(&format!("/v1/shares/{clean}"))
@@ -977,17 +1354,46 @@ fn dispatch_tool(api: &ApiClient, name: &str, args: &Value) -> Result<Value, Too
         "verdict_logs" => {
             let id = run_id_arg()?;
             let after = args.get("after").and_then(Value::as_i64).unwrap_or(0).max(0);
+            let max_bytes = args
+                .get("max_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(32_768)
+                .clamp(1_024, 262_144) as usize;
             if after == 0
                 && let Ok(raw) = api.get_json::<Value>(&format!("/v1/jobs/{id}/raw-logs"))
                 && let Some(text) = raw["raw_log"].as_str()
             {
+                let clean = strip_ansi_mcp(text);
+                let (bounded, truncated) = if clean.len() > max_bytes {
+                    let mut start = clean.len() - max_bytes;
+                    while start < clean.len() && !clean.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    (
+                        format!("... [showing last {max_bytes} of {} bytes] ...\n{}", clean.len(), &clean[start..]),
+                        true,
+                    )
+                } else {
+                    (clean, false)
+                };
                 return Ok(json!({
                     "run_id": id,
-                    "raw_log": text,
+                    "raw_log": bounded,
+                    "truncated": truncated,
+                    "expires_at": raw["expires_at"],
                 }));
             }
-            api.get_json(&format!("/v1/jobs/{id}/logs?after={after}"))
-                .map_err(ToolDispatchErr::ToolError)
+            let mut evs: Value = api
+                .get_json(&format!("/v1/jobs/{id}/logs?after={after}"))
+                .map_err(ToolDispatchErr::ToolError)?;
+            if let Some(arr) = evs.get_mut("events").and_then(Value::as_array_mut) {
+                for ev in arr {
+                    if let Some(m) = ev.get("message").and_then(Value::as_str).map(strip_ansi_mcp) {
+                        ev["message"] = Value::String(m);
+                    }
+                }
+            }
+            Ok(evs)
         }
         other => Err(ToolDispatchErr::UnknownTool(other.to_string())),
     }

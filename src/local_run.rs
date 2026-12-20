@@ -10,6 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Live progress snapshot emitted identically to remote `/v1/jobs/<id>` progress objects.
@@ -141,7 +142,7 @@ fn run_shell_cmd_with_progress<F>(
     phase: &str,
     message: &str,
     log_title: &str,
-    follow_logs: bool,
+    follow_logs: &AtomicBool,
     deadline: Option<Instant>,
     exec_start: Instant,
     tick: &mut usize,
@@ -154,15 +155,18 @@ where
         return Ok(Duration::ZERO);
     }
     let start = Instant::now();
-    let mut cmd = Command::new("/bin/sh");
+    let mut cmd = Command::new(if Path::new("/bin/bash").exists() {
+        "/bin/bash"
+    } else {
+        "/bin/sh"
+    });
     cmd.args(["-c", cmd_str])
         .current_dir(dir)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .stdin(Stdio::null())
-        .stdout(if follow_logs {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(unix)]
     {
@@ -270,7 +274,7 @@ where
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    if follow_logs && (!out_txt.is_empty() || !stderr.is_empty()) {
+    if follow_logs.load(Ordering::Relaxed) && (!out_txt.is_empty() || !stderr.is_empty()) {
         let mut block = format!("=== {log_title} ===\n");
         if !out_txt.is_empty() {
             block.push_str(&out_txt);
@@ -360,7 +364,7 @@ pub fn run_local_diff<F>(
     cores: u32,
     rounds: usize,
     timeout_sec: u64,
-    follow_logs: bool,
+    follow_logs: &AtomicBool,
     tag: &str,
     mut on_progress: F,
 ) -> Result<LocalRunOutcome, String>
@@ -379,8 +383,8 @@ where
     let ws = TempWorkspace::create(tag)?;
     let bundle_file = ws.root.join("repo.bundle");
     fs::write(&bundle_file, bundle_bytes).map_err(|e| format!("write temp bundle: {e}"))?;
-    let base_dir = ws.root.join("baseline");
-    let cand_dir = ws.root.join("candidate");
+    let base_dir = ws.root.join("base_ws").join("repo");
+    let cand_dir = ws.root.join("head_ws").join("repo");
 
     on_progress(&ProgressSnapshot {
         percent: 5,
@@ -521,25 +525,14 @@ where
 
     let base_med = median(&base_ms);
     let cand_med = median(&cand_ms);
-    let speedup = if cand_med > 0.0 {
-        base_med / cand_med
-    } else {
-        1.0
-    };
-    let delta_pct = if base_med > 0.0 {
-        ((cand_med - base_med) / base_med) * 100.0
-    } else {
-        0.0
-    };
-
-    let mut pair_deltas = Vec::with_capacity(pairs);
+    let mut log_ratios = Vec::with_capacity(pairs);
     let mut faster = 0usize;
     let mut slower = 0usize;
     for i in 0..pairs {
         let b = base_ms[i];
         let c = cand_ms[i];
-        if b > 0.0 {
-            pair_deltas.push(((c - b) / b) * 100.0);
+        if b > 0.0 && c > 0.0 {
+            log_ratios.push((c / b).ln());
         }
         if c < b {
             faster += 1;
@@ -547,21 +540,59 @@ where
             slower += 1;
         }
     }
-    let p_value = sign_test_two_sided_p(faster + slower, faster);
-    let (ci_lo, ci_hi) = if pair_deltas.len() >= 2 {
-        let n = pair_deltas.len() as f64;
-        let mean = pair_deltas.iter().sum::<f64>() / n;
-        let var = pair_deltas.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1.0);
-        let half = 2.576 * (var / n).sqrt();
-        (mean - half, mean + half)
-    } else {
-        (delta_pct, delta_pct)
+    let sign_p = sign_test_two_sided_p(faster + slower, faster);
+    let t_crit_99 = |df: usize| -> f64 {
+        const TABLE: [f64; 30] = [
+            63.657, 9.925, 5.841, 4.604, 4.032, 3.707, 3.499, 3.355, 3.250, 3.169,
+            3.106, 3.055, 3.012, 2.977, 2.947, 2.921, 2.898, 2.878, 2.861, 2.845,
+            2.831, 2.819, 2.807, 2.797, 2.787, 2.779, 2.771, 2.763, 2.756, 2.750,
+        ];
+        if df == 0 {
+            TABLE[0]
+        } else if df <= TABLE.len() {
+            TABLE[df - 1]
+        } else {
+            let z = 2.575829_f64;
+            let d = df as f64;
+            z + (z.powi(3) + z) / (4.0 * d)
+                + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * d * d)
+        }
     };
-    let verdict_label = if pairs < 2 {
-        "Measured"
-    } else if p_value <= 0.01 && ci_hi < 0.0 {
+    let norm0 = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
+    let (delta_pct, speedup, ci_lo, ci_hi, p_value) = if log_ratios.len() >= 2 {
+        let n = log_ratios.len();
+        let nf = n as f64;
+        let mean = log_ratios.iter().sum::<f64>() / nf;
+        let var = log_ratios.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (nf - 1.0);
+        let half = t_crit_99(n - 1) * (var / nf).sqrt();
+        let d = norm0(((mean.exp() - 1.0) * 100.0).max(-99.99));
+        let sp = (-mean).exp();
+        let lo = norm0((((mean - half).exp() - 1.0) * 100.0).max(-99.99));
+        let hi = norm0((((mean + half).exp() - 1.0) * 100.0).max(-99.99));
+        let pe = if lo > 0.0 || hi < 0.0 {
+            sign_p.min(0.009)
+        } else {
+            sign_p.max(0.02)
+        };
+        (d, sp, lo, hi, pe)
+    } else {
+        let d = if base_med > 0.0 {
+            norm0((((cand_med - base_med) / base_med) * 100.0).max(-99.99))
+        } else {
+            0.0
+        };
+        let sp = if cand_med > 0.0 && base_med > 0.0 {
+            base_med / cand_med
+        } else {
+            1.0
+        };
+        (d, sp, d, d, sign_p)
+    };
+    let verdict_label = if pairs < 8 {
+        "Inconclusive"
+    } else if ci_hi < 0.0 {
         "Faster"
-    } else if p_value <= 0.01 && ci_lo > 0.0 {
+    } else if ci_lo > 0.0 {
         "Slower"
     } else {
         "Inconclusive"

@@ -18,10 +18,25 @@ impl ApiClient {
         } else {
             format!("https://{trimmed}")
         };
+        let clean_token = bearer_token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         Self {
             base_url: normalized,
-            bearer_token,
+            bearer_token: clean_token,
         }
+    }
+
+    fn validate_token(&self) -> Result<(), String> {
+        if let Some(tok) = &self.bearer_token
+            && !tok
+                .chars()
+                .all(|c| c.is_ascii_graphic() && !c.is_control())
+        {
+            return Err(
+                "Invalid API token (contains whitespace, quotes, or non-ASCII characters). Run `verdict login` or check `VERDICT_TOKEN`."
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn agent(&self) -> ureq::Agent {
@@ -84,28 +99,40 @@ impl ApiClient {
 
     fn is_transient_error(err: &ureq::Error) -> bool {
         match err {
-            ureq::Error::Status(code, _) => matches!(code, 429 | 502 | 503 | 504),
+            ureq::Error::Status(code, _) => matches!(code, 429 | 500 | 502 | 503 | 504),
             ureq::Error::Transport(_) => true,
         }
     }
 
+    fn parse_json_response<Resp: DeserializeOwned>(resp: ureq::Response) -> Result<Resp, String> {
+        let text = resp
+            .into_string()
+            .map_err(|_| "Incomplete response from Verdict server.".to_string())?;
+        serde_json::from_str(&text).map_err(|_| {
+            "Unexpected non-JSON response from Verdict server (transient proxy or gateway error)."
+                .to_string()
+        })
+    }
+
     pub fn get_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
+        self.validate_token()?;
         let agent = self.agent();
         let resp = self
             .build_request(&agent, "GET", path)
             .set("Accept", "application/json")
             .call()
             .map_err(|e| self.handle_error(e))?;
-        resp.into_json()
-            .map_err(|e| format!("Invalid response from server: {e}"))
+        Self::parse_json_response(resp)
     }
 
-    /// GET JSON with automatic backoff retries on transient network / 502 / 503 / 504 errors.
+    /// GET JSON with automatic backoff retries on transient network / 429 / 500 / 502 / 503 / 504
+    /// or non-JSON gateway HTML responses.
     pub fn get_json_with_retry<Resp: DeserializeOwned>(
         &self,
         path: &str,
         max_retries: usize,
     ) -> Result<Resp, String> {
+        self.validate_token()?;
         let agent = self.agent();
         let mut attempt = 0usize;
         loop {
@@ -114,14 +141,19 @@ impl ApiClient {
                 .set("Accept", "application/json")
                 .call()
             {
-                Ok(resp) => {
-                    return resp
-                        .into_json()
-                        .map_err(|e| format!("Invalid response from server: {e}"));
-                }
+                Ok(resp) => match Self::parse_json_response(resp) {
+                    Ok(v) => return Ok(v),
+                    Err(_) if attempt < max_retries => {
+                        attempt += 1;
+                        let delay_ms = (500u64.saturating_mul(attempt as u64)).min(4_000);
+                        std::thread::sleep(Duration::from_millis(delay_ms));
+                    }
+                    Err(e) => return Err(e),
+                },
                 Err(e) if attempt < max_retries && Self::is_transient_error(&e) => {
                     attempt += 1;
-                    std::thread::sleep(Duration::from_millis(500 * (attempt as u64)));
+                    let delay_ms = (500u64.saturating_mul(attempt as u64)).min(4_000);
+                    std::thread::sleep(Duration::from_millis(delay_ms));
                 }
                 Err(e) => return Err(self.handle_error(e)),
             }
@@ -133,6 +165,7 @@ impl ApiClient {
         path: &str,
         body: &Req,
     ) -> Result<Resp, String> {
+        self.validate_token()?;
         let agent = self.agent();
         let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
         let resp = self
@@ -141,11 +174,11 @@ impl ApiClient {
             .set("Accept", "application/json")
             .send_bytes(&payload)
             .map_err(|e| self.handle_error(e))?;
-        resp.into_json()
-            .map_err(|e| format!("Invalid response from server: {e}"))
+        Self::parse_json_response(resp)
     }
 
     pub fn put_bytes(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        self.validate_token()?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
@@ -169,13 +202,13 @@ impl ApiClient {
     }
 
     pub fn delete_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
+        self.validate_token()?;
         let agent = self.agent();
         let resp = self
             .build_request(&agent, "DELETE", path)
             .set("Accept", "application/json")
             .call()
             .map_err(|e| self.handle_error(e))?;
-        resp.into_json()
-            .map_err(|e| format!("Invalid response from server: {e}"))
+        Self::parse_json_response(resp)
     }
 }

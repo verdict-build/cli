@@ -5,9 +5,10 @@ use clap_complete::{Shell, generate};
 use clap_mangen::Man;
 use serde_json::{Value, json};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verdict_cli::api::ApiClient;
 use verdict_cli::bundle::{create_clean_bundle_targets, parse_diff_target};
@@ -83,7 +84,7 @@ enum Cmd {
         /// Extra profiling to collect on top of wall-clock timing: `runtime`, `symbols`, or `runtime,symbols`.
         #[arg(long)]
         profile: Option<String>,
-        /// Hard per-run spend ceiling in USD (e.g. `0.25`).
+        /// Hard total spend ceiling in USD for this benchmark command (e.g. `0.25`; split across candidates).
         #[arg(long)]
         max_usd: Option<f64>,
         /// Reuse cached baseline timings for the same commit & hardware instead of re-running baseline.
@@ -95,6 +96,9 @@ enum Cmd {
         /// Run the exact build & benchmark locally without uploading or spending credits.
         #[arg(long, visible_alias = "dry-run")]
         local: bool,
+        /// Submit the benchmark and return immediately with the run ID without waiting for completion.
+        #[arg(long, visible_alias = "no-wait")]
+        detach: bool,
         /// Number of balanced A/B rounds to run (default: 1, or `rounds` in `verdict.toml`).
         #[arg(long)]
         rounds: Option<u32>,
@@ -140,7 +144,7 @@ enum Cmd {
     /// List recent benchmark runs and their Report links.
     #[command(visible_alias = "ls", visible_alias = "history")]
     Runs {
-        /// Maximum number of recent runs to show (default: 20).
+        /// Maximum number of recent runs to show.
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
@@ -165,7 +169,7 @@ enum Cmd {
         /// Run ID (e.g. `run_9f0d39a5c5`). Required unless `--revoke` is passed.
         run_id: Option<String>,
         /// Optional extra profiling data to disclose (`none`, `runtime`, `runtime,symbols`).
-        #[arg(long = "include", alias = "level", default_value = "none")]
+        #[arg(long, default_value = "none")]
         include: String,
         /// Optional human label for this share link.
         #[arg(long)]
@@ -317,16 +321,13 @@ enum PlanCmd {
 
 #[derive(Subcommand)]
 enum TokensCmd {
-    /// List active API tokens.
+    /// List API tokens (active and revoked).
     List,
-    /// Create a new scoped API token (optionally capped per run).
+    /// Create a new API token.
     Create {
         /// Human label for the token (e.g. `github-ci`, `claude-agent`).
         #[arg(long)]
         name: String,
-        /// Optional maximum spend per single run in USD (e.g. `0.50`).
-        #[arg(long)]
-        max_usd: Option<f64>,
     },
     /// Revoke an API token by numeric ID.
     Revoke {
@@ -393,12 +394,24 @@ fn fmt_core_min(minutes: f64) -> String {
 }
 
 fn fmt_usd(microusd: i64) -> String {
-    let usd = (microusd.max(0) as f64) / 1_000_000.0;
-    if usd == 0.0 || usd >= 0.01 {
+    if microusd <= 0 {
+        return "$0.00".into();
+    }
+    let usd = (microusd as f64) / 1_000_000.0;
+    if usd < 0.0001 {
+        "<$0.0001".into()
+    } else if usd >= 0.01 {
         format!("${usd:.2}")
     } else {
         format!("${usd:.4}")
     }
+}
+
+fn microusd_to_json_usd(microusd: i64) -> f64 {
+    if microusd <= 0 {
+        return 0.0;
+    }
+    (microusd as f64) / 1_000_000.0
 }
 
 /// Format a Unix epoch timestamp into a clean UTC calendar date (`YYYY-MM-DD`) using Howard Hinnant's algorithm.
@@ -436,6 +449,24 @@ fn try_open_browser(url: &str) {
 fn safe_println(s: &str) {
     let mut out = io::stdout().lock();
     let _ = writeln!(out, "{s}");
+}
+
+fn safe_eprintln(s: &str) {
+    let mut err = io::stderr().lock();
+    let _ = writeln!(err, "{s}");
+}
+
+fn safe_eprint(s: &str) {
+    let mut err = io::stderr().lock();
+    let _ = write!(err, "{s}");
+    let _ = err.flush();
+}
+
+fn is_valid_run_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Strip ANSI CSI/OSC escape sequences and raw C0 control chars (preserving `\n`, `\r`, `\t`)
@@ -498,26 +529,33 @@ fn parse_max_usd_microusd(usd: f64) -> Result<u64, String> {
 }
 
 fn friendly_stop_reason(raw: &str) -> String {
-    match raw {
+    let clean = strip_terminal_escapes(raw);
+    let trimmed = clean.trim();
+    match trimmed {
         "spend_cap_reached" => "Spend limit (`--max-usd`) reached".into(),
         "out_of_credits" => "Credits ran out (`verdict plan topup 10` to add more)".into(),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
+        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
             "Reached the 5-minute Free plan duration limit (`verdict plan topup 10` to lift it)"
                 .into()
         }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
-        other if other.starts_with("create tmpfs workspace") || other.starts_with("infra_error") => {
+        other
+            if other.starts_with("create tmpfs workspace")
+                || other.starts_with("infra_error")
+                || (other.contains("git fetch") && other.contains("from bundle failed")) =>
+        {
             "Interrupted by an infrastructure issue (not charged; please retry)".into()
         }
-        other => other.to_string(),
+        other => other.replace('\r', " "),
     }
 }
 
 fn sanitize_run_json(j: &Value) -> Value {
     let run_id = j["id"].as_str().unwrap_or("");
     let charged = j["charged_microusd"].as_i64().unwrap_or(0);
-    let cost_usd = ((charged as f64) / 1_000_000.0 * 10_000.0).round() / 10_000.0;
+    let cost_usd = microusd_to_json_usd(charged);
     let base = j["base_label"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -581,7 +619,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 bench: bench.clone().unwrap_or(def_bench),
                 cores: *cores,
                 rounds: 1,
-                timeout_sec: None,
+                timeout: None,
                 log_retention: None,
                 exclude: default_exclude_patterns(),
             };
@@ -639,7 +677,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("{:<15}{}", "bench", cfg.bench);
                     println!("{:<15}{}", "cores", cfg.cores);
                     println!("{:<15}{}", "rounds", cfg.rounds);
-                    if let Some(t) = cfg.timeout_sec.filter(|&v| v > 0) {
+                    if let Some(t) = cfg.timeout.filter(|&v| v > 0) {
                         println!("{:<15}{t}s", "timeout");
                     }
                     if let Some(ref lr) = cfg.log_retention {
@@ -787,14 +825,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 let avail_u = bal["available_microusd"].as_i64().unwrap_or(0);
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
 
-                println!("{:<12}{login}", "Account");
+                println!("{:<15}{login}", "Account");
                 if !email.is_empty() {
-                    println!("{:<12}{email}", "Email");
+                    println!("{:<15}{email}", "Email");
                 }
-                println!("{:<12}{plan}", "Plan");
+                println!("{:<15}{plan}", "Plan");
+                if let Some(cap) = user["token_max_run_microusd"].as_i64() {
+                    println!("{:<15}{} per run", "Token cap", fmt_usd(cap));
+                }
                 if plan == "Free" {
                     println!(
-                        "{:<12}{}",
+                        "{:<15}{}",
                         "Weekly bonus",
                         if card_verified {
                             "15 core-min/week active"
@@ -804,7 +845,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
                 println!(
-                    "{:<12}{} core-min ({})",
+                    "{:<15}{} core-min ({})",
                     "Available",
                     fmt_core_min(avail_min),
                     fmt_usd(avail_u)
@@ -813,8 +854,12 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Logout => {
+            // Revoke the current API token server-side before removing local credentials.
+            if let Ok((api, _)) = resolve_client(&cli) {
+                let _ = api.post_json::<_, Value>("/v1/auth/logout", &json!({}));
+            }
             if Credentials::clear()? {
-                println!("Signed out and removed saved Verdict credentials.");
+                println!("Signed out, revoked session token, and removed saved Verdict credentials.");
             } else {
                 println!("Already signed out.");
             }
@@ -888,7 +933,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("{:<6} {:<24} {:<14} STATUS", "ID", "NAME", "MAX/RUN");
                     for t in tokens {
                         let id = t["id"].as_i64().unwrap_or(0);
-                        let name = t["name"].as_str().unwrap_or("-");
+                        let name = strip_terminal_escapes(t["name"].as_str().unwrap_or("-"))
+                            .replace(['\n', '\r'], " ");
                         let cap = t["max_run_microusd"]
                             .as_u64()
                             .map(|u| fmt_usd(u as i64))
@@ -906,23 +952,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 None | Some(TokensCmd::List) => {
                     let res: Value = api.get_json("/v1/tokens")?;
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    safe_println(&serde_json::to_string_pretty(&res).unwrap());
                     Ok(())
                 }
-                Some(TokensCmd::Create { name, max_usd }) => {
-                    let max_run_microusd = match max_usd {
-                        Some(u) => Some(parse_max_usd_microusd(*u)?),
-                        None => None,
-                    };
-                    let mut res: Value = api.post_json(
-                        "/v1/tokens",
-                        &json!({"name": name, "max_run_microusd": max_run_microusd}),
-                    )?;
-                    if let Some(cap) = max_run_microusd {
-                        res["max_run_usd"] = json!((cap as f64) / 1_000_000.0);
-                    }
+                Some(TokensCmd::Create { name }) => {
+                    let res: Value = api.post_json("/v1/tokens", &json!({"name": name}))?;
                     if as_json {
-                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                        safe_println(&serde_json::to_string_pretty(&res).unwrap());
                     } else {
                         let id = res["id"].as_i64().unwrap_or(0);
                         let tok = res["token"].as_str().unwrap_or("");
@@ -933,8 +969,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
                 Some(TokensCmd::Revoke { id }) => {
-                    let _: Value = api.delete_json(&format!("/v1/tokens/{id}"))?;
-                    println!("Revoked token #{id}.");
+                    let res: Value = api.delete_json(&format!("/v1/tokens/{id}"))?;
+                    if as_json {
+                        safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                    } else if res["already_revoked"].as_bool() == Some(true) {
+                        println!("Token #{id} was already revoked.");
+                    } else {
+                        println!("Revoked token #{id}.");
+                    }
                     Ok(())
                 }
             }
@@ -1578,6 +1620,7 @@ fn run(cli: Cli) -> Result<(), String> {
             reuse_baseline,
             share,
             local,
+            detach,
             rounds,
             log_retention,
             no_logs,
@@ -1607,7 +1650,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         c.rounds = *r;
                     }
                     if let Some(t) = timeout {
-                        c.timeout_sec = Some(*t);
+                        c.timeout = Some(*t);
                     }
                     c
                 }
@@ -1617,13 +1660,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     bench: bn.clone(),
                     cores: cores.unwrap_or(1),
                     rounds: rounds.unwrap_or(1),
-                    timeout_sec: *timeout,
+                    timeout: *timeout,
                     log_retention: log_retention.clone(),
                     exclude: default_exclude_patterns(),
                 },
                 (None, _, None) => {
                     if std::io::stdin().is_terminal() {
-                        let mut c = RepoConfig::prompt_interactive(&repo_root)?;
+                        let mut c = RepoConfig::prompt_interactive_with_overrides(
+                            &repo_root,
+                            build.as_deref(),
+                            bench.as_deref(),
+                        )?;
                         c.base = base.clone();
                         if let Some(n) = cores {
                             c.cores = *n;
@@ -1632,7 +1679,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             c.rounds = *r;
                         }
                         if let Some(t) = timeout {
-                            c.timeout_sec = Some(*t);
+                            c.timeout = Some(*t);
                         }
                         c
                     } else {
@@ -1654,8 +1701,24 @@ fn run(cli: Cli) -> Result<(), String> {
                         .into(),
                 );
             }
-            let effective_rounds = cfg.rounds.max(1);
-            let effective_timeout = cfg.timeout_sec.unwrap_or(0);
+            if cfg.rounds == 0 || cfg.rounds > 500 {
+                return Err(format!(
+                    "Invalid `--rounds {}`: must be between 1 and 500.",
+                    cfg.rounds
+                ));
+            }
+            let effective_rounds = cfg.rounds;
+            if *fail_on_regression && effective_rounds < 8 {
+                return Err(format!(
+                    "`--fail-on-regression` requires at least 8 rounds for 99% confidence (got {effective_rounds}). Pass `--rounds 10`."
+                ));
+            }
+            let effective_timeout = cfg.timeout.unwrap_or(0);
+            if effective_timeout > 604_800 {
+                return Err(format!(
+                    "Invalid `--timeout {effective_timeout}`: maximum is 604800 seconds (7 days), or 0 for no timeout."
+                ));
+            }
             let effective_log_retention_sec: Option<i64> = if *no_logs {
                 Some(0)
             } else if let Some(raw) = log_retention {
@@ -1703,6 +1766,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(u) => Some(parse_max_usd_microusd(*u)?),
                 None => None,
             };
+            if *detach && *local {
+                return Err("`--detach` cannot be combined with `--local`.".into());
+            }
+
+            // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
+            let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
+            let mut duplicate_candidates: Vec<String> = Vec::new();
+            for raw in candidates {
+                let norm = raw.trim().to_string();
+                if deduped_candidates.contains(&norm) {
+                    duplicate_candidates.push(norm);
+                } else {
+                    deduped_candidates.push(norm);
+                }
+            }
+            let per_cand_max_microusd = max_microusd_validated
+                .map(|total| (total / deduped_candidates.len().max(1) as u64).max(1));
 
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
@@ -1710,6 +1790,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
             let interactive = !*as_json && !cli.quiet;
             let tty = interactive && !no_color && !term_dumb && io::stderr().is_terminal();
+
+            if interactive {
+                for dup in &duplicate_candidates {
+                    safe_eprintln(&format!(
+                        "⚠ Note        Duplicate candidate `{dup}` omitted (running once instead of twice)."
+                    ));
+                }
+            }
 
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
@@ -1736,12 +1824,39 @@ fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
                 if interactive {
-                    eprintln!(
+                    safe_eprintln(&format!(
                         "✓ Credits     {} core-min available ({} · {} plan)",
                         fmt_core_min(avail_min),
                         fmt_usd(avail_u),
                         title_plan(plan)
-                    );
+                    ));
+                }
+                // Fail fast on plan candidate limit BEFORE spending time packaging all bundles!
+                let topup_u = bal["topup_microusd"].as_i64().unwrap_or(0);
+                let monthly_u = bal["monthly_plan_microusd"].as_i64().unwrap_or(0);
+                let eff_plan = if plan == "free" && (topup_u > 0 || monthly_u > 0) {
+                    "payg"
+                } else {
+                    plan
+                };
+                let plan_max_cands: usize = match eff_plan {
+                    "max" => 25,
+                    "pro" | "payg" => 5,
+                    _ => 1,
+                };
+                if deduped_candidates.len() > plan_max_cands {
+                    let hint = match eff_plan {
+                        "free" => " Add credits (`verdict plan topup 10`) for up to 5 candidates, or upgrade to Max for up to 25.",
+                        "payg" | "pro" => " Upgrade to Max (`verdict plan subscribe max`) for up to 25 candidates per benchmark.",
+                        _ => " Split into batches of 25 or fewer candidates.",
+                    };
+                    return Err(format!(
+                        "Your {} plan supports up to {} candidate{} per benchmark (requested {}).{hint}",
+                        title_plan(eff_plan),
+                        plan_max_cands,
+                        if plan_max_cands == 1 { "" } else { "s" },
+                        deduped_candidates.len()
+                    ));
                 }
             }
 
@@ -1754,7 +1869,7 @@ fn run(cli: Cli) -> Result<(), String> {
             });
 
             let base_target = parse_diff_target(&cwd, &repo_root, &cfg.base);
-            let candidate_targets: Vec<_> = candidates
+            let candidate_targets: Vec<_> = deduped_candidates
                 .iter()
                 .map(|raw| parse_diff_target(&cwd, &repo_root, raw))
                 .collect();
@@ -1774,16 +1889,24 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     format!(" · {effective_rounds} rounds")
                 };
+                let cap_desc = match (max_microusd_validated, per_cand_max_microusd) {
+                    (Some(tot), Some(per)) if candidate_targets.len() > 1 => {
+                        format!(" · max {} total ({}/candidate)", fmt_usd(tot as i64), fmt_usd(per as i64))
+                    }
+                    (Some(tot), _) => format!(" · max {}", fmt_usd(tot as i64)),
+                    _ => String::new(),
+                };
                 let local_desc = if *local { " · local" } else { "" };
-                eprintln!(
-                    "✓ Config      {} vs {} · {}{}{}{}",
+                safe_eprintln(&format!(
+                    "✓ Config      {} vs {} · {}{}{}{}{}",
                     base_target.label(),
                     target_desc,
                     fmt_cores(cfg.cores),
                     rounds_desc,
                     prof_desc,
+                    cap_desc,
                     local_desc
-                );
+                ));
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     eprintln!("⚠ Tip         {tip}");
                 }
@@ -1794,13 +1917,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 bundle_bytes: Vec<u8>,
                 art: verdict_cli::bundle::BundleArtifact,
             }
+            let effective_excludes = cfg.effective_exclude_patterns();
             // Fail fast: verify every ref/worktree and build all clean bundles before submitting any job!
             let mut prepared = Vec::with_capacity(candidate_targets.len());
             for (idx, target) in candidate_targets.iter().enumerate() {
                 let label = target.label();
                 if tty {
-                    eprint!("\r\x1b[2K▸ Packaging   {} & {label}...", base_target.label());
-                    let _ = io::stderr().flush();
+                    safe_eprint(&format!(
+                        "\r\x1b[2K▸ Packaging   {} & {label}...",
+                        base_target.label()
+                    ));
                 }
                 let tmp_bundle = std::env::temp_dir().join(format!(
                     "verdict-upload-{}-{idx}.bundle",
@@ -1810,42 +1936,45 @@ fn run(cli: Cli) -> Result<(), String> {
                     &repo_root,
                     &base_target,
                     target,
-                    &cfg.exclude,
+                    &effective_excludes,
                     &tmp_bundle,
                 )
                     .inspect_err(|_| {
                         if tty {
-                            eprintln!("\r\x1b[2K✗ Packaging   failed");
+                            safe_eprintln("\r\x1b[2K✗ Packaging   failed");
                         }
                     })?;
                 let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
                 let _ = fs::remove_file(&art.bundle_path);
                 if interactive {
                     if tty {
-                        eprint!("\r\x1b[2K");
+                        safe_eprint("\r\x1b[2K");
                     }
                     let size_str = fmt_bytes(bundle_bytes.len() as u64);
                     let kind_tag = if target.is_worktree() { "worktree · " } else { "" };
                     let excl_str = if art.skipped_denied > 0 {
-                        let sample_list = if art.excluded_samples.is_empty() {
+                        let shown: Vec<&str> =
+                            art.excluded_samples.iter().take(5).map(String::as_str).collect();
+                        let sample_list = if shown.is_empty() {
                             String::new()
                         } else {
-                            format!(" ({})", art.excluded_samples.join(", "))
+                            format!(" ({})", shown.join(", "))
                         };
                         format!(", {} excluded{sample_list}", art.skipped_denied)
                     } else {
                         String::new()
                     };
+                    let file_word = if art.included_files == 1 { "file" } else { "files" };
                     if candidate_targets.len() == 1 {
-                        eprintln!(
-                            "✓ Packaged    {kind_tag}{size_str} ({} files{excl_str})",
+                        safe_eprintln(&format!(
+                            "✓ Packaged    {kind_tag}{size_str} ({} {file_word}{excl_str})",
                             art.included_files
-                        );
+                        ));
                     } else {
-                        eprintln!(
-                            "✓ Packaged    {label} · {kind_tag}{size_str} ({} files{excl_str})",
+                        safe_eprintln(&format!(
+                            "✓ Packaged    {label} · {kind_tag}{size_str} ({} {file_word}{excl_str})",
                             art.included_files
-                        );
+                        ));
                     }
                     if !target.is_worktree()
                         && !base_target.is_worktree()
@@ -1879,6 +2008,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let total_start = Instant::now();
                 let mut out = Vec::with_capacity(prepared.len());
                 let mut last_non_tty_line = String::new();
+                let key_guard = InteractiveKeyGuard::enter(interactive && tty);
+                let follow_active = AtomicBool::new(*follow && interactive);
                 for (idx, prep) in prepared.into_iter().enumerate() {
                     if interactive {
                         if tty {
@@ -1901,11 +2032,22 @@ fn run(cli: Cli) -> Result<(), String> {
                         cfg.cores,
                         effective_rounds as usize,
                         effective_timeout,
-                        *follow && interactive,
+                        &follow_active,
                         &format!("{idx}"),
                         |snap| {
                             if !interactive {
                                 return;
+                            }
+                            if key_guard.poll_toggle_follow() {
+                                let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
+                                if tty {
+                                    eprint!("\r\x1b[2K");
+                                }
+                                if now_on {
+                                    eprintln!("▸ Following   live output enabled (press f to hide)");
+                                } else {
+                                    eprintln!("▸ Following   live output paused (press f to resume)");
+                                }
                             }
                             if snap.phase == "output" {
                                 if tty {
@@ -1916,12 +2058,16 @@ fn run(cli: Cli) -> Result<(), String> {
                                 return;
                             }
                             if tty {
+                                let hint = key_guard
+                                    .is_active()
+                                    .then(|| follow_active.load(Ordering::Relaxed));
                                 let line = render_live_progress_line(
                                     snap.tick,
                                     snap.percent,
                                     snap.phase,
                                     snap.message,
                                     snap.elapsed,
+                                    hint,
                                 );
                                 eprint!("\r\x1b[2K{line}");
                                 let _ = io::stderr().flush();
@@ -2047,7 +2193,8 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "timeout_sec": effective_timeout,
                                 "log_retention_sec": effective_log_retention_sec,
                                 "profile_level": profile_wire,
-                                "max_microusd": max_microusd_validated,
+                                "max_microusd": per_cand_max_microusd,
+                                "await_bundle": upload_url.is_none(),
                             }),
                         )
                         .inspect_err(|_| {
@@ -2092,6 +2239,60 @@ fn run(cli: Cli) -> Result<(), String> {
                     submitted.push((prep, job_id));
                 }
 
+                // `--detach` / `--no-wait`: return immediately with run ID(s) without blocking!
+                if *detach {
+                    if *as_json {
+                        if submitted.len() == 1 {
+                            let (prep, jid) = &submitted[0];
+                            safe_println(
+                                &serde_json::to_string_pretty(&json!({
+                                    "run_id": jid,
+                                    "status": "queued",
+                                    "repo": repo_name,
+                                    "baseline": base_target.label(),
+                                    "candidate": prep.label,
+                                    "cores": cfg.cores,
+                                    "rounds": effective_rounds,
+                                    "report_url": format!("https://verdict.build/r/{jid}"),
+                                }))
+                                .unwrap(),
+                            );
+                        } else {
+                            let runs: Vec<Value> = submitted
+                                .iter()
+                                .map(|(prep, jid)| {
+                                    json!({
+                                        "run_id": jid,
+                                        "candidate_label": prep.label,
+                                        "status": "queued",
+                                        "report_url": format!("https://verdict.build/r/{jid}"),
+                                    })
+                                })
+                                .collect();
+                            safe_println(
+                                &serde_json::to_string_pretty(&json!({
+                                    "baseline": base_target.label(),
+                                    "status": "queued",
+                                    "runs": runs,
+                                }))
+                                .unwrap(),
+                            );
+                        }
+                    } else {
+                        for (prep, jid) in &submitted {
+                            if submitted.len() == 1 {
+                                safe_println(&format!("Run ID      {jid}"));
+                                safe_println(&format!("Status      queued"));
+                                safe_println(&format!("Follow      verdict logs -f {jid}"));
+                                safe_println(&format!("Results     verdict results {jid}"));
+                            } else {
+                                safe_println(&format!("{jid} ({}) · queued · `verdict results {jid}`", prep.label));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
                 // Poll all submitted jobs with live in-place queue position & progress bar updates
                 let queue_start = Instant::now();
                 let mut exec_start: Option<Instant> = None;
@@ -2101,24 +2302,77 @@ fn run(cli: Cli) -> Result<(), String> {
                 let mut started_announced: Vec<bool> = vec![false; submitted.len()];
                 let mut last_event_id: Vec<i64> = vec![0; submitted.len()];
                 let mut last_non_tty_line = String::new();
+                let key_guard = InteractiveKeyGuard::enter(interactive && tty);
+                let follow_active = AtomicBool::new(*follow && interactive);
+                let mut user_confirmed_cancel = false;
+                let mut user_detached = false;
 
                 loop {
+                    let keys = key_guard.poll_keys();
+                    if keys.toggle_follow {
+                        let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
+                        if tty {
+                            safe_eprint("\r\x1b[2K");
+                        }
+                        if now_on {
+                            safe_eprintln("▸ Following   live output enabled (press f to hide)");
+                        } else {
+                            safe_eprintln("▸ Following   live output paused (press f to resume)");
+                        }
+                    }
+                    if warned_ctrlc {
+                        if keys.confirm_yes {
+                            user_confirmed_cancel = true;
+                        } else if keys.detach {
+                            user_detached = true;
+                        } else if keys.confirm_no {
+                            warned_ctrlc = false;
+                            sig_count.store(0, Ordering::SeqCst);
+                            if tty {
+                                safe_eprint("\r\x1b[2K");
+                            }
+                            safe_eprintln("▸ Continuing  keeping run active...");
+                        }
+                    }
+                    if user_detached {
+                        if tty {
+                            safe_eprint("\r\x1b[2K");
+                        }
+                        let active_ids: Vec<&str> = submitted
+                            .iter()
+                            .enumerate()
+                            .filter(|(i, _)| completed[*i].is_none())
+                            .map(|(_, (_, jid))| jid.as_str())
+                            .collect();
+                        safe_eprintln(&format!(
+                            "✓ Detached    Keeping active run(s) running on Verdict: {}",
+                            active_ids.join(", ")
+                        ));
+                        if let Some(first) = active_ids.first() {
+                            safe_eprintln(&format!(
+                                "              Inspect with `verdict logs -f {first}` or `verdict results {first}`."
+                            ));
+                        }
+                        return Ok(());
+                    }
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
-                    if require_double_ctrlc && hits == 1 && !warned_ctrlc {
+                    if require_double_ctrlc && hits == 1 && !warned_ctrlc && !user_confirmed_cancel {
                         warned_ctrlc = true;
                         if tty {
-                            eprint!("\r\x1b[2K");
+                            safe_eprint("\r\x1b[2K");
                         }
-                        eprintln!(
-                            "⚠ Interrupt   Do you want to cancel this run? Press Ctrl-C again to cancel (otherwise it keeps running)."
+                        safe_eprintln(
+                            "⚠ Interrupt   Cancel active run(s)? Press [y] or Ctrl-C again to cancel, [d] to detach (keeps running), [n] to keep watching.",
                         );
-                    } else if hits >= 2 || (!require_double_ctrlc && hits >= 1) {
+                    } else if user_confirmed_cancel
+                        || hits >= 2
+                        || (!require_double_ctrlc && hits >= 1)
+                    {
                         if tty {
-                            eprint!("\r\x1b[2K");
-                            let _ = io::stderr().flush();
+                            safe_eprint("\r\x1b[2K");
                         }
                         if interactive {
-                            eprintln!("▸ Cancelling  Cancelling active run(s) before exit...");
+                            safe_eprintln("▸ Cancelling  Cancelling active run(s) before exit...");
                         }
                         let mut cancelled_ids = Vec::new();
                         for (i, (_, jid)) in submitted.iter().enumerate() {
@@ -2131,7 +2385,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             }
                         }
                         if interactive && !cancelled_ids.is_empty() {
-                            eprintln!("✗ Cancelled   {}", cancelled_ids.join(", "));
+                            safe_eprintln(&format!("✗ Cancelled   {}", cancelled_ids.join(", ")));
                         }
                         return Err(format!(
                             "Cancelled active run(s): {}",
@@ -2145,10 +2399,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             continue;
                         }
                         let cur: Value = api
-                            .get_json_with_retry(&format!("/v1/jobs/{job_id}"), 5)
+                            .get_json_with_retry(&format!("/v1/jobs/{job_id}"), 15)
                             .map_err(|e| {
                                 format!(
-                                    "{e}\nYour run `{job_id}` is still tracked on Verdict — inspect it with `verdict results {job_id}` or `verdict logs -f {job_id}`."
+                                    "Lost connection while monitoring `{job_id}` ({e}). Your run is still active on Verdict — follow it with `verdict logs -f {job_id}` or inspect `verdict results {job_id}`."
                                 )
                             })?;
                         let st = cur["status"].as_str().unwrap_or("");
@@ -2171,7 +2425,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 }
                             }
                         }
-                        if *follow && interactive
+                        if follow_active.load(Ordering::Relaxed) && interactive
                             && let Ok(ev_resp) = api.get_json::<Value>(&format!(
                                 "/v1/jobs/{job_id}/logs?after={}",
                                 last_event_id[i]
@@ -2218,13 +2472,14 @@ fn run(cli: Cli) -> Result<(), String> {
                             if all_ok {
                                 eprintln!("✓ Took        {elapsed_str}\n");
                             } else {
-                                let reason = completed
+                                let raw_reason = completed
                                     .iter()
                                     .flatten()
                                     .find(|j| j["status"].as_str() != Some("succeeded"))
                                     .and_then(|j| j["status_reason"].as_str())
                                     .unwrap_or("failed");
-                                eprintln!("✗ Stopped     {reason} ({elapsed_str})\n");
+                                let reason = friendly_stop_reason(raw_reason);
+                                safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
                             }
                         }
                         break;
@@ -2255,7 +2510,11 @@ fn run(cli: Cli) -> Result<(), String> {
                                     let phase = cur["progress"]["phase"].as_str().unwrap_or("setup");
                                     let msg = cur["progress"]["message"].as_str().unwrap_or("");
                                     let el = exec_start.unwrap_or(queue_start).elapsed();
-                                    let tl = render_live_progress_line(tick, pct, phase, msg, el);
+                                    let hint = key_guard
+                                        .is_active()
+                                        .then(|| follow_active.load(Ordering::Relaxed));
+                                    let tl =
+                                        render_live_progress_line(tick, pct, phase, msg, el, hint);
                                     let key = format!("run:{phase}:{msg}");
                                     let ntl = if msg.is_empty() {
                                         format!("▸ {pct:>3}% · {phase}")
@@ -2309,8 +2568,17 @@ fn run(cli: Cli) -> Result<(), String> {
                                 _ if queued_cnt > 0 => format!(", {queued_cnt} queued"),
                                 _ => String::new(),
                             };
+                            let f_hint = if key_guard.is_active() {
+                                if follow_active.load(Ordering::Relaxed) {
+                                    " · [f] hide logs"
+                                } else {
+                                    " · [f] logs"
+                                }
+                            } else {
+                                ""
+                            };
                             let tl = format!(
-                                "{spin} [{bar}] {avg_pct:>3}% · {done_cnt}/{} done · {running_cnt} running{q_detail} · {elapsed}",
+                                "{spin} [{bar}] {avg_pct:>3}% · {done_cnt}/{} done · {running_cnt} running{q_detail} · {elapsed}{f_hint}",
                                 submitted.len()
                             );
                             let key = format!("multi:{done_cnt}:{running_cnt}:{queued_cnt}:{best_qpos:?}:{avg_pct}");
@@ -2323,17 +2591,54 @@ fn run(cli: Cli) -> Result<(), String> {
 
                         if !tty_line.is_empty() {
                             if tty {
-                                eprint!("\r\x1b[2K{tty_line}");
-                                let _ = io::stderr().flush();
+                                safe_eprint(&format!("\r\x1b[2K{tty_line}"));
                             } else if non_tty_key != last_non_tty_line {
-                                eprintln!("{non_tty_line}");
+                                safe_eprintln(&non_tty_line);
                                 last_non_tty_line = non_tty_key;
                             }
                         }
                     }
 
                     tick = tick.wrapping_add(1);
-                    std::thread::sleep(Duration::from_millis(250));
+                    let prev_hits = sig_count.load(Ordering::SeqCst);
+                    for _ in 0..5 {
+                        if sig_count.load(Ordering::SeqCst) > prev_hits {
+                            break;
+                        }
+                        let k = key_guard.poll_keys();
+                        if k.toggle_follow {
+                            let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
+                            if tty {
+                                safe_eprint("\r\x1b[2K");
+                            }
+                            if now_on {
+                                safe_eprintln("▸ Following   live output enabled (press f to hide)");
+                            } else {
+                                safe_eprintln("▸ Following   live output paused (press f to resume)");
+                            }
+                            break;
+                        }
+                        if warned_ctrlc {
+                            if k.confirm_yes {
+                                user_confirmed_cancel = true;
+                                break;
+                            }
+                            if k.detach {
+                                user_detached = true;
+                                break;
+                            }
+                            if k.confirm_no {
+                                warned_ctrlc = false;
+                                sig_count.store(0, Ordering::SeqCst);
+                                if tty {
+                                    safe_eprint("\r\x1b[2K");
+                                }
+                                safe_eprintln("▸ Continuing  keeping run active...");
+                                break;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
                 }
 
                 let mut out = Vec::with_capacity(submitted.len());
@@ -2379,7 +2684,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 let item = finished.into_iter().next().unwrap();
                 if *as_json {
                     let charged = item.job["charged_microusd"].as_i64().unwrap_or(0);
-                    let cost_usd = ((charged as f64) / 1_000_000.0 * 10_000.0).round() / 10_000.0;
                     let mut clean = item
                         .receipt
                         .as_ref()
@@ -2389,9 +2693,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     clean["status"] = item.job["status"].clone();
                     if let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut) {
                         obj.insert("commit".into(), Value::String(item.art.base_commit_sha.clone()));
+                        if item.art.base_dirty {
+                            obj.insert("dirty".into(), json!(true));
+                        }
                     }
                     if let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut) {
                         obj.insert("commit".into(), Value::String(item.art.head_commit_sha.clone()));
+                        if item.art.head_dirty {
+                            obj.insert("dirty".into(), json!(true));
+                        }
                     }
                     if let Some(r) = item.job["status_reason"].as_str().filter(|s| !s.is_empty()) {
                         clean["status_reason"] = Value::String(friendly_stop_reason(r));
@@ -2400,12 +2710,13 @@ fn run(cli: Cli) -> Result<(), String> {
                         clean["stopped_early"] = json!(true);
                     }
                     clean["local"] = json!(item.job["local"].as_bool().unwrap_or(false));
-                    clean["cost_usd"] = json!(cost_usd);
+                    clean["cost_usd"] = json!(microusd_to_json_usd(charged));
                     clean["report_url"] = json!(item.report_url);
                     clean["bundle"] = json!({
                         "bytes": item.art.bytes,
                         "included_files": item.art.included_files,
-                        "skipped_denied": item.art.skipped_denied
+                        "skipped_denied": item.art.skipped_denied,
+                        "excluded_files": item.art.excluded_samples,
                     });
                     if let Some(ref sh) = item.share {
                         clean["share"] = json!({
@@ -2473,8 +2784,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     let cost = item.job["charged_microusd"].as_u64().unwrap_or(0) as i64;
                     println!("{:<col_w$}{}", "Cost", fmt_usd(cost));
-                    if let Some(ref url) = item.report_url {
+                    if let Some(slug) = item.job["receipt_slug"].as_str() {
+                        println!("{:<col_w$}https://verdict.build/r/{slug}", "Report");
+                    } else if let Some(ref url) = item.report_url {
                         println!("{:<col_w$}{url}", "Report");
+                    }
+                    if let Some(ref sh) = item.share
+                        && let Some(surl) = sh["share_url"].as_str()
+                    {
+                        println!("{:<col_w$}{surl} (public)", "Public share");
                     }
                     if let Some(run_id) = item.job["receipt_slug"].as_str() {
                         println!(
@@ -2497,7 +2815,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     let run_id = item.job["id"].as_str().unwrap_or("");
                     let is_infra = raw_reason == "worker_lost"
                         || raw_reason.starts_with("create tmpfs workspace")
-                        || raw_reason.starts_with("infra_error");
+                        || raw_reason.starts_with("infra_error")
+                        || (raw_reason.contains("git fetch")
+                            && raw_reason.contains("from bundle failed"));
                     if is_infra {
                         return Err(
                             "Run interrupted by an infrastructure issue; you were not charged. Please retry."
@@ -2509,17 +2829,17 @@ fn run(cli: Cli) -> Result<(), String> {
                         raw_reason,
                         "spend_cap_reached" | "out_of_credits" | "user_cancelled" | "cancelled" | "free_timeout"
                     );
-                    let has_logs = item.receipt.is_none()
-                        && !is_billing_or_cancel
-                        && !*follow
-                        && !run_id.is_empty()
+                    if is_billing_or_cancel {
+                        return Err(format!("Run stopped early: {friendly}"));
+                    }
+                    let has_logs = !run_id.is_empty()
                         && item.job["log_retention_sec"].as_i64().unwrap_or(86_400) != 0;
                     if has_logs {
                         return Err(format!(
                             "Run failed: {friendly}\nRun `verdict logs {run_id}` to inspect the full build and benchmark logs."
                         ));
                     }
-                    return Err(format!("Run stopped early: {friendly}"));
+                    return Err(format!("Run failed: {friendly}"));
                 }
                 if *fail_on_regression
                     && let Some(ref r) = item.receipt
@@ -2534,7 +2854,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            // Multi-candidate leaderboard (2..=16 competing refs): rank fastest first!
+            // Multi-candidate leaderboard (2..=25 competing refs): rank fastest first!
             finished.sort_by(|a, b| {
                 let da = a
                     .receipt
@@ -2558,8 +2878,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .iter()
                     .map(|f| {
                         let charged = f.job["charged_microusd"].as_i64().unwrap_or(0);
-                        let cost_usd =
-                            ((charged as f64) / 1_000_000.0 * 10_000.0).round() / 10_000.0;
+                        let cost_usd = microusd_to_json_usd(charged);
                         let mut row = f
                             .receipt
                             .as_ref()
@@ -2568,43 +2887,58 @@ fn run(cli: Cli) -> Result<(), String> {
                         row["candidate_label"] = Value::String(f.label.clone());
                         row["run_id"] = f.job["id"].clone();
                         row["status"] = f.job["status"].clone();
+                        if let Some(obj) = row.get_mut("baseline").and_then(Value::as_object_mut) {
+                            obj.insert("commit".into(), Value::String(f.art.base_commit_sha.clone()));
+                            if f.art.base_dirty {
+                                obj.insert("dirty".into(), json!(true));
+                            }
+                        }
+                        if let Some(obj) = row.get_mut("candidate").and_then(Value::as_object_mut) {
+                            obj.insert("commit".into(), Value::String(f.art.head_commit_sha.clone()));
+                            if f.art.head_dirty {
+                                obj.insert("dirty".into(), json!(true));
+                            }
+                        }
+                        if let Some(r) = f.job["status_reason"].as_str().filter(|s| !s.is_empty()) {
+                            row["status_reason"] = Value::String(friendly_stop_reason(r));
+                        }
+                        if f.job["status"].as_str() != Some("succeeded") {
+                            row["stopped_early"] = json!(true);
+                        }
                         row["cost_usd"] = json!(cost_usd);
                         row["report_url"] = json!(f.report_url);
                         row
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
+                safe_println(
+                    &serde_json::to_string_pretty(&json!({
                         "baseline": cfg.base,
                         "results": rows
                     }))
-                    .unwrap()
+                    .unwrap(),
                 );
             } else {
-                let base_row = format!("Baseline ({})", base_target.label());
-                let base_ms = finished
-                    .iter()
-                    .find_map(|f| f.receipt.as_ref()?["verdict"]["base_median_ms"].as_f64());
                 let col_w = finished
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| format!("Candidate {} ({})", i + 1, f.label).len())
-                    .fold(base_row.len().max(11), usize::max)
+                    .map(|(i, f)| format!("Candidate {} ({})", i + 1, f.label).chars().count())
+                    .fold(11usize, usize::max)
                     + 3;
-                match base_ms {
-                    Some(ms) => println!("{:<col_w$}{}", base_row, fmt_duration_ms(ms)),
-                    None => println!("{base_row}"),
-                }
+                println!("Baseline: {}", base_target.label());
                 let mut total_cost = 0i64;
                 for (i, f) in finished.iter().enumerate() {
                     total_cost += f.job["charged_microusd"].as_u64().unwrap_or(0) as i64;
                     let row_label = format!("Candidate {} ({})", i + 1, f.label);
                     let summary = if f.job["status"].as_str() != Some("succeeded") {
-                        format!(
-                            "Failed ({})",
-                            f.job["status_reason"].as_str().unwrap_or("failed")
-                        )
+                        let friendly = friendly_stop_reason(
+                            f.job["status_reason"].as_str().unwrap_or("failed"),
+                        );
+                        let rid = f.job["id"].as_str().unwrap_or("");
+                        if rid.is_empty() {
+                            format!("Failed ({friendly})")
+                        } else {
+                            format!("Failed ({friendly}) · `verdict logs {rid}`")
+                        }
                     } else if let Some(ref r) = f.receipt {
                         let v = &r["verdict"];
                         let label = v["verdict_label"].as_str().unwrap_or("Done");
@@ -2612,10 +2946,12 @@ fn run(cli: Cli) -> Result<(), String> {
                         let delta = v["delta_pct"].as_f64().unwrap_or(0.0);
                         let ci_lo = v["ci99_low_pct"].as_f64().unwrap_or(0.0);
                         let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0);
+                        let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
                         let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
                         let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
                         format!(
-                            "{}  {}",
+                            "{} → {}  {}",
+                            fmt_duration_ms(base_ms),
                             fmt_duration_ms(head_ms),
                             fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
                         )
@@ -2623,7 +2959,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         "Succeeded".into()
                     };
                     let rep = f.report_url.as_deref().unwrap_or("");
-                    println!("{row_label:<col_w$}{summary}  {rep}");
+                    let pad = col_w.saturating_sub(row_label.chars().count());
+                    println!("{row_label}{:pad$}{summary}  {rep}", "");
                 }
                 println!("\n{:<col_w$}{}", "Total cost", fmt_usd(total_cost));
             }
@@ -2658,16 +2995,40 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err("Invalid run ID.".into());
             }
             let (api, _) = resolve_client(&cli)?;
+            let job_res = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
                 Ok(raw) => {
-                    let clean = format_clean_result_json(&raw);
-                    println!("{}", serde_json::to_string_pretty(&clean).unwrap());
+                    let mut clean = format_clean_result_json(&raw);
+                    if let Ok(job) = job_res {
+                        clean["status"] = job["status"].clone();
+                        let charged = job["charged_microusd"].as_i64().unwrap_or(0);
+                        clean["cost_usd"] = json!(microusd_to_json_usd(charged));
+                        if let Some(slug) = job["receipt_slug"].as_str() {
+                            clean["report_url"] = json!(format!("https://verdict.build/r/{slug}"));
+                        }
+                        if let Some(c_at) = job["created_at"].as_i64() {
+                            clean["created_at"] = json!(c_at);
+                        }
+                        if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
+                            clean["status_reason"] = Value::String(friendly_stop_reason(r));
+                        }
+                        if job["status"].as_str() != Some("succeeded") {
+                            clean["stopped_early"] = json!(true);
+                            if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
+                                comp.insert("verdict".into(), Value::Null);
+                            }
+                        }
+                    }
+                    safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                     Ok(())
                 }
-                Err(_) => match api.get_json::<Value>(&format!("/v1/jobs/{run_id}")) {
+                Err(receipt_err) => match job_res {
                     Ok(job) => {
                         let st = job["status"].as_str().unwrap_or("unknown");
                         let msg = match st {
+                            "awaiting_upload" => format!(
+                                "Run {run_id} is awaiting its code upload. Results appear once it finishes."
+                            ),
                             "queued" => match job["queue_position"].as_u64() {
                                 Some(pos) => format!(
                                     "Run {run_id} is queued (position {pos}). Results appear once it finishes."
@@ -2689,7 +3050,17 @@ fn run(cli: Cli) -> Result<(), String> {
                         };
                         Err(msg)
                     }
-                    Err(_) => Err(format!("No run found with ID `{run_id}`.")),
+                    Err(job_err) => {
+                        // Preserve auth/network errors instead of masking them as "No run found"!
+                        let lower = job_err.to_ascii_lowercase();
+                        if lower.contains("not found") {
+                            Err(format!("No run found with ID `{run_id}`."))
+                        } else if !job_err.is_empty() {
+                            Err(job_err)
+                        } else {
+                            Err(receipt_err)
+                        }
+                    }
                 },
             }
         }
@@ -2700,17 +3071,28 @@ fn run(cli: Cli) -> Result<(), String> {
             list,
             revoke,
         } => {
+            if revoke.is_some() && (*list || run_id.is_some() || label.is_some() || include != "none") {
+                return Err(
+                    "Conflicting arguments: `--revoke <TOKEN>` cannot be combined with `RUN_ID`, `--list`, `--include`, or `--label`."
+                        .into(),
+                );
+            }
+            if *list && (label.is_some() || include != "none") {
+                return Err(
+                    "Conflicting arguments: `--list` cannot be combined with `--include` or `--label`."
+                        .into(),
+                );
+            }
             let (api, _) = resolve_client(&cli)?;
             if let Some(tok) = revoke {
-                if !tok
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-                {
+                if !is_valid_run_id(tok) {
                     return Err("Invalid share token.".into());
                 }
                 let res: Value = api.delete_json(&format!("/v1/shares/{tok}"))?;
                 if cli.json {
                     safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                } else if res["already_revoked"].as_bool() == Some(true) {
+                    safe_println(&format!("Share link `{tok}` was already revoked."));
                 } else {
                     safe_println(&format!("Revoked share link `{tok}`."));
                 }
@@ -2720,6 +3102,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 "Run ID is required (e.g. `verdict share run_...`, or pass `--revoke <TOKEN>`)."
                     .to_string()
             })?;
+            if !is_valid_run_id(rid) {
+                return Err("Invalid run ID.".into());
+            }
             if *list {
                 let res: Value = api.get_json(&format!("/v1/receipts/{rid}/shares"))?;
                 if cli.json {
@@ -2740,9 +3125,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             } else {
                                 "active"
                             };
-                            let lbl = s["label"].as_str().unwrap_or("-");
+                            let lbl_clean = strip_terminal_escapes(s["label"].as_str().unwrap_or("-"))
+                                .replace(['\n', '\r'], " ");
                             let url = s["share_url"].as_str().unwrap_or("-");
-                            safe_println(&format!("{tok:<22} {st:<10} {lbl:<12} {url}"));
+                            safe_println(&format!("{tok:<22} {st:<10} {lbl_clean:<12} {url}"));
                         }
                     }
                 }
@@ -2786,6 +3172,9 @@ fn run(cli: Cli) -> Result<(), String> {
             follow,
             events,
         } => {
+            if !is_valid_run_id(run_id) {
+                return Err("Invalid run ID.".into());
+            }
             let (api, _) = resolve_client(&cli)?;
             if !*follow
                 && !*events
@@ -2861,6 +3250,17 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::InitCi { force } => {
+            if !Command::new("git")
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .current_dir(&cwd)
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                return Err(
+                    "Not inside a git repository. Run `verdict init-ci` from inside a git repository."
+                        .into(),
+                );
+            }
             let wf = repo_root.join(".github/workflows/verdict.yml");
             let yaml = r#"name: Verdict Benchmark
 on: [pull_request]
@@ -2876,8 +3276,12 @@ jobs:
         run: |
           curl -fsSL https://verdict.build/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
+          set +e
           verdict bench origin/${{ github.base_ref }} HEAD --rounds 10 --fail-on-regression --json > verdict.json
+          RC=$?
+          set -e
           cat verdict.json
+          exit $RC
 "#;
             if wf.exists() && !*force {
                 let existing = fs::read_to_string(&wf).unwrap_or_default();
@@ -2930,6 +3334,17 @@ jobs:
                 force,
             } => {
                 let root = if *project {
+                    if !Command::new("git")
+                        .args(["rev-parse", "--is-inside-work-tree"])
+                        .current_dir(&cwd)
+                        .output()
+                        .is_ok_and(|o| o.status.success())
+                    {
+                        return Err(
+                            "`verdict skill install --project` must be run inside a git repository (omit `--project` to install globally in `$HOME`)."
+                                .into(),
+                        );
+                    }
                     repo_root.clone()
                 } else {
                     let home = std::env::var("HOME")
@@ -2987,7 +3402,7 @@ jobs:
             let (api, _) = resolve_client(&cli)?;
             let stdin = std::io::stdin();
             let stdout = std::io::stdout();
-            mcp::run_stdio(&api, stdin.lock(), stdout.lock()).map_err(|e| e.to_string())
+            mcp::run_stdio(&api, stdin.lock(), stdout).map_err(|e| e.to_string())
         }
     }
 }
@@ -3001,8 +3416,8 @@ fn parse_profile_spec(raw: &str, allow_none: bool) -> Result<&'static str, Strin
     {
         let mapped = match tok.as_str() {
             "none" if allow_none => 0,
-            "runtime" | "categories" => 1,
-            "symbols" | "perf" => 2,
+            "runtime" => 1,
+            "symbols" => 2,
             other => {
                 let valid = if allow_none {
                     "`none`, `runtime`, `symbols`, or `runtime,symbols`"
@@ -3026,37 +3441,8 @@ fn parse_profile_spec(raw: &str, allow_none: bool) -> Result<&'static str, Strin
     }
 }
 
-/// Parse a log retention policy string into seconds (`0` = do not save, `-1` = never expire,
-/// `> 0` = TTL in seconds). Supports `0`, `0s`, `0m`, `0h`, `0d`, `none`, `off`, `never`,
-/// and `<N>s`, `<N>m`, `<N>h`, `<N>d`.
 fn parse_log_retention(raw: &str) -> Result<i64, String> {
-    let s = raw.trim().to_ascii_lowercase();
-    if matches!(s.as_str(), "0" | "none" | "off" | "false") {
-        return Ok(0);
-    }
-    if matches!(s.as_str(), "never" | "forever" | "infinite") {
-        return Ok(-1);
-    }
-    let (num_s, mult) = if let Some(n) = s.strip_suffix('s') {
-        (n, 1i64)
-    } else if let Some(n) = s.strip_suffix('m') {
-        (n, 60i64)
-    } else if let Some(n) = s.strip_suffix('h') {
-        (n, 3_600i64)
-    } else if let Some(n) = s.strip_suffix('d') {
-        (n, 86_400i64)
-    } else {
-        (s.as_str(), 1i64)
-    };
-    let val: i64 = num_s.trim().parse().map_err(|_| {
-        format!(
-            "Invalid log retention `{raw}`. Expected `0` / `none`, `never`, or a duration like `24h`, `7d`, `30d`."
-        )
-    })?;
-    if val < 0 {
-        return Err("Log retention duration cannot be negative (use `never` for permanent).".into());
-    }
-    Ok(val.saturating_mul(mult))
+    verdict_cli::config::parse_log_retention_spec(raw)
 }
 
 /// Transform a server receipt into a clean, modern customer-facing JSON result object
@@ -3109,6 +3495,7 @@ fn format_clean_result_json(r: &Value) -> Value {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],
             "samples_ms": v["base_samples_ms"],
+            "reused": v["baseline_reused"].as_bool().unwrap_or(false),
         },
         "candidate": {
             "ref": r["head_ref"],
@@ -3189,9 +3576,6 @@ fn fmt_result_summary(
     ci_hi: f64,
     completed_rounds: u64,
 ) -> String {
-    if completed_rounds <= 1 {
-        return format!("{} ({ratio:.2}x · 1 round)", fmt_delta_word(delta_pct));
-    }
     if completed_rounds < 8 {
         return format!(
             "Not enough rounds for 99% confidence ({completed_rounds}/8 rounds · raw: {}, {ratio:.2}x)",
@@ -3222,19 +3606,29 @@ fn fmt_result_summary(
 fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     let lower = bench_cmd.to_ascii_lowercase();
 
-    // Compiling inside the timed benchmark command (`cargo run`, `cargo build`, `go run`)
-    if lower.contains("cargo run") || lower.contains("cargo build") || lower.contains("go run") {
+    // Compiling inside the timed benchmark command (`cargo run`, `cargo build`, `go run`, `go test -bench`)
+    if lower.contains("cargo run") || lower.contains("cargo build") {
         return Some(
             "Your benchmark command compiles code during the timed phase; move compilation to `--build` (e.g. `cargo build --release`) and run the compiled binary in `--bench`.",
         );
     }
+    if lower.contains("go run") || (lower.contains("go test") && lower.contains("-bench") && !lower.contains(" -c")) {
+        return Some(
+            "Your Go benchmark compiles during the timed phase; move compilation to `--build` (`go test -c -o ./bench.bin .`) and run `./bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x` in `--bench`.",
+        );
+    }
 
-    // Go `testing.B` (`-test.bench=` or `go test -bench=`)
-    if bench_cmd.contains("-test.bench") || lower.contains("go test") && lower.contains("-bench") {
+    // Go `testing.B` (`-test.bench=`)
+    if bench_cmd.contains("-test.bench") {
         let has_fixed_ops = bench_cmd.split_whitespace().any(|tok| {
-            tok.strip_prefix("-test.benchtime=")
-                .or_else(|| tok.strip_prefix("-benchtime="))
+            let unquoted = tok.trim_matches(|c| c == '\'' || c == '"');
+            unquoted
+                .strip_prefix("--test.benchtime=")
+                .or_else(|| unquoted.strip_prefix("-test.benchtime="))
+                .or_else(|| unquoted.strip_prefix("--benchtime="))
+                .or_else(|| unquoted.strip_prefix("-benchtime="))
                 .is_some_and(|v| {
+                    let v = v.trim_matches(|c| c == '\'' || c == '"');
                     v.ends_with('x')
                         && v.len() > 1
                         && v[..v.len() - 1].chars().all(|c| c.is_ascii_digit())
@@ -3250,22 +3644,33 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Rust `cargo bench` (Criterion adapts iterations to a fixed 5s measurement window)
     if lower.contains("cargo bench") {
         return Some(
-            "`cargo bench` (Criterion) adapts loops to a fixed time window; for wall-clock diffs, run a fixed-iteration benchmark binary.",
+            "`cargo bench` (Criterion) compiles and adapts loops to a fixed time window; for wall-clock diffs, build in `--build` and run a fixed-iteration binary in `--bench`.",
         );
     }
 
     // Python `pytest-benchmark`
     if lower.contains("pytest") && lower.contains("benchmark") && !lower.contains("--benchmark-max-time=0") {
         return Some(
-            "`pytest-benchmark` calibrates rounds to a fixed time budget; pass `--benchmark-max-time=0 --benchmark-min-rounds=100` (or a fixed-work script).",
+            "`pytest-benchmark` calibrates rounds to a fixed time budget; use a fixed-work script (`python3 bench.py`) so runtime reflects actual speed.",
         );
     }
 
-    // Python `python -m timeit` without `-n`
-    if lower.contains("-m timeit") && !bench_cmd.split_whitespace().any(|t| t == "-n" || t.starts_with("-n=")) {
-        return Some(
-            "`python -m timeit` auto-scales loops to reach 0.2s; pass `-n 10000 -r 1` (fixed iterations) so runtime reflects actual speed.",
-        );
+    // Python `python3 -m timeit` / `-mtimeit` without fixed `-n` / `--number`
+    if lower.contains("-m timeit") || lower.contains("-mtimeit") {
+        let has_fixed_n = bench_cmd.split_whitespace().any(|t| {
+            t == "-n"
+                || t == "--number"
+                || t.starts_with("-n=")
+                || t.starts_with("--number=")
+                || (t.starts_with("-n")
+                    && t.len() > 2
+                    && t[2..].chars().all(|c| c.is_ascii_digit()))
+        });
+        if !has_fixed_n {
+            return Some(
+                "`python3 -m timeit` auto-scales loops to reach 0.2s; pass `-n 10000 -r 1` (fixed iterations) so runtime reflects actual speed.",
+            );
+        }
     }
 
     // JS/TS time-window benchmark harnesses (`vitest bench`, `tinybench`, `benchmark.js`, `mitata`)
@@ -3331,21 +3736,131 @@ fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) ->
     None
 }
 
+/// Safe-Rust RAII cbreak terminal guard for single-keypress interactive controls (e.g. `f` to
+/// toggle live log following, `y`/`n`/`d` on Ctrl-C) without disabling `ISIG` (Ctrl-C) or output post-processing.
+struct InteractiveKeyGuard {
+    saved_stty: Option<String>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct KeyActions {
+    toggle_follow: bool,
+    confirm_yes: bool,
+    confirm_no: bool,
+    detach: bool,
+}
+
+impl InteractiveKeyGuard {
+    fn enter(enable: bool) -> Self {
+        #[cfg(unix)]
+        {
+            if !enable || !io::stdin().is_terminal() {
+                return Self { saved_stty: None };
+            }
+            let saved = Command::new("stty")
+                .arg("-g")
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty());
+            let Some(saved) = saved else {
+                return Self { saved_stty: None };
+            };
+            let ok = Command::new("stty")
+                .args(["-icanon", "-echo", "min", "0", "time", "0"])
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                Self {
+                    saved_stty: Some(saved),
+                }
+            } else {
+                Self { saved_stty: None }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = enable;
+            Self { saved_stty: None }
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.saved_stty.is_some()
+    }
+
+    fn poll_keys(&self) -> KeyActions {
+        let mut act = KeyActions::default();
+        if self.saved_stty.is_none() {
+            return act;
+        }
+        let mut buf = [0u8; 32];
+        if let Ok(n) = io::stdin().read(&mut buf)
+            && n > 0
+        {
+            let mut f_count = 0usize;
+            for &b in &buf[..n] {
+                match b {
+                    b'f' | b'F' => f_count += 1,
+                    b'y' | b'Y' => act.confirm_yes = true,
+                    b'n' | b'N' | 0x1b => act.confirm_no = true,
+                    b'd' | b'D' => act.detach = true,
+                    _ => {}
+                }
+            }
+            act.toggle_follow = f_count % 2 == 1;
+        }
+        act
+    }
+
+    /// Non-blocking read of pending keypresses; returns `true` if `f`/`F` toggled follow mode.
+    fn poll_toggle_follow(&self) -> bool {
+        self.poll_keys().toggle_follow
+    }
+}
+
+impl Drop for InteractiveKeyGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(saved) = self.saved_stty.take() {
+            let _ = Command::new("stty")
+                .arg(&saved)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
 fn render_live_progress_line(
     tick: usize,
     pct: usize,
     phase: &str,
     msg: &str,
     elapsed: Duration,
+    follow_hint: Option<bool>,
 ) -> String {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let spin = SPINNER[tick % SPINNER.len()];
     let bar = render_progress_bar(pct, 20);
     let el = fmt_elapsed(elapsed);
+    let hint = match follow_hint {
+        Some(true) => " · [f] hide logs",
+        Some(false) => " · [f] logs",
+        None => "",
+    };
     if msg.is_empty() {
-        format!("{spin} [{bar}] {pct:>3}% · {phase} · {el}")
+        format!("{spin} [{bar}] {pct:>3}% · {phase} · {el}{hint}")
     } else {
-        format!("{spin} [{bar}] {pct:>3}% · {phase} · {msg} · {el}")
+        format!("{spin} [{bar}] {pct:>3}% · {phase} · {msg} · {el}{hint}")
     }
 }
 
@@ -3363,21 +3878,47 @@ fn fmt_elapsed(d: Duration) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
+/// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
+/// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
+/// - `4` (`stopped_early` / `infra_error` / `connection_lost`): run stopped early or infra/monitoring issue
+/// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
+/// - `1` (`run_failed` / `auth_error` / `error`): build/bench failure, auth, or config error
+fn classify_cli_error(e: &str) -> (u8, &'static str) {
+    if e.starts_with("Performance regression detected") {
+        (3, "regression")
+    } else if e.starts_with("Cancelled active run") || e.starts_with("Benchmark cancelled") {
+        (130, "cancelled")
+    } else if e.contains("interrupted by an infrastructure issue") {
+        (4, "infra_error")
+    } else if e.starts_with("Lost connection while monitoring") {
+        (4, "connection_lost")
+    } else if e.starts_with("Run stopped early:") {
+        (4, "stopped_early")
+    } else if e.starts_with("Not signed in") || e.starts_with("Invalid API token") {
+        (1, "auth_error")
+    } else if e.starts_with("Run failed:") || e.starts_with("One or more candidate runs failed") {
+        (1, "run_failed")
+    } else {
+        (1, "error")
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let as_json = cli.json;
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
+            let (code, kind) = classify_cli_error(&e);
             if as_json {
-                eprintln!(
-                    "{}",
-                    serde_json::to_string(&json!({"error": e})).unwrap_or_default()
+                safe_eprintln(
+                    &serde_json::to_string(&json!({"error": e, "error_code": kind}))
+                        .unwrap_or_default(),
                 );
             } else {
-                eprintln!("Error: {e}");
+                safe_eprintln(&format!("Error: {e}"));
             }
-            ExitCode::FAILURE
+            ExitCode::from(code)
         }
     }
 }

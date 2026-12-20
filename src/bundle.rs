@@ -9,6 +9,7 @@
 //!
 //! Never touches any real git staging area (`GIT_INDEX_FILE` is isolated in temp storage).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -105,25 +106,76 @@ fn glob_match_ci(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Returns `true` if `rel_path` matches `.git` (always structural) or any user-configured
-/// `exclude` pattern from `verdict.toml`.
+/// Safe template env files that should never be mistakenly excluded by `.env.*` secret defaults.
+fn is_safe_env_template(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+    )
+}
+
+/// Returns `true` if `rel_path` matches `.git` (always structural) or any configured `exclude`
+/// pattern from `verdict.toml`. Supports:
+/// - Leading `/` root-anchored patterns (`/target` matches `target/...` at repo root only, NOT `src/Target/...`)
+/// - Folder path patterns (`fixtures/secrets/`, `fixtures/secrets`, `**/cache`)
+/// - Segment wildcard patterns (`*.pem`, `.env.*`, `node_modules`)
 pub fn is_excluded_path(rel_path: &str, exclude_patterns: &[String]) -> bool {
     let norm = rel_path.replace('\\', "/");
-    for seg in norm.split('/') {
-        if seg.eq_ignore_ascii_case(".git") {
-            return true;
-        }
+    let norm = norm.trim_start_matches("./").trim_start_matches('/');
+    let segs: Vec<&str> = norm.split('/').collect();
+    if segs.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
+        return true;
     }
+    let file_name = segs.last().copied().unwrap_or("");
     for raw_pat in exclude_patterns {
-        let pat = raw_pat.trim().trim_matches('/');
+        let trimmed = raw_pat.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let root_anchored = trimmed.starts_with('/');
+        let pat = trimmed.trim_matches('/');
         if pat.is_empty() {
             continue;
         }
-        if pat.contains('/') {
-            if glob_match_ci(pat, &norm) {
+        // Don't let wildcard `.env.*` drop safe `.env.example`/`.env.sample`/`.env.template` templates.
+        if (pat == ".env.*" || pat == ".env*") && is_safe_env_template(file_name) {
+            continue;
+        }
+        if root_anchored {
+            if glob_match_ci(pat, norm)
+                || norm
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", pat.to_ascii_lowercase()))
+            {
                 return true;
             }
-        } else if norm.split('/').any(|seg| glob_match_ci(pat, seg)) {
+            continue;
+        }
+        if let Some(sub) = pat.strip_prefix("**/") {
+            let sub = sub.trim_matches('/');
+            if glob_match_ci(sub, norm)
+                || norm
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", sub.to_ascii_lowercase()))
+                || norm
+                    .to_ascii_lowercase()
+                    .contains(&format!("/{}/", sub.to_ascii_lowercase()))
+                || segs.iter().any(|seg| glob_match_ci(sub, seg))
+            {
+                return true;
+            }
+            continue;
+        }
+        if pat.contains('/') {
+            if glob_match_ci(pat, norm)
+                || norm
+                    .to_ascii_lowercase()
+                    .starts_with(&format!("{}/", pat.to_ascii_lowercase()))
+            {
+                return true;
+            }
+        } else if segs.iter().any(|seg| glob_match_ci(pat, seg)) {
             return true;
         }
     }
@@ -144,6 +196,8 @@ pub struct BundleArtifact {
     pub excluded_samples: Vec<String>,
     pub base_commit_sha: String,
     pub head_commit_sha: String,
+    pub base_dirty: bool,
+    pub head_dirty: bool,
     pub base_ref_in_bundle: String,
     pub head_ref_in_bundle: String,
 }
@@ -186,7 +240,7 @@ fn snapshot_worktree(
     wt_dir: &Path,
     nonce: &str,
     exclude_patterns: &[String],
-) -> Result<(String, String, usize, usize, Vec<String>), String> {
+) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     let raw_files = git_out(
         wt_dir,
         &[
@@ -199,14 +253,10 @@ fn snapshot_worktree(
         &[],
     )?;
     let mut keep: Vec<String> = Vec::new();
-    let mut skipped_denied = 0usize;
-    let mut excluded_samples: Vec<String> = Vec::new();
+    let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     for entry in raw_files.split('\0').filter(|s| !s.is_empty()) {
         if is_excluded_path(entry, exclude_patterns) {
-            skipped_denied += 1;
-            if excluded_samples.len() < 5 {
-                excluded_samples.push(entry.to_string());
-            }
+            excluded_set.insert(entry.to_string());
             continue;
         }
         // Keep regular files AND symlinks (never silently drop tracked symlinks).
@@ -241,16 +291,13 @@ fn snapshot_worktree(
     let source_head = git_out(wt_dir, &["rev-parse", "HEAD"], &[])
         .map(|s| s.trim().to_string())
         .unwrap_or_else(|_| tree.clone());
+    let is_dirty = git_out(wt_dir, &["status", "--porcelain"], &[])
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
     // Orphan root commit: zero parent history leaves the user's machine!
     let snap_commit = make_orphan_commit(wt_dir, &tree, "verdict working tree snapshot")?;
 
-    Ok((
-        snap_commit,
-        source_head,
-        keep.len(),
-        skipped_denied,
-        excluded_samples,
-    ))
+    Ok((snap_commit, source_head, is_dirty, keep.len(), excluded_set))
 }
 
 /// Snapshot a committed git ref into a filtered orphan root commit (zero parent history,
@@ -260,19 +307,37 @@ fn snapshot_git_ref(
     ref_spec: &str,
     nonce: &str,
     exclude_patterns: &[String],
-) -> Result<(String, String, usize, usize, Vec<String>), String> {
-    let real_sha = git_out(
-        repo_root,
-        &["rev-parse", "--verify", "--quiet", &format!("{ref_spec}^{{commit}}")],
-        &[],
-    )
-    .map_err(|_| {
-        format!(
-            "Could not find git commit or branch `{ref_spec}`. Verify it exists with `git branch -a` or `git log -1`."
-        )
-    })?
-    .trim()
-    .to_string();
+) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
+    if git_out(repo_root, &["rev-parse", "--is-inside-work-tree"], &[]).is_err() {
+        return Err(
+            "Not inside a git repository. Run `verdict bench` from inside a git repository."
+                .into(),
+        );
+    }
+    let rev_arg = format!("{ref_spec}^{{commit}}");
+    let real_sha = git_out(repo_root, &["rev-parse", "--verify", &rev_arg], &[])
+        .map_err(|err| {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("ambiguous") {
+                format!(
+                    "Git reference `{ref_spec}` is ambiguous (matches multiple commits or branches). Provide a longer commit SHA or full branch name."
+                )
+            } else if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
+                format!(
+                    "Could not find `{ref_spec}` in this shallow git clone. Fetch full history (`git fetch --unshallow`) or fetch the target branch."
+                )
+            } else if repo_root.join(ref_spec).is_dir() && !repo_root.join(ref_spec).join(".git").exists() {
+                format!(
+                    "`{ref_spec}` is a subdirectory, not a git worktree or branch. Pass a git branch/commit, `.`, or a git worktree path."
+                )
+            } else {
+                format!(
+                    "Could not find git commit or branch `{ref_spec}`. Verify it exists with `git branch -a` or `git log -1`."
+                )
+            }
+        })?
+        .trim()
+        .to_string();
 
     let tmp_idx = std::env::temp_dir().join(format!("verdict-ref-idx-{nonce}"));
     let _ = fs::remove_file(&tmp_idx);
@@ -294,12 +359,10 @@ fn snapshot_git_ref(
     )?;
     let mut to_remove: Vec<String> = Vec::new();
     let mut included = 0usize;
-    let mut excluded_samples: Vec<String> = Vec::new();
+    let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     for entry in raw_files.split('\0').filter(|s| !s.is_empty()) {
         if is_excluded_path(entry, exclude_patterns) {
-            if excluded_samples.len() < 5 {
-                excluded_samples.push(entry.to_string());
-            }
+            excluded_set.insert(entry.to_string());
             to_remove.push(entry.to_string());
         } else {
             included += 1;
@@ -324,30 +387,22 @@ fn snapshot_git_ref(
 
     // Orphan root commit: strips ALL git history (works cleanly on shallow clones and never leaks deleted secrets).
     let orphan_sha = make_orphan_commit(repo_root, &tree, "verdict ref snapshot")?;
-    Ok((
-        orphan_sha,
-        real_sha,
-        included,
-        to_remove.len(),
-        excluded_samples,
-    ))
+    Ok((orphan_sha, real_sha, false, included, excluded_set))
 }
 
 /// Resolve a `DiffTarget` to an orphan filtered commit SHA present in `repo_root`'s object database.
-/// Returns `(orphan_sha, real_commit_sha, included_files, skipped_denied, samples)`.
 fn resolve_target_commit(
     repo_root: &Path,
     target: &DiffTarget,
     nonce: &str,
     exclude_patterns: &[String],
-) -> Result<(String, String, usize, usize, Vec<String>), String> {
+) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     match target {
         DiffTarget::GitRef(r) => snapshot_git_ref(repo_root, r, nonce, exclude_patterns),
         DiffTarget::Worktree { dir, .. } => {
-            let (orphan_sha, real_sha, included, skipped, samples) =
+            let (orphan_sha, real_sha, is_dirty, included, excluded_set) =
                 snapshot_worktree(dir, nonce, exclude_patterns)?;
-            // If `dir` is a linked `git worktree`, it already shares `repo_root`'s object store.
-            // If it's an independent clone, fetch the orphan commit object into `repo_root`.
+            // If `dir` is an independent clone, fetch the orphan commit object into `repo_root`.
             if git_out(
                 repo_root,
                 &["cat-file", "-e", &format!("{orphan_sha}^{{commit}}")],
@@ -362,7 +417,19 @@ fn resolve_target_commit(
                 let _ = git_out(dir, &["update-ref", "-d", &tmp_ref], &[]);
                 fetch_res?;
             }
-            Ok((orphan_sha, real_sha, included, skipped, samples))
+            Ok((orphan_sha, real_sha, is_dirty, included, excluded_set))
+        }
+    }
+}
+
+struct SnapRefGuard<'a> {
+    repo: &'a Path,
+    refs: Vec<String>,
+}
+impl Drop for SnapRefGuard<'_> {
+    fn drop(&mut self) {
+        for r in &self.refs {
+            let _ = git_out(self.repo, &["update-ref", "-d", r], &[]);
         }
     }
 }
@@ -377,36 +444,36 @@ pub fn create_clean_bundle_targets(
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
     let nonce = unique_run_nonce();
-    let (base_orphan, base_real_sha, _, base_skipped, mut excluded_samples) =
+    let (base_orphan, base_real_sha, base_dirty, _, mut excluded_set) =
         resolve_target_commit(
             repo_root,
             base_target,
             &format!("{nonce}-base"),
             exclude_patterns,
         )?;
-    let (head_orphan, head_real_sha, head_included, head_skipped, head_samples) =
+    let (head_orphan, head_real_sha, head_dirty, head_included, head_excluded) =
         resolve_target_commit(
             repo_root,
             head_target,
             &format!("{nonce}-head"),
             exclude_patterns,
         )?;
-    for s in head_samples {
-        if excluded_samples.len() < 5 && !excluded_samples.contains(&s) {
-            excluded_samples.push(s);
-        }
-    }
+    excluded_set.extend(head_excluded);
+    let skipped_denied = excluded_set.len();
+    let excluded_samples: Vec<String> = excluded_set.into_iter().take(20).collect();
 
     // Per-run unique snapshot refs eliminate concurrent `verdict bench` races in the same repo!
     let base_ref = format!("refs/verdict/snap-{nonce}-base");
     let head_ref = format!("refs/verdict/snap-{nonce}-head");
+    let mut ref_guard = SnapRefGuard {
+        repo: repo_root,
+        refs: Vec::new(),
+    };
 
     git_out(repo_root, &["update-ref", &base_ref, &base_orphan], &[])?;
-    let head_ref_res = git_out(repo_root, &["update-ref", &head_ref, &head_orphan], &[]);
-    if head_ref_res.is_err() {
-        let _ = git_out(repo_root, &["update-ref", "-d", &base_ref], &[]);
-        head_ref_res?;
-    }
+    ref_guard.refs.push(base_ref.clone());
+    git_out(repo_root, &["update-ref", &head_ref, &head_orphan], &[])?;
+    ref_guard.refs.push(head_ref.clone());
 
     let abs_out = if out_bundle.is_absolute() {
         out_bundle.to_path_buf()
@@ -416,14 +483,12 @@ pub fn create_clean_bundle_targets(
             .join(out_bundle)
     };
     let out_str = abs_out.to_string_lossy().to_string();
-    let bundle_res = git_out(
+    git_out(
         repo_root,
         &["bundle", "create", &out_str, &base_ref, &head_ref],
         &[],
-    );
-    let _ = git_out(repo_root, &["update-ref", "-d", &base_ref], &[]);
-    let _ = git_out(repo_root, &["update-ref", "-d", &head_ref], &[]);
-    bundle_res?;
+    )?;
+    drop(ref_guard);
 
     let bytes = fs::metadata(&abs_out)
         .map_err(|e| format!("stat bundle: {e}"))?
@@ -432,10 +497,12 @@ pub fn create_clean_bundle_targets(
         bundle_path: abs_out,
         bytes,
         included_files: head_included,
-        skipped_denied: base_skipped + head_skipped,
+        skipped_denied,
         excluded_samples,
         base_commit_sha: base_real_sha,
         head_commit_sha: head_real_sha,
+        base_dirty,
+        head_dirty,
         base_ref_in_bundle: base_ref,
         head_ref_in_bundle: head_ref,
     })
