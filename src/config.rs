@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const CONFIG_CANDIDATES: [&str; 3] = [
-    ".config/verdict.toml",
     ".verdict/verdict.toml",
+    ".config/verdict.toml",
     "verdict.toml",
 ];
 
@@ -162,12 +162,18 @@ pub struct RepoConfig {
     pub cores: u32,
     #[serde(default = "default_rounds")]
     pub rounds: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, alias = "timeout_sec", skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_retention: Option<String>,
+    #[serde(default = "default_build_cache")]
+    pub build_cache: bool,
     #[serde(default = "default_exclude_patterns")]
     pub exclude: Vec<String>,
+}
+
+fn default_build_cache() -> bool {
+    true
 }
 
 impl RepoConfig {
@@ -277,6 +283,7 @@ impl RepoConfig {
             rounds: default_rounds(),
             timeout: None,
             log_retention: None,
+            build_cache: default_build_cache(),
             exclude: default_exclude_patterns(),
         })
     }
@@ -297,9 +304,10 @@ impl RepoConfig {
                 .log_retention
                 .clone()
                 .unwrap_or_else(|| "plan default (24h Free / 7d Paid)".into())),
+            "build_cache" => Ok(self.build_cache.to_string()),
             "exclude" => Ok(self.exclude.join(",")),
             _ => Err(format!(
-                "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, exclude."
+                "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
             )),
         }
     }
@@ -362,6 +370,11 @@ impl RepoConfig {
                     self.log_retention = Some(trimmed.to_string());
                 }
             }
+            "build_cache" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => self.build_cache = true,
+                "false" | "0" | "no" | "off" => self.build_cache = false,
+                _ => return Err("`build_cache` must be `true` or `false`.".into()),
+            },
             "exclude" => {
                 return Err(
                     "`exclude` cannot be overwritten with `config set`. Edit `verdict.toml` directly (or run `verdict config unset exclude` to restore defaults)."
@@ -387,10 +400,11 @@ impl RepoConfig {
             "rounds" => self.rounds = default_rounds(),
             "timeout" => self.timeout = None,
             "log_retention" => self.log_retention = None,
+            "build_cache" => self.build_cache = default_build_cache(),
             "exclude" => self.exclude = default_exclude_patterns(),
             _ => {
                 return Err(format!(
-                    "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, exclude."
+                    "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
                 ));
             }
         }
@@ -477,11 +491,11 @@ impl RepoConfig {
             (install.into(), bench.into())
         } else if repo_root.join("pyproject.toml").exists() || repo_root.join("requirements.txt").exists() {
             let build = if repo_root.join("requirements.txt").exists() {
-                "pip3 install --break-system-packages -r requirements.txt"
+                "python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt"
             } else {
-                "pip3 install --break-system-packages -e ."
+                "python3 -m venv .venv && .venv/bin/pip install -q -e ."
             };
-            (build.into(), "python3 bench.py".into())
+            (build.into(), ".venv/bin/python3 bench.py".into())
         } else if repo_root.join("CMakeLists.txt").exists() {
             (
                 "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel".into(),
@@ -551,6 +565,11 @@ impl RepoConfig {
                 .ok_or_else(|| "Physical cores must be an integer between 1 and 64.".to_string())?
         };
 
+        let cache_in = read_prompt(
+            "Enable private build cache for faster builds? (We never inspect your code; deletable anytime in your dashboard) [Y/n]: ",
+        )?;
+        let build_cache = !matches!(cache_in.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0");
+
         let cfg = Self {
             base,
             build,
@@ -559,6 +578,7 @@ impl RepoConfig {
             rounds: 1,
             timeout: None,
             log_retention: None,
+            build_cache,
             exclude: default_exclude_patterns(),
         };
         let path = cfg.save(repo_root)?;

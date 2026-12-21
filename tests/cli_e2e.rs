@@ -2,6 +2,7 @@
 //! - `verdict init` + `.verdict/config.toml`
 //! - `verdict bench --json --share level0` client-side secret/junk deny-list & bundle upload
 //! - `verdict balance` human & JSON output
+//! - `verdict plan usage` (show, on, off, pay) and the plan limits of `verdict bench`
 //! - `verdict mcp` authenticated stdio JSON-RPC 2.0 bridge
 
 use serde_json::{Value, json};
@@ -9,25 +10,131 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
-fn spawn_mock_api() -> (SocketAddr, Arc<AtomicUsize>) {
+/// The path and the JSON body of each POST that the mock API received.
+type PostLog = Arc<Mutex<Vec<(String, Value)>>>;
+
+/// Tokens that select the account of the mock API.
+const TOKEN_PRO: &str = "vrd_test_token";
+const TOKEN_FREE: &str = "vrd_test_free";
+const TOKEN_FREE_EMPTY: &str = "vrd_test_free_empty";
+const TOKEN_PRO_USAGE: &str = "vrd_test_pro_usage";
+const TOKEN_PRO_EMPTY: &str = "vrd_test_pro_empty";
+
+/// 2027-01-01 00:00 UTC.
+const NEXT_MONTH_UNIX: i64 = 1_798_761_600;
+/// 2027-01-15 00:00 UTC.
+const PERIOD_END_UNIX: i64 = 1_799_971_200;
+
+fn spawn_mock_api() -> (SocketAddr, Arc<AtomicUsize>, PostLog) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let uploaded_bytes = Arc::new(AtomicUsize::new(0));
     let up_clone = uploaded_bytes.clone();
+    let posts: PostLog = Arc::new(Mutex::new(Vec::new()));
+    let posts_clone = posts.clone();
 
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let up = up_clone.clone();
-            std::thread::spawn(move || handle_conn(stream, up));
+            let log = posts_clone.clone();
+            std::thread::spawn(move || handle_conn(stream, up, log));
         }
     });
-    (addr, uploaded_bytes)
+    (addr, uploaded_bytes, posts)
 }
 
-fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>) {
+/// The additional usage object of the mock account.
+fn mock_usage(token: &str) -> Value {
+    let (state, enabled, limit_usd, accrued) = match token {
+        TOKEN_FREE | TOKEN_FREE_EMPTY => ("unavailable", false, 0, 0),
+        TOKEN_PRO_EMPTY => ("off", false, 0, 0),
+        TOKEN_PRO_USAGE => ("on", true, 20, 0),
+        _ => ("on", true, 20, 3_250_000),
+    };
+    let headroom = if enabled { limit_usd * 1_000_000 - accrued } else { 0 };
+    json!({
+        "available": state != "unavailable",
+        "state": state,
+        "enabled": enabled,
+        "limit_usd": limit_usd,
+        "max_limit_usd": 20,
+        "auto_continue": false,
+        "auto_continue_available": true,
+        "max_auto_blocks": 10,
+        "period_blocks": 0,
+        "period_microusd": accrued,
+        "accrued_microusd": accrued,
+        "pending_microusd": 0,
+        "failed_microusd": 0,
+        "headroom_microusd": headroom
+    })
+}
+
+/// The balance object of the mock account.
+fn mock_balance(token: &str) -> Value {
+    let free_plan = matches!(token, TOKEN_FREE | TOKEN_FREE_EMPTY);
+    let credits: i64 = match token {
+        TOKEN_FREE => 1_250_000,
+        TOKEN_FREE_EMPTY | TOKEN_PRO_USAGE | TOKEN_PRO_EMPTY => 0,
+        _ => 48_750,
+    };
+    let usage = mock_usage(token);
+    let headroom = usage["headroom_microusd"].as_i64().unwrap();
+    let mut bal = json!({
+        "user_id": 1,
+        "plan": if free_plan { "free" } else { "pro" },
+        "card_verified": !free_plan,
+        "monthly_free_microusd": if free_plan { credits } else { 0 },
+        "monthly_plan_microusd": if free_plan { 0 } else { credits },
+        "grant_microusd": 0,
+        "ledger_microusd": credits,
+        "reserved_slices_microusd": 0,
+        "available_microusd": credits,
+        "available_core_minutes": credits as f64 / 2500.0,
+        "spendable_microusd": credits + headroom,
+        "additional_usage": usage,
+        "rate_microusd_per_core_min": 2500
+    });
+    // The API leaves the date out when the bucket is empty.
+    if free_plan && credits > 0 {
+        bal["monthly_free_expires_at"] = json!(NEXT_MONTH_UNIX);
+    }
+    if !free_plan && credits > 0 {
+        bal["monthly_plan_expires_at"] = json!(PERIOD_END_UNIX);
+    }
+    bal
+}
+
+/// The answer of the mock API to a change of the additional usage settings.
+fn mock_set_usage(token: &str, req: &Value) -> (u16, Value) {
+    let mut usage = mock_usage(token);
+    if let Some(limit) = req["limit_usd"].as_u64() {
+        if limit == 0 || limit > 20 {
+            return (
+                400,
+                json!({"error": "The limit must be between $1 and $20. Contact support for a higher limit."}),
+            );
+        }
+        usage["limit_usd"] = json!(limit);
+    }
+    if let Some(auto) = req["auto_continue"].as_bool() {
+        usage["auto_continue"] = json!(auto);
+    }
+    if let Some(enabled) = req["enabled"].as_bool() {
+        if enabled && usage["limit_usd"].as_u64() == Some(0) {
+            return (400, json!({"error": "Set a limit to turn on additional usage."}));
+        }
+        usage["enabled"] = json!(enabled);
+        usage["state"] = json!(if enabled { "on" } else { "off" });
+    }
+    (200, usage)
+}
+
+fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end = loop {
@@ -46,6 +153,14 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
     let mut first = head.lines().next().unwrap_or("").split_whitespace();
     let method = first.next().unwrap_or("");
     let path = first.next().unwrap_or("/");
+    let token = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("authorization")
+                .then(|| v.trim().trim_start_matches("Bearer ").to_string())
+        })
+        .unwrap_or_default();
     let content_len: usize = head
         .lines()
         .find_map(|l| {
@@ -64,6 +179,11 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             Ok(0) | Err(_) => break,
             Ok(n) => body.extend_from_slice(&tmp[..n]),
         }
+    }
+
+    let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    if method == "POST" {
+        posts.lock().unwrap().push((path.to_string(), req_json.clone()));
     }
 
     let (status, resp_json) = match (method, path) {
@@ -97,23 +217,48 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "card_svg_url": "https://verdict.build/s/s_mocktok/card.svg"
             }),
         ),
-        ("GET", "/v1/billing/balance") => (
+        ("GET", "/v1/billing/balance") => (200, mock_balance(&token)),
+        ("GET", "/v1/me") => (
             200,
-            json!({
-                "user_id": 1,
-                "plan": "payg",
-                "card_verified": true,
-                "welcome_microusd": 48750,
-                "weekly_free_microusd": 0,
-                "monthly_plan_microusd": 0,
-                "topup_microusd": 10000,
-                "ledger_microusd": 48750,
-                "reserved_slices_microusd": 0,
-                "available_microusd": 48750,
-                "available_core_minutes": 19.5,
-                "rate_microusd_per_core_min": 2500
-            }),
+            json!({"user": {"login": "dev", "email": "dev@verdict.build"}, "balance": mock_balance(&token)}),
         ),
+        ("GET", "/v1/billing/subscription") => {
+            let bal = mock_balance(&token);
+            (
+                200,
+                json!({
+                    "plan": bal["plan"],
+                    "status": if bal["plan"] == "free" { "none" } else { "active" },
+                    "card_verified": bal["card_verified"],
+                    "cancel_at_period_end": false,
+                    "current_period_end": bal["monthly_plan_expires_at"],
+                    "available_core_minutes": bal["available_core_minutes"],
+                    "available_microusd": bal["available_microusd"],
+                    "additional_usage": bal["additional_usage"]
+                }),
+            )
+        }
+        ("GET", "/v1/billing/additional-usage") => (200, mock_usage(&token)),
+        ("POST", "/v1/billing/additional-usage") => mock_set_usage(&token, &req_json),
+        ("POST", "/v1/billing/additional-usage/pay") => {
+            (404, json!({"error": "There is no failed payment."}))
+        }
+        ("POST", "/v1/billing/checkout") => {
+            if req_json["mode"].as_str().is_some_and(|m| m != "subscription") {
+                (400, json!({"error": "unknown checkout mode"}))
+            } else {
+                (
+                    200,
+                    json!({
+                        "checkout_url": "https://verdict.build/checkout/mock",
+                        "mode": "subscription",
+                        "description": "Verdict Pro",
+                        "live_checkout": true,
+                        "note": ""
+                    }),
+                )
+            }
+        }
         _ => (404, json!({"error": "not found"})),
     };
 
@@ -159,7 +304,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
     fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
 
-    let (api_addr, uploaded_bytes) = spawn_mock_api();
+    let (api_addr, uploaded_bytes, _posts) = spawn_mock_api();
     let bin = env!("CARGO_BIN_EXE_verdict");
 
     // 1. `verdict init` creates `.verdict/verdict.toml` (vanilla default), and `verdict config` works from subdirs!
@@ -347,7 +492,12 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(bal_out.status.success());
     let bal_txt = String::from_utf8_lossy(&bal_out.stdout);
     assert!(bal_txt.contains("19.5 core-min"));
-    assert!(bal_txt.contains("Welcome credits"));
+    assert!(bal_txt.contains("Plan credits"));
+    assert!(bal_txt.contains("billing period ends 2027-01-15"));
+    assert!(bal_txt.contains("Additional usage"));
+    assert!(bal_txt.contains("$3.25 of $20 used in the open block"));
+    assert!(!bal_txt.contains("Granted credits"));
+    assert!(!bal_txt.contains("Free plan credits"));
 
     // 4. `verdict mcp` stdio JSON-RPC bridge + SEP-2640 Skills Extension
     let mut mcp = Command::new(bin)
@@ -428,7 +578,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let bal_resp: Value = serde_json::from_str(lines[1]).unwrap();
     assert_eq!(
         bal_resp["result"]["structuredContent"]["available_usd"].as_f64(),
-        Some(0.0488)
+        Some(0.04875)
     );
 
     // Verify SEP-2640 skills/list + skills/get + resources/read digest & byte-length match!
@@ -483,4 +633,309 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(repo.join(".claude/skills/verdict-benchmark/SKILL.md").exists());
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Run `verdict` against the mock API as the account that `token` selects.
+fn run_verdict(api: SocketAddr, token: &str, dir: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(dir)
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_TOKEN", token)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn stdout_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).to_string()
+}
+
+/// The body of the last POST to `path`.
+fn last_post(posts: &PostLog, path: &str) -> Value {
+    posts
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(p, _)| p == path)
+        .map(|(_, body)| body.clone())
+        .unwrap_or_else(|| panic!("no POST to {path}"))
+}
+
+/// A repository with a `main` branch and two candidate branches (`opt`, `opt2`).
+fn init_bench_repo(repo: &Path) {
+    fs::create_dir_all(repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "dev")
+            .env("GIT_AUTHOR_EMAIL", "dev@verdict.build")
+            .env("GIT_COMMITTER_NAME", "dev")
+            .env("GIT_COMMITTER_EMAIL", "dev@verdict.build")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-b", "main"]);
+    fs::write(repo.join("bench.sh"), "sleep 0.18\n").unwrap();
+    run_git(&["add", "bench.sh"]);
+    run_git(&["commit", "-m", "base"]);
+    for (branch, body) in [("opt", "sleep 0.01\n"), ("opt2", "sleep 0.02\n")] {
+        run_git(&["checkout", "-b", branch, "main"]);
+        fs::write(repo.join("bench.sh"), body).unwrap();
+        run_git(&["commit", "-am", branch]);
+    }
+    run_git(&["checkout", "main"]);
+    let st = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(repo)
+        .args(["init", "--base", "main", "--build", "true", "--bench", "sh bench.sh"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(st.success());
+}
+
+#[test]
+fn plan_usage_shows_and_changes_additional_usage() {
+    const USAGE_PATH: &str = "/v1/billing/additional-usage";
+    let (api, _, posts) = spawn_mock_api();
+    let dir = std::env::temp_dir();
+
+    // Show: the state, the limits, the open block, the payment and the next action.
+    let show = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage"]);
+    assert!(show.status.success(), "{}", stderr_of(&show));
+    let txt = stdout_of(&show);
+    for want in [
+        "Additional usage        On",
+        "Limit                   $20 for each block",
+        "Largest limit           $20",
+        "Open block              $3.25 of $20 used",
+        "In payment              $0.00",
+        "Continue automatically  Off",
+        "Run `verdict plan usage off` to turn off additional usage.",
+    ] {
+        assert!(txt.contains(want), "missing `{want}` in:\n{txt}");
+    }
+    assert!(!txt.contains("Failed payment"));
+
+    let show_json = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "--json"]);
+    let parsed: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(parsed["state"], "on");
+    assert_eq!(parsed["accrued_microusd"], 3_250_000);
+
+    // An account that never set a limit sees how to set one.
+    let unset = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage"]);
+    let unset_txt = stdout_of(&unset);
+    assert!(unset_txt.contains("Additional usage        Off"));
+    assert!(unset_txt.contains("Limit                   Not set"));
+    assert!(unset_txt.contains("Run `verdict plan usage on --limit <usd>`"));
+
+    // A Free account sees that additional usage needs a paid plan.
+    let free = run_verdict(api, TOKEN_FREE, &dir, &["plan", "usage"]);
+    let free_txt = stdout_of(&free);
+    assert!(free_txt.contains("Not available"));
+    assert!(free_txt.contains("`verdict plan subscribe pro`"));
+
+    // On with a limit.
+    let on = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "15"]);
+    assert!(on.status.success(), "{}", stderr_of(&on));
+    assert_eq!(
+        last_post(&posts, USAGE_PATH),
+        json!({"enabled": true, "limit_usd": 15})
+    );
+    assert!(stdout_of(&on).contains("Additional usage is on. The limit is $15 for each block."));
+
+    // On with "continue automatically": one line gives the block and the largest total.
+    let auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto"]);
+    assert!(auto.status.success(), "{}", stderr_of(&auto));
+    assert_eq!(
+        last_post(&posts, USAGE_PATH),
+        json!({"enabled": true, "auto_continue": true})
+    );
+    let auto_txt = stdout_of(&auto);
+    assert!(auto_txt.contains(
+        "Continue automatically is on. When additional usage reaches $20, we charge your card and start a new $20 block. Your runs do not stop. We charge up to $200 in one billing period."
+    ));
+
+    let no_auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--no-auto"]);
+    assert!(no_auto.status.success());
+    assert_eq!(
+        last_post(&posts, USAGE_PATH),
+        json!({"enabled": true, "auto_continue": false})
+    );
+    assert!(stdout_of(&no_auto).contains("Continue automatically is off."));
+
+    let both = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto", "--no-auto"]);
+    assert!(!both.status.success());
+
+    // The API refuses a limit above the largest limit. The CLI shows the message of the API.
+    let too_high = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "50"]);
+    assert!(!too_high.status.success());
+    assert!(stderr_of(&too_high).contains("The limit must be between $1 and $20."));
+
+    // On without a limit, when no limit is set: the error names the option.
+    let no_limit = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage", "on"]);
+    assert!(!no_limit.status.success());
+    assert!(stderr_of(&no_limit).contains("`verdict plan usage on --limit <usd>`"));
+
+    // Off.
+    let off = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "off"]);
+    assert!(off.status.success(), "{}", stderr_of(&off));
+    assert_eq!(last_post(&posts, USAGE_PATH), json!({"enabled": false}));
+    let off_txt = stdout_of(&off);
+    assert!(off_txt.contains("Additional usage is off."));
+    assert!(off_txt.contains("($3.25) goes on your next renewal payment"));
+
+    // Pay, when no payment failed.
+    let pay = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "pay"]);
+    assert!(!pay.status.success());
+    assert!(stderr_of(&pay).contains("There is no failed payment."));
+
+    // The old command does not exist.
+    let topup = run_verdict(api, TOKEN_PRO, &dir, &["plan", "topup", "10"]);
+    assert!(!topup.status.success());
+    assert!(
+        !posts.lock().unwrap().iter().any(|(p, _)| p == "/v1/billing/checkout"),
+        "`verdict plan topup` must not start a checkout"
+    );
+
+    // `verdict plan` and `verdict whoami` show the plan credits and additional usage.
+    for cmd in [&["plan"][..], &["whoami"][..]] {
+        let out = run_verdict(api, TOKEN_PRO, &dir, cmd);
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        let txt = stdout_of(&out);
+        assert!(txt.contains("Plan credits"), "{txt}");
+        assert!(txt.contains("Additional usage   On"), "{txt}");
+    }
+}
+
+#[test]
+fn balance_and_bench_limits_follow_the_plan() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-plans-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("planrepo");
+    init_bench_repo(&repo);
+    let (api, _, _) = spawn_mock_api();
+
+    // Free plan: the monthly credits and the date when new credits come. No additional usage.
+    let free = run_verdict(api, TOKEN_FREE, &repo, &["balance"]);
+    assert!(free.status.success(), "{}", stderr_of(&free));
+    let free_txt = stdout_of(&free);
+    assert!(free_txt.contains("Free plan credits  500.0 core-min ($1.25) · new credits on 2027-01-01"));
+    assert!(!free_txt.contains("Plan credits "));
+    assert!(!free_txt.contains("Additional usage"));
+
+    // Free plan: 1 candidate, whatever credits the account holds.
+    let two = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "opt2", "--json"]);
+    assert!(!two.status.success());
+    let two_err = stderr_of(&two);
+    assert!(two_err.contains("Free plan supports up to 1 candidate"), "{two_err}");
+    assert!(two_err.contains("`verdict plan subscribe pro`"), "{two_err}");
+
+    let one = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "--json"]);
+    assert!(one.status.success(), "{}", stderr_of(&one));
+
+    // Free plan, credits used: the error points to the Pro plan.
+    let empty = run_verdict(api, TOKEN_FREE_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
+    assert!(!empty.status.success());
+    let empty_err = stderr_of(&empty);
+    assert!(empty_err.contains("You used the Free plan credits of this month."), "{empty_err}");
+    assert!(empty_err.contains("`verdict plan subscribe pro`"), "{empty_err}");
+
+    // Pro plan, credits used, additional usage on: the run starts.
+    let usage = run_verdict(api, TOKEN_PRO_USAGE, &repo, &["bench", "main", "opt", "opt2", "--json"]);
+    assert!(usage.status.success(), "{}", stderr_of(&usage));
+    let parsed: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    assert_eq!(parsed["results"].as_array().unwrap().len(), 2);
+
+    // Pro plan, credits used, additional usage off: the error points to `verdict plan usage`.
+    let off = run_verdict(api, TOKEN_PRO_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
+    assert!(!off.status.success());
+    let off_err = stderr_of(&off);
+    assert!(off_err.contains("`verdict plan usage on --limit 20`"), "{off_err}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn mcp_reads_additional_usage_and_never_changes_it() {
+    let (api, _, posts) = spawn_mock_api();
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_TOKEN", TOKEN_PRO)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let mut send = |id: u64, method: &str, params: Value| {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            )
+            .unwrap();
+        };
+        send(1, "initialize", json!({"protocolVersion": "2026-07-28"}));
+        send(2, "tools/list", json!({}));
+        send(3, "tools/call", json!({"name": "verdict_balance", "arguments": {}}));
+        send(
+            4,
+            "tools/call",
+            json!({"name": "verdict_checkout", "arguments": {"mode": "topup", "amount_usd": 10}}),
+        );
+        send(
+            5,
+            "tools/call",
+            json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
+        );
+    }
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 5);
+
+    // No tool changes additional usage. The checkout tool takes a plan only.
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    assert!(
+        !tools
+            .iter()
+            .any(|t| t["name"].as_str().unwrap().contains("usage"))
+    );
+    let checkout = tools.iter().find(|t| t["name"] == "verdict_checkout").unwrap();
+    let props = checkout["inputSchema"]["properties"].as_object().unwrap();
+    assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
+
+    // The balance has the new buckets and the additional usage state in dollars.
+    let bal = &lines[2]["result"]["structuredContent"];
+    assert_eq!(bal["plan"], "pro");
+    assert_eq!(bal["buckets_usd"]["plan_monthly"].as_f64(), Some(0.04875));
+    assert_eq!(bal["buckets_usd"]["free_monthly"].as_f64(), Some(0.0));
+    assert_eq!(bal["buckets_usd"]["granted"].as_f64(), Some(0.0));
+    assert_eq!(bal["additional_usage"]["state"], "on");
+    assert_eq!(bal["additional_usage"]["limit_usd"], 20);
+    assert_eq!(bal["additional_usage"]["open_block_usd"].as_f64(), Some(3.25));
+    assert_eq!(bal["additional_usage"]["headroom_usd"].as_f64(), Some(16.75));
+
+    // The old checkout mode is refused before a request goes to the API.
+    assert_eq!(lines[3]["result"]["isError"], true);
+    assert!(lines[4]["result"]["isError"].as_bool() != Some(true));
+    let sent = posts.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, "/v1/billing/checkout");
+    assert_eq!(sent[0].1, json!({"mode": "subscription", "plan": "pro"}));
 }

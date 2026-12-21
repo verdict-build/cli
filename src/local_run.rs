@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// Live progress snapshot emitted identically to remote `/v1/jobs/<id>` progress objects.
@@ -176,6 +176,9 @@ where
     let mut child = cmd.spawn().map_err(|e| format!("spawn `{cmd_str}`: {e}"))?;
     let child_pid = child.id();
 
+    let live_out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+
+    let live_stdout = std::sync::Arc::clone(&live_out);
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -183,6 +186,11 @@ where
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
+                }
+                if let Ok(mut g) = live_stdout.lock()
+                    && g.len() < 131_072
+                {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 }
                 if buf.len() < 65_536 {
                     let take = (65_536 - buf.len()).min(n);
@@ -193,6 +201,7 @@ where
         })
     });
 
+    let live_stderr = std::sync::Arc::clone(&live_out);
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -200,6 +209,11 @@ where
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
+                }
+                if let Ok(mut g) = live_stderr.lock()
+                    && g.len() < 131_072
+                {
+                    g.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 }
                 if buf.len() < 65_536 {
                     let take = (65_536 - buf.len()).min(n);
@@ -225,6 +239,7 @@ where
         cvar.notify_all();
     });
 
+    let mut sub_tick: usize = 0;
     let (wait_res, elapsed) = loop {
         if let Some(dl) = deadline
             && Instant::now() >= dl
@@ -252,10 +267,24 @@ where
             let _ = waiter_handle.join();
             break (sr, el);
         }
-        let (guard, timed_out) = cvar.wait_timeout(guard, Duration::from_millis(120)).unwrap();
+        let (guard, timed_out) = cvar.wait_timeout(guard, Duration::from_millis(16)).unwrap();
         let finished = guard.is_some();
         drop(guard);
         if !finished && timed_out.timed_out() {
+            let pending_out = live_out
+                .lock()
+                .ok()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !pending_out.is_empty() {
+                on_progress(&ProgressSnapshot {
+                    percent,
+                    phase: "output",
+                    message: &pending_out,
+                    elapsed: exec_start.elapsed(),
+                    tick: *tick,
+                });
+            }
             on_progress(&ProgressSnapshot {
                 percent,
                 phase,
@@ -263,7 +292,10 @@ where
                 elapsed: exec_start.elapsed(),
                 tick: *tick,
             });
-            *tick = tick.wrapping_add(1);
+            sub_tick = sub_tick.wrapping_add(1);
+            if sub_tick.is_multiple_of(7) {
+                *tick = tick.wrapping_add(1);
+            }
         }
     };
 
@@ -274,20 +306,17 @@ where
     let stderr = stderr_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
-    if follow_logs.load(Ordering::Relaxed) && (!out_txt.is_empty() || !stderr.is_empty()) {
-        let mut block = format!("=== {log_title} ===\n");
-        if !out_txt.is_empty() {
-            block.push_str(&out_txt);
-            block.push('\n');
-        }
-        if !stderr.is_empty() {
-            block.push_str(&stderr);
-            block.push('\n');
-        }
+    let _ = follow_logs;
+    let tail_out = live_out
+        .lock()
+        .ok()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    if !tail_out.is_empty() {
         on_progress(&ProgressSnapshot {
             percent,
             phase: "output",
-            message: &block,
+            message: &tail_out,
             elapsed: exec_start.elapsed(),
             tick: *tick,
         });

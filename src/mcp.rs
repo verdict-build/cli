@@ -112,7 +112,7 @@ fn parse_share_include(raw: &str) -> Result<&'static str, String> {
 }
 
 fn microusd_to_usd(micro: i64) -> f64 {
-    ((micro as f64) / 1_000_000.0 * 10_000.0).round() / 10_000.0
+    (micro as f64) / 1_000_000.0
 }
 
 fn format_clean_receipt_json(r: &Value) -> Value {
@@ -179,13 +179,30 @@ fn format_clean_receipt_json(r: &Value) -> Value {
     })
 }
 
+/// An agent must not raise the spend limit of its human. Additional usage is read-only here.
+const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not change additional usage. Ask the human to run `verdict plan usage on`, or to change it in the dashboard at https://verdict.build/dashboard. On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
+
+/// Add the note for agents to an error that tells the customer to change additional usage.
+fn with_additional_usage_note(msg: String) -> String {
+    if msg.contains("`verdict plan usage") && !msg.contains(ADDITIONAL_USAGE_AGENT_NOTE) {
+        format!("{msg} {ADDITIONAL_USAGE_AGENT_NOTE}")
+    } else {
+        msg
+    }
+}
+
 fn friendly_mcp_stop_reason(raw: &str) -> String {
     match raw.trim() {
         "spend_cap_reached" => "Spend limit (`max_usd`) reached".into(),
-        "out_of_credits" => "Credits ran out (use `verdict_checkout` to add credits)".into(),
+        "out_of_credits" => format!(
+            "The credits are used, and additional usage is off or at its limit. {ADDITIONAL_USAGE_AGENT_NOTE}"
+        ),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
-        "free_timeout" => "Reached the 5-minute Free plan duration limit".into(),
+        "free_timeout" => {
+            "The run reached the 5-minute limit of the Free plan. Use `verdict_checkout` to give the human a link to subscribe to Pro."
+                .into()
+        }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
         other
             if other.starts_with("create tmpfs workspace")
@@ -281,40 +298,47 @@ fn sanitize_job_summary(job: &Value) -> Value {
     obj
 }
 
+fn sanitize_additional_usage(usage: &Value) -> Value {
+    let usd = |key: &str| microusd_to_usd(usage[key].as_i64().unwrap_or(0));
+    json!({
+        "state": usage["state"],
+        "available": usage["available"],
+        "limit_usd": usage["limit_usd"],
+        "max_limit_usd": usage["max_limit_usd"],
+        "auto_continue": usage["auto_continue"],
+        "max_auto_blocks": usage["max_auto_blocks"],
+        "period_blocks": usage["period_blocks"],
+        "period_usd": usd("period_microusd"),
+        "open_block_usd": usd("accrued_microusd"),
+        "in_payment_usd": usd("pending_microusd"),
+        "failed_usd": usd("failed_microusd"),
+        "headroom_usd": usd("headroom_microusd"),
+        "note": "Read-only for agents. Only the human changes additional usage: `verdict plan usage` or https://verdict.build/dashboard.",
+    })
+}
+
 fn sanitize_balance(bal: &Value) -> Value {
     let rate = bal["rate_microusd_per_core_min"].as_i64().unwrap_or(2_500);
     let avail = bal["available_microusd"].as_i64().unwrap_or(0);
-    let lots: Vec<Value> = bal["topup_lots"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|l| {
-                    let rem = l["remaining_microusd"].as_i64()?;
-                    let exp = l["expires_at"].as_i64()?;
-                    (rem > 0).then(|| {
-                        json!({
-                            "remaining_usd": microusd_to_usd(rem),
-                            "expires_at": exp,
-                        })
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let spendable = bal["spendable_microusd"].as_i64().unwrap_or(avail);
     let mut obj = json!({
         "plan": bal["plan"],
         "available_usd": microusd_to_usd(avail),
         "available_core_minutes": bal["available_core_minutes"],
+        "spendable_usd": microusd_to_usd(spendable),
         "rate_usd_per_core_min": microusd_to_usd(rate),
         "buckets_usd": {
-            "weekly_free": microusd_to_usd(bal["weekly_free_microusd"].as_i64().unwrap_or(0)),
-            "welcome": microusd_to_usd(bal["welcome_microusd"].as_i64().unwrap_or(0)),
-            "monthly_plan": microusd_to_usd(bal["monthly_plan_microusd"].as_i64().unwrap_or(0)),
-            "prepaid": microusd_to_usd(bal["topup_microusd"].as_i64().unwrap_or(0)),
-        }
+            "free_monthly": microusd_to_usd(bal["monthly_free_microusd"].as_i64().unwrap_or(0)),
+            "plan_monthly": microusd_to_usd(bal["monthly_plan_microusd"].as_i64().unwrap_or(0)),
+            "granted": microusd_to_usd(bal["grant_microusd"].as_i64().unwrap_or(0)),
+        },
+        "additional_usage": sanitize_additional_usage(&bal["additional_usage"]),
     });
-    if !lots.is_empty() {
-        obj["prepaid_lots"] = Value::Array(lots);
+    if let Some(ts) = bal["monthly_free_expires_at"].as_i64() {
+        obj["free_monthly_renews_at"] = json!(ts);
+    }
+    if let Some(ts) = bal["monthly_plan_expires_at"].as_i64() {
+        obj["plan_monthly_expires_at"] = json!(ts);
     }
     obj
 }
@@ -353,22 +377,31 @@ fn terminate_pid(pid: u32) {
 /// Reload credentials per request so `verdict login` / `verdict logout` take effect immediately
 /// without restarting `verdict mcp`.
 fn effective_api_client(base: &ApiClient) -> ApiClient {
+    let env_url = std::env::var("VERDICT_API_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     if let Ok(env_tok) = std::env::var("VERDICT_TOKEN")
         && !env_tok.trim().is_empty()
     {
-        return ApiClient::new(&base.base_url, Some(env_tok));
+        return ApiClient::new(env_url.as_deref().unwrap_or(&base.base_url), Some(env_tok));
     }
     match Credentials::load() {
         Ok(Some(c)) => ApiClient::new(
-            if c.api_url.is_empty() {
-                &base.base_url
-            } else {
-                &c.api_url
-            },
+            env_url
+                .as_deref()
+                .or_else(|| (!c.api_url.is_empty()).then_some(c.api_url.as_str()))
+                .unwrap_or(&base.base_url),
             Some(c.api_token),
         ),
-        Ok(None) => ApiClient::new(&base.base_url, base.bearer_token.clone()),
-        Err(_) => base.clone(),
+        Ok(None) => ApiClient::new(
+            env_url.as_deref().unwrap_or(&base.base_url),
+            base.bearer_token.clone(),
+        ),
+        Err(_) => ApiClient::new(
+            env_url.as_deref().unwrap_or(&base.base_url),
+            base.bearer_token.clone(),
+        ),
     }
 }
 
@@ -549,7 +582,7 @@ fn handle_rpc_with_children(
                 "capabilities": server_capabilities_json(),
                 "serverInfo": {"name": "verdict", "version": env!("CARGO_PKG_VERSION")},
                 "instructions": format!(
-                    "Use `{SKILL_MD_URI}` for the bare-metal A/B benchmarking workflow. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`."
+                    "Use `{SKILL_MD_URI}` for the bare-metal A/B benchmarking workflow. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Additional usage is read-only for agents: when the credits are used, ask the human to run `verdict plan usage on` or to change it in the dashboard at https://verdict.build/dashboard."
                 )
             }))
         }
@@ -662,6 +695,7 @@ fn handle_rpc_with_children(
                             "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
                             "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
                             "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
+                            "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
                             "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
                         },
                         "additionalProperties": false,
@@ -748,7 +782,8 @@ fn handle_rpc_with_children(
                                 "enum": ["none", "runtime", "runtime,symbols"],
                                 "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, or `runtime,symbols`."
                             },
-                            "label": {"type": "string", "description": "Optional label for this share link."}
+                            "label": {"type": "string", "description": "Optional label for this share link."},
+                            "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the public share page and card."}
                         },
                         "required": ["run_id"]
                     }
@@ -769,7 +804,7 @@ fn handle_rpc_with_children(
                 {
                     "name": "verdict_balance",
                     "title": "Check Compute Balance",
-                    "description": "Inspect live available Verdict compute balance in USD and core-minutes, active plan tier, and credit buckets.",
+                    "description": "Inspect the available Verdict credits in USD and core-minutes, the plan, the credit buckets (`free_monthly`, `plan_monthly`, `granted`) and the additional usage state. Additional usage is read-only for agents: only the human changes it.",
                     "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
                     "inputSchema": {"type": "object", "properties": {}}
                 },
@@ -790,16 +825,14 @@ fn handle_rpc_with_children(
                 {
                     "name": "verdict_checkout",
                     "title": "Create Checkout Link",
-                    "description": "Generate a checkout URL for the human to subscribe/switch to `pro` or `max`, or purchase a `$10–$10,000` prepaid credit top-up.",
+                    "description": "Generate a checkout URL for the human to subscribe or switch to the `pro` or `max` plan.",
                     "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
                     "inputSchema": {
                         "type": "object",
                         "properties": {
-                            "mode": {"type": "string", "enum": ["subscription", "topup"], "description": "Checkout mode: `subscription` or `topup`."},
-                            "plan": {"type": "string", "enum": ["pro", "max"], "description": "Target plan (required when `mode` is `subscription`)."},
-                            "amount_usd": {"type": "integer", "minimum": 10, "maximum": 10000, "description": "Top-up amount in whole USD dollars (required when `mode` is `topup`)."}
+                            "plan": {"type": "string", "enum": ["pro", "max"], "description": "Target plan."}
                         },
-                        "required": ["mode"]
+                        "required": ["plan"]
                     }
                 },
                 {
@@ -903,6 +936,7 @@ fn dispatch_tool(
                 "timeout",
                 "fail_on_regression",
                 "share",
+                "build_cache",
                 "wait",
             ];
             if let Some(obj) = args.as_object() {
@@ -1061,21 +1095,45 @@ fn dispatch_tool(
                 };
                 cmd.arg("--timeout").arg(t.to_string());
             }
+            let mut want_fail_on_reg = false;
             if let Some(v) = args.get("fail_on_regression") {
                 let Some(b) = v.as_bool() else {
                     return Err(ToolDispatchErr::ToolError(
                         "`fail_on_regression` must be a boolean.".into(),
                     ));
                 };
-                if b {
-                    cmd.arg("--fail-on-regression");
-                }
+                want_fail_on_reg = b;
             }
+            let mut share_arg: Option<String> = None;
             if let Some(v) = args.get("share") {
                 let Some(s) = v.as_str() else {
                     return Err(ToolDispatchErr::ToolError("`share` must be a string.".into()));
                 };
+                let trimmed = s.trim();
+                // M-23: `share: "none"` (or empty) means NO public share link!
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("none") {
+                    share_arg = Some(trimmed.to_string());
+                }
+            }
+            // M-07: Never silently drop `fail_on_regression` or `share` when `wait: false`!
+            if !wait_for_done && !is_local && (want_fail_on_reg || share_arg.is_some()) {
+                return Err(ToolDispatchErr::ToolError(
+                    "`fail_on_regression` and `share` require `wait: true` (asynchronous submission returns before results exist). Pass `wait: true`, or call `verdict_results` / `verdict_share` after completion.".into(),
+                ));
+            }
+            if want_fail_on_reg {
+                cmd.arg("--fail-on-regression");
+            }
+            if let Some(ref s) = share_arg {
                 cmd.arg("--share").arg(s);
+            }
+            if let Some(v) = args.get("build_cache") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError("`build_cache` must be a boolean.".into()));
+                };
+                if !b {
+                    cmd.arg("--no-build-cache");
+                }
             }
             // Terminate flags with `--` so targets starting with `-` can never be parsed as flags!
             cmd.arg("--").arg(base);
@@ -1117,6 +1175,7 @@ fn dispatch_tool(
                         };
                         truncate_echo(d, 800)
                     });
+                let err_msg = with_additional_usage_note(err_msg);
                 // Preserve structured partial / multi-candidate stdout JSON so agents NEVER lose
                 // run_ids, costs, or succeeded candidates when one candidate fails!
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
@@ -1233,40 +1292,29 @@ fn dispatch_tool(
             .get_json("/v1/billing/subscription")
             .map_err(ToolDispatchErr::ToolError),
         "verdict_checkout" => {
-            let mode = args
+            if args
                 .get("mode")
                 .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if mode != "subscription" && mode != "topup" {
+                .is_some_and(|m| m.trim() != "subscription")
+            {
                 return Err(ToolDispatchErr::ToolError(
-                    "`mode` is required and must be `subscription` or `topup`.".into(),
+                    "This tool creates subscription links only. Give `plan` as `pro` or `max`."
+                        .into(),
                 ));
             }
-            if mode == "topup" {
-                match args.get("amount_usd") {
-                    Some(v) if v.as_u64().is_some_and(|n| (10..=10_000).contains(&n)) => {}
-                    _ => {
-                        return Err(ToolDispatchErr::ToolError(
-                            "`amount_usd` must be a whole number of dollars between 10 and 10000."
-                                .into(),
-                        ));
-                    }
+            let plan = match args.get("plan").and_then(Value::as_str) {
+                Some(p @ ("pro" | "max")) => p,
+                _ => {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`plan` is required and must be `pro` or `max`.".into(),
+                    ));
                 }
-            }
-            if mode == "subscription" {
-                match args.get("plan").and_then(Value::as_str) {
-                    Some("pro" | "max") => {}
-                    _ => {
-                        return Err(ToolDispatchErr::ToolError(
-                            "`plan` is required for `subscription` mode and must be `pro` or `max`."
-                                .into(),
-                        ));
-                    }
-                }
-            }
+            };
             let out: Value = api
-                .post_json("/v1/billing/checkout", args)
+                .post_json(
+                    "/v1/billing/checkout",
+                    &json!({"mode": "subscription", "plan": plan}),
+                )
                 .map_err(ToolDispatchErr::ToolError)?;
             if out["live_checkout"].as_bool() == Some(false) {
                 let note = out["note"]
@@ -1306,10 +1354,11 @@ fn dispatch_tool(
                 .unwrap_or("none");
             let level_wire = parse_share_include(inc_raw).map_err(ToolDispatchErr::ToolError)?;
             let label = args.get("label").and_then(Value::as_str).unwrap_or("");
+            let hide_repo = args.get("hide_repo").and_then(Value::as_bool).unwrap_or(false);
             let link: Value = api
                 .post_json(
                     &format!("/v1/receipts/{id}/shares"),
-                    &json!({"disclosure_level": level_wire, "label": label}),
+                    &json!({"disclosure_level": level_wire, "label": label, "hide_repo": hide_repo}),
                 )
                 .map_err(ToolDispatchErr::ToolError)?;
             Ok(json!({
@@ -1319,6 +1368,7 @@ fn dispatch_tool(
                 "card_svg_url": link["card_svg_url"],
                 "include": inc_raw,
                 "label": link["label"],
+                "hide_repo": link["hide_repo"],
             }))
         }
         "verdict_share_revoke" => {

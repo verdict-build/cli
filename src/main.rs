@@ -8,6 +8,7 @@ use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verdict_cli::api::ApiClient;
@@ -108,6 +109,9 @@ enum Cmd {
         /// Do not save raw stdout/stderr logs anywhere (shorthand for `--log-retention 0`).
         #[arg(long)]
         no_logs: bool,
+        /// Disable the private per-repo build cache for this run.
+        #[arg(long)]
+        no_build_cache: bool,
         /// Stream raw build & benchmark stdout/stderr output live as each step completes.
         #[arg(long, short)]
         follow: bool,
@@ -148,12 +152,12 @@ enum Cmd {
         #[arg(long, default_value_t = 20)]
         limit: u32,
     },
-    /// Download clean structured JSON results for a completed run.
+    /// Show summary results for a completed run (pass `--json` for structured JSON).
     Results {
         /// Run ID (e.g. `run_9f0d39a5c5`).
         run_id: String,
     },
-    /// View raw build & benchmark stdout/stderr logs for a run (or stream live with `-f`).
+    /// View raw build & benchmark stdout/stderr logs for a run (or follow live if active).
     Logs {
         /// Run ID (e.g. `run_9f0d39a5c5`).
         run_id: String,
@@ -163,6 +167,9 @@ enum Cmd {
         /// Show terse phase timeline milestones instead of raw stdout/stderr logs.
         #[arg(long)]
         events: bool,
+        /// Omit the TLDR result summary at the end of logs.
+        #[arg(long)]
+        no_summary: bool,
     },
     /// Create, list, or revoke shareable report links + 1200x630 summary card SVGs.
     Share {
@@ -174,6 +181,9 @@ enum Cmd {
         /// Optional human label for this share link.
         #[arg(long)]
         label: Option<String>,
+        /// Hide the repository name on the public share page and card.
+        #[arg(long)]
+        hide_repo: bool,
         /// List existing share links for `RUN_ID`.
         #[arg(long)]
         list: bool,
@@ -209,7 +219,7 @@ enum Cmd {
         #[arg(long)]
         markdown: bool,
     },
-    /// Manage your plan, subscription, and prepaid top-ups.
+    /// Manage your plan, subscription and additional usage.
     Plan {
         #[command(subcommand)]
         action: Option<PlanCmd>,
@@ -309,14 +319,34 @@ enum PlanCmd {
     /// Re-enable a subscription that was scheduled to cancel.
     #[command(visible_alias = "resume")]
     Enable,
-    /// Buy 1:1 prepaid compute credits (`$10+`, 12-month expiry).
-    Topup {
-        /// Amount in USD (integer, minimum 10).
-        amount_usd: u64,
-        /// Print the checkout URL without automatically opening your browser.
-        #[arg(long)]
-        no_browser: bool,
+    /// Show or change additional usage (Pro and Max plans).
+    #[command(
+        after_help = "Examples:\n  verdict plan usage                  Show the additional usage state\n  verdict plan usage on --limit 20    Turn on additional usage with a $20 limit\n  verdict plan usage on --auto        Continue automatically when a block is full\n  verdict plan usage off              Turn off additional usage\n  verdict plan usage pay              Send a failed payment again"
+    )]
+    Usage {
+        #[command(subcommand)]
+        action: Option<UsageCmd>,
     },
+}
+
+#[derive(Subcommand)]
+enum UsageCmd {
+    /// Turn on additional usage. This opens a new block after a full block is paid.
+    On {
+        /// Limit in whole USD. The limit is the size of one block.
+        #[arg(long, value_name = "USD", value_parser = clap::value_parser!(u64).range(1..))]
+        limit: Option<u64>,
+        /// When a block is full, charge your card and open a new block. Runs do not stop.
+        #[arg(long, conflicts_with = "no_auto")]
+        auto: bool,
+        /// When a block is full, stop the runs.
+        #[arg(long)]
+        no_auto: bool,
+    },
+    /// Turn off additional usage. The usage of the open block goes on the next renewal payment.
+    Off,
+    /// Send a failed additional usage payment again.
+    Pay,
 }
 
 #[derive(Subcommand)]
@@ -355,16 +385,25 @@ enum SkillCmd {
 }
 
 fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
-    let saved = Credentials::load()?;
+    let explicit_tok = cli
+        .token
+        .as_deref()
+        .map(|s| s.trim().trim_matches('"').to_string())
+        .filter(|s| !s.is_empty());
+    // M-60: A valid explicit `VERDICT_TOKEN` / `--token` must NEVER be blocked by a corrupt
+    // credentials file on disk.
+    let saved = if explicit_tok.is_some() {
+        Credentials::load().ok().flatten()
+    } else {
+        Credentials::load()?
+    };
     let url = cli
         .api_url
         .clone()
-        .or_else(|| saved.as_ref().map(|c| c.api_url.clone()))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| saved.as_ref().map(|c| c.api_url.clone()).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| DEFAULT_API_URL.into());
-    let tok = cli
-        .token
-        .clone()
-        .or_else(|| saved.as_ref().map(|c| c.api_token.clone()));
+    let tok = explicit_tok.or_else(|| saved.as_ref().map(|c| c.api_token.clone()));
     let upload = cli
         .worker_upload_url
         .clone()
@@ -432,10 +471,261 @@ fn fmt_utc_date(unix_sec: i64) -> String {
 
 fn title_plan(plan: &str) -> &'static str {
     match plan {
-        "payg" => "Pay As You Go",
         "pro" => "Pro",
         "max" => "Max",
         _ => "Free",
+    }
+}
+
+fn is_paid_plan(plan: &str) -> bool {
+    matches!(plan, "pro" | "max")
+}
+
+/// A whole dollar amount, for example `$1,000`.
+fn fmt_whole_usd(usd: u64) -> String {
+    format!("${}", format_with_commas(usd))
+}
+
+/// Additional usage in one billing period above which the Max plan costs less than Pro.
+const MAX_PLAN_OFFER_MICROUSD: i64 = 80_000_000;
+
+/// The additional usage object of the API.
+struct AdditionalUsage {
+    state: String,
+    available: bool,
+    limit_usd: u64,
+    max_limit_usd: u64,
+    auto_continue: bool,
+    auto_continue_available: bool,
+    max_auto_blocks: u64,
+    period_blocks: u64,
+    period_microusd: i64,
+    accrued_microusd: i64,
+    pending_microusd: i64,
+    failed_microusd: i64,
+}
+
+impl AdditionalUsage {
+    fn from_json(v: &Value) -> Self {
+        let int = |key: &str| v[key].as_u64().unwrap_or(0);
+        let amount = |key: &str| v[key].as_i64().unwrap_or(0).max(0);
+        Self {
+            state: v["state"].as_str().unwrap_or("unavailable").to_string(),
+            available: v["available"].as_bool().unwrap_or(false),
+            limit_usd: int("limit_usd"),
+            max_limit_usd: int("max_limit_usd"),
+            auto_continue: v["auto_continue"].as_bool().unwrap_or(false),
+            auto_continue_available: v["auto_continue_available"].as_bool().unwrap_or(false),
+            max_auto_blocks: int("max_auto_blocks"),
+            period_blocks: int("period_blocks"),
+            period_microusd: amount("period_microusd"),
+            accrued_microusd: amount("accrued_microusd"),
+            pending_microusd: amount("pending_microusd"),
+            failed_microusd: amount("failed_microusd"),
+        }
+    }
+
+    /// The state in plain words.
+    fn state_words(&self) -> String {
+        match self.state.as_str() {
+            "unavailable" => "Not available".into(),
+            "off" => "Off".into(),
+            "on" => "On".into(),
+            "limit_reached" => "On. The block is full. The payment is in progress.".into(),
+            "payment_pending" => {
+                "The block is full. Runs are stopped. The payment is in progress.".into()
+            }
+            "payment_failed" => "A payment failed. New runs are stopped.".into(),
+            other => strip_terminal_escapes(other),
+        }
+    }
+
+    /// One short line for the outputs that show the balance.
+    fn summary(&self) -> String {
+        match self.state.as_str() {
+            "on" => format!(
+                "On · {} of {} used in the open block",
+                fmt_usd(self.accrued_microusd),
+                fmt_whole_usd(self.limit_usd)
+            ),
+            "off" => "Off (`verdict plan usage on` turns it on)".into(),
+            "limit_reached" => "On · the block is full · the payment is in progress".into(),
+            "payment_pending" => format!(
+                "Runs are stopped · payment of {} in progress",
+                fmt_usd(self.pending_microusd)
+            ),
+            "payment_failed" => format!(
+                "Payment of {} failed (`verdict plan usage pay`)",
+                fmt_usd(self.failed_microusd)
+            ),
+            _ if self.max_limit_usd == 0 => "Not available for this account".into(),
+            _ => "Not available while the plan is set to cancel".into(),
+        }
+    }
+
+    /// What the customer does next.
+    fn next_action(&self) -> String {
+        match self.state.as_str() {
+            "payment_failed" => format!(
+                "Update your payment method. Then run `verdict plan usage pay` to pay {}.",
+                fmt_usd(self.failed_microusd)
+            ),
+            "on" => "No action is necessary. Run `verdict plan usage off` to turn off additional usage."
+                .into(),
+            "limit_reached" => "The payment is in progress. Try again in a minute.".into(),
+            "payment_pending" => {
+                "Wait for the payment. Then run `verdict plan usage on` to open a new block.".into()
+            }
+            "off" if self.limit_usd == 0 => format!(
+                "Run `verdict plan usage on --limit <usd>` to turn on additional usage. The largest limit is {}.",
+                fmt_whole_usd(self.max_limit_usd)
+            ),
+            "off" if self.period_blocks > 0 && self.accrued_microusd == 0 => {
+                "Run `verdict plan usage on` to open a new block.".into()
+            }
+            "off" => "Run `verdict plan usage on` to turn on additional usage.".into(),
+            _ if self.max_limit_usd == 0 => {
+                "Additional usage is not available for this account. Contact support.".into()
+            }
+            _ => "Additional usage needs a Pro or Max plan. Run `verdict plan subscribe pro` to subscribe. If your plan is set to cancel, run `verdict plan enable`."
+                .into(),
+        }
+    }
+
+    /// The text of the "Continue automatically" option, with the two amounts of the account.
+    fn auto_continue_text(&self) -> String {
+        let block = fmt_whole_usd(self.limit_usd);
+        let total = fmt_whole_usd(self.limit_usd.saturating_mul(self.max_auto_blocks));
+        format!(
+            "When additional usage reaches {block}, we charge your card and start a new {block} block. Your runs do not stop. We charge up to {total} in one billing period. You can turn this off at any time."
+        )
+    }
+}
+
+/// Print the full additional usage state (`verdict plan usage`).
+fn print_additional_usage(u: &AdditionalUsage) {
+    const W: usize = 24;
+    println!("{:<W$}{}", "Additional usage", u.state_words());
+    let no_amounts = u.accrued_microusd + u.pending_microusd + u.failed_microusd == 0;
+    if u.state == "unavailable" && no_amounts {
+        // The limits and the amounts have no meaning for an account that cannot use it.
+        println!("\n{}", u.next_action());
+        return;
+    }
+    if u.limit_usd > 0 {
+        println!("{:<W$}{} for each block", "Limit", fmt_whole_usd(u.limit_usd));
+    } else {
+        println!("{:<W$}Not set", "Limit");
+    }
+    println!(
+        "{:<W$}{} (contact support for a higher limit)",
+        "Largest limit",
+        fmt_whole_usd(u.max_limit_usd)
+    );
+    if u.limit_usd > 0 {
+        println!(
+            "{:<W$}{} of {} used",
+            "Open block",
+            fmt_usd(u.accrued_microusd),
+            fmt_whole_usd(u.limit_usd)
+        );
+    } else {
+        println!("{:<W$}{} used", "Open block", fmt_usd(u.accrued_microusd));
+    }
+    println!("{:<W$}{}", "In payment", fmt_usd(u.pending_microusd));
+    if u.failed_microusd > 0 {
+        println!("{:<W$}{}", "Failed payment", fmt_usd(u.failed_microusd));
+    }
+    let auto = if u.auto_continue {
+        format!(
+            "On (up to {} blocks, {} in one billing period)",
+            u.max_auto_blocks,
+            fmt_whole_usd(u.limit_usd.saturating_mul(u.max_auto_blocks))
+        )
+    } else if u.auto_continue_available {
+        "Off (`verdict plan usage on --auto` turns it on)".to_string()
+    } else {
+        "Off (available after your first renewal payment)".to_string()
+    };
+    println!("{:<W$}{auto}", "Continue automatically");
+    println!(
+        "{:<W$}{} of additional usage · {} full block{}",
+        "This billing period",
+        fmt_usd(u.period_microusd),
+        u.period_blocks,
+        if u.period_blocks == 1 { "" } else { "s" }
+    );
+    println!("\n{}", u.next_action());
+}
+
+/// Print the credit rows of a balance object, and the additional usage row on a paid plan.
+fn print_credit_rows(bal: &Value, width: usize) {
+    let plan = bal["plan"].as_str().unwrap_or("free");
+    let rate = bal["rate_microusd_per_core_min"].as_u64().unwrap_or(2_500) as f64;
+    let row = |label: &str, micro: i64, note: String| {
+        println!(
+            "{:<width$}{} core-min ({}){note}",
+            label,
+            fmt_core_min((micro.max(0) as f64) / rate.max(1.0)),
+            fmt_usd(micro)
+        );
+    };
+    let free_u = bal["monthly_free_microusd"].as_i64().unwrap_or(0);
+    if plan == "free" || free_u > 0 {
+        let note = match bal["monthly_free_expires_at"].as_i64() {
+            Some(ts) => format!(" · new credits on {}", fmt_utc_date(ts)),
+            None => " · new credits on the first day of the next month".into(),
+        };
+        row("Free plan credits", free_u, note);
+    }
+    let plan_u = bal["monthly_plan_microusd"].as_i64().unwrap_or(0);
+    if is_paid_plan(plan) || plan_u > 0 {
+        let note = bal["monthly_plan_expires_at"]
+            .as_i64()
+            .map(|ts| format!(" · billing period ends {}", fmt_utc_date(ts)))
+            .unwrap_or_default();
+        row("Plan credits", plan_u, note);
+    }
+    let grant_u = bal["grant_microusd"].as_i64().unwrap_or(0);
+    if grant_u > 0 {
+        row("Granted credits", grant_u, String::new());
+    }
+    if is_paid_plan(plan) {
+        let usage = AdditionalUsage::from_json(&bal["additional_usage"]);
+        println!("{:<width$}{}", "Additional usage", usage.summary());
+        if plan == "pro" && usage.period_microusd > MAX_PLAN_OFFER_MICROUSD {
+            println!(
+                "\nYou used {} of additional usage in this billing period. The Max plan costs less at this usage. Run `verdict plan subscribe max`.",
+                fmt_usd(usage.period_microusd)
+            );
+        }
+    }
+}
+
+/// What the customer can do when the account cannot pay for a new run.
+fn no_funds_hint(bal: &Value) -> String {
+    let usage = AdditionalUsage::from_json(&bal["additional_usage"]);
+    if usage.failed_microusd > 0 {
+        return "A payment for additional usage failed. Update your payment method, then run `verdict plan usage pay`.".into();
+    }
+    if !is_paid_plan(bal["plan"].as_str().unwrap_or("free")) {
+        let when = match bal["monthly_free_expires_at"].as_i64() {
+            Some(ts) => fmt_utc_date(ts),
+            None => "the first day of the next month".into(),
+        };
+        return format!(
+            "You used the Free plan credits of this month. New credits come on {when}. Run `verdict plan subscribe pro` to continue now."
+        );
+    }
+    match usage.state.as_str() {
+        "payment_pending" => "You reached your additional usage limit. The payment is in progress. Then run `verdict plan usage on` to continue.".into(),
+        "limit_reached" => "You reached your additional usage limit. The payment for the last block is in progress. Try again in a minute.".into(),
+        _ if usage.available && usage.limit_usd > 0 => "You used the credits of this billing period. Additional usage is off. Run `verdict plan usage on` to continue.".into(),
+        _ if usage.available => format!(
+            "You used the credits of this billing period. Run `verdict plan usage on --limit {}` to turn on additional usage, or wait for the renewal.",
+            usage.max_limit_usd
+        ),
+        _ => "You used the credits of this billing period. New credits come with the renewal.".into(),
     }
 }
 
@@ -533,11 +823,14 @@ fn friendly_stop_reason(raw: &str) -> String {
     let trimmed = clean.trim();
     match trimmed {
         "spend_cap_reached" => "Spend limit (`--max-usd`) reached".into(),
-        "out_of_credits" => "Credits ran out (`verdict plan topup 10` to add more)".into(),
+        "out_of_credits" => {
+            "The credits are used (Pro and Max: `verdict plan usage`; Free: `verdict plan subscribe pro`)"
+                .into()
+        }
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "Reached the 5-minute Free plan duration limit (`verdict plan topup 10` to lift it)"
+            "The run reached the 5-minute limit of the Free plan (`verdict plan subscribe pro` removes this limit)"
                 .into()
         }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
@@ -621,6 +914,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 rounds: 1,
                 timeout: None,
                 log_retention: None,
+                build_cache: true,
                 exclude: default_exclude_patterns(),
             };
             let path = cfg.save(&repo_root)?;
@@ -820,48 +1114,60 @@ fn run(cli: Cli) -> Result<(), String> {
                 let login = user["login"].as_str().unwrap_or("unknown");
                 let email = user["email"].as_str().unwrap_or("");
                 let plan = title_plan(bal["plan"].as_str().unwrap_or("free"));
-                let card_verified = bal["card_verified"].as_bool().unwrap_or(false);
                 let rate = bal["rate_microusd_per_core_min"].as_u64().unwrap_or(2_500) as f64;
                 let avail_u = bal["available_microusd"].as_i64().unwrap_or(0);
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
 
-                println!("{:<15}{login}", "Account");
+                println!("{:<19}{login}", "Account");
                 if !email.is_empty() {
-                    println!("{:<15}{email}", "Email");
+                    println!("{:<19}{email}", "Email");
                 }
-                println!("{:<15}{plan}", "Plan");
+                println!("{:<19}{plan}", "Plan");
                 if let Some(cap) = user["token_max_run_microusd"].as_i64() {
-                    println!("{:<15}{} per run", "Token cap", fmt_usd(cap));
-                }
-                if plan == "Free" {
-                    println!(
-                        "{:<15}{}",
-                        "Weekly bonus",
-                        if card_verified {
-                            "15 core-min/week active"
-                        } else {
-                            "Unlocks after your first $10+ top-up or subscription"
-                        }
-                    );
+                    println!("{:<19}{} per run", "Token cap", fmt_usd(cap));
                 }
                 println!(
-                    "{:<15}{} core-min ({})",
+                    "{:<19}{} core-min ({})",
                     "Available",
                     fmt_core_min(avail_min),
                     fmt_usd(avail_u)
                 );
+                print_credit_rows(bal, 19);
             }
             Ok(())
         }
         Cmd::Logout => {
-            // Revoke the current API token server-side before removing local credentials.
-            if let Ok((api, _)) = resolve_client(&cli) {
-                let _ = api.post_json::<_, Value>("/v1/auth/logout", &json!({}));
+            // M-18: Revoke ONLY the saved local session credentials — NEVER revoke an ambient
+            // CI/agent `VERDICT_TOKEN` env var!
+            let saved = Credentials::load().ok().flatten();
+            let mut revoked = false;
+            if let Some(ref creds) = saved
+                && !creds.api_token.trim().is_empty()
+            {
+                let url = cli
+                    .api_url
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!creds.api_url.is_empty()).then_some(creds.api_url.as_str()))
+                    .unwrap_or(DEFAULT_API_URL);
+                let api = ApiClient::new(url, Some(creds.api_token.clone()));
+                revoked = api.post_json::<_, Value>("/v1/auth/logout", &json!({})).is_ok();
             }
-            if Credentials::clear()? {
-                println!("Signed out, revoked session token, and removed saved Verdict credentials.");
+            let removed = Credentials::clear()?;
+            if cli.json {
+                safe_println(
+                    &serde_json::to_string_pretty(&json!({
+                        "signed_out": removed,
+                        "revoked": revoked,
+                    }))
+                    .unwrap(),
+                );
+            } else if removed && revoked {
+                safe_println("Signed out, revoked session token, and removed saved Verdict credentials.");
+            } else if removed {
+                safe_println("Signed out and removed saved Verdict credentials (server token revocation skipped or offline).");
             } else {
-                println!("Already signed out.");
+                safe_println("Already signed out.");
             }
             Ok(())
         }
@@ -1268,26 +1574,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 let avail_u = bal["available_microusd"].as_i64().unwrap_or(0);
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
                 let res_u = bal["reserved_slices_microusd"].as_i64().unwrap_or(0);
-                let weekly_u = bal["weekly_free_microusd"].as_i64().unwrap_or(0);
-                let welcome_u = bal["welcome_microusd"].as_i64().unwrap_or(0);
-                let plan_u = bal["monthly_plan_microusd"].as_i64().unwrap_or(0);
-                let topup_u = bal["topup_microusd"].as_i64().unwrap_or(0);
-                let card_verified = bal["card_verified"].as_bool().unwrap_or(false);
 
-                println!("{:<17}{plan}", "Plan");
-                if plan == "Free" {
-                    println!(
-                        "{:<17}{}",
-                        "Weekly bonus",
-                        if card_verified {
-                            "15 core-min/week active"
-                        } else {
-                            "Unlocks after your first $10+ top-up or subscription"
-                        }
-                    );
-                }
+                println!("{:<19}{plan}", "Plan");
                 println!(
-                    "{:<17}{} core-min ({})",
+                    "{:<19}{} core-min ({})",
                     "Available",
                     fmt_core_min(avail_min),
                     fmt_usd(avail_u)
@@ -1295,72 +1585,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 if res_u > 0 {
                     let res_min = (res_u as f64) / rate.max(1.0);
                     println!(
-                        "{:<17}{} core-min ({})",
+                        "{:<19}{} core-min ({})",
                         "In active runs",
                         fmt_core_min(res_min),
                         fmt_usd(res_u)
                     );
                 }
                 println!(
-                    "{:<17}${:.4} / physical core-min",
+                    "{:<19}${:.4} / physical core-min",
                     "Rate",
                     rate / 1_000_000.0
                 );
-
-                let rows = [
-                    ("Weekly free", weekly_u),
-                    ("Welcome credits", welcome_u),
-                    ("Monthly plan", plan_u),
-                    ("Prepaid credits", topup_u),
-                ];
-                let next_exp = bal["next_topup_expiry"].as_i64();
-                let lots = bal["topup_lots"].as_array().cloned().unwrap_or_default();
-                let non_zero: Vec<(&str, i64)> =
-                    rows.into_iter().filter(|&(_, v)| v > 0).collect();
-                if !non_zero.is_empty() {
-                    println!();
-                    for (label, micro) in non_zero {
-                        let mins = (micro as f64) / rate.max(1.0);
-                        if label == "Prepaid credits" && !lots.is_empty() {
-                            println!(
-                                "{:<17}{} core-min ({})",
-                                label,
-                                fmt_core_min(mins),
-                                fmt_usd(micro)
-                            );
-                            for lot in &lots {
-                                let l_rem = lot["remaining_microusd"].as_i64().unwrap_or(0);
-                                let l_exp = lot["expires_at"].as_i64().unwrap_or(0);
-                                if l_rem > 0 {
-                                    let l_mins = (l_rem as f64) / rate.max(1.0);
-                                    println!(
-                                        "{:<17}└ {} core-min ({}) · expires {}",
-                                        "",
-                                        fmt_core_min(l_mins),
-                                        fmt_usd(l_rem),
-                                        fmt_utc_date(l_exp)
-                                    );
-                                }
-                            }
-                        } else {
-                            let exp_suffix = if label == "Prepaid credits" {
-                                next_exp
-                                    .map(|ts| format!(" · expires {}", fmt_utc_date(ts)))
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            println!(
-                                "{:<17}{} core-min ({}{exp_suffix})",
-                                label,
-                                fmt_core_min(mins),
-                                fmt_usd(micro)
-                            );
-                        }
-                    }
-                }
-                if plan == "Free" && !card_verified {
-                    println!("\nTop up $10+ (`verdict plan topup 10`) to unlock 15 free core-min/week + full multi-core access.");
+                println!();
+                print_credit_rows(&bal, 19);
+                if plan == "Free" {
+                    println!(
+                        "\nThe Free plan permits 1 core, 1 candidate and 5 minutes for each run. Run `verdict plan subscribe pro` for more."
+                    );
                 }
             }
             Ok(())
@@ -1475,8 +1716,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("|{}|", fmt_row(r));
                 }
                 println!("+{sep}+");
-                println!("\nUniversal metered rate: $0.0025 / physical core-minute across every plan.");
-                println!("Switch plans: `verdict plan subscribe <pro|max>`  ·  Top up: `verdict plan topup <usd>`");
+                println!("\nOne rate for all plans: $0.0025 for each physical core-minute. Queue time is free.");
+                println!("Change your plan: `verdict plan subscribe <pro|max>`  ·  Additional usage (Pro and Max): `verdict plan usage`");
             }
             Ok(())
         }
@@ -1489,15 +1730,16 @@ fn run(cli: Cli) -> Result<(), String> {
                         println!("{}", serde_json::to_string_pretty(&sub).unwrap());
                         return Ok(());
                     }
+                    // The credit rows come from the balance. The subscription has no such rows.
+                    let bal: Value = api.get_json("/v1/billing/balance")?;
                     let plan = title_plan(sub["plan"].as_str().unwrap_or("free"));
                     let status = sub["status"].as_str().unwrap_or("none");
-                    let card_verified = sub["card_verified"].as_bool().unwrap_or(false);
                     let cancel_end = sub["cancel_at_period_end"].as_bool().unwrap_or(false);
                     let avail_min = sub["available_core_minutes"].as_f64().unwrap_or(0.0);
                     let avail_u = sub["available_microusd"].as_i64().unwrap_or(0);
-                    println!("{:<18}{plan}", "Plan");
+                    println!("{:<19}{plan}", "Plan");
                     println!(
-                        "{:<18}{}",
+                        "{:<19}{}",
                         "Subscription",
                         if cancel_end {
                             "canceling at period end (`verdict plan enable` to keep)"
@@ -1505,23 +1747,13 @@ fn run(cli: Cli) -> Result<(), String> {
                             status
                         }
                     );
-                    if plan == "Free" {
-                        println!(
-                            "{:<18}{}",
-                            "Weekly bonus",
-                            if card_verified {
-                                "15 core-min/week active"
-                            } else {
-                                "Unlocks after your first $10+ top-up or subscription"
-                            }
-                        );
-                    }
                     println!(
-                        "{:<18}{} core-min ({})",
+                        "{:<19}{} core-min ({})",
                         "Available",
                         fmt_core_min(avail_min),
                         fmt_usd(avail_u)
                     );
+                    print_credit_rows(&bal, 19);
                     Ok(())
                 }
                 Some(PlanCmd::Subscribe { plan, no_browser }) => {
@@ -1552,34 +1784,106 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     Ok(())
                 }
-                Some(PlanCmd::Topup {
-                    amount_usd,
-                    no_browser,
-                }) => {
-                    let out: Value = api.post_json(
-                        "/v1/billing/checkout",
-                        &json!({"mode": "topup", "amount_usd": amount_usd}),
-                    )?;
-                    if out["live_checkout"].as_bool() == Some(false) {
-                        let note = out["note"]
-                            .as_str()
-                            .unwrap_or("Online payment is not available yet.");
-                        return Err(note.to_string());
-                    }
-                    if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                        return Ok(());
-                    }
-                    let url = out["checkout_url"].as_str().unwrap_or("");
-                    let desc = out["description"].as_str().unwrap_or("Prepaid credits");
-                    let note = out["note"].as_str().unwrap_or("");
-                    println!("{desc}");
-                    println!("Checkout URL: {url}");
-                    if !note.is_empty() {
-                        println!("{note}");
-                    }
-                    if !no_browser && !url.is_empty() && io::stdin().is_terminal() {
-                        try_open_browser(url);
+                Some(PlanCmd::Usage { action }) => {
+                    const PATH: &str = "/v1/billing/additional-usage";
+                    match action {
+                        None => {
+                            let out: Value = api.get_json(PATH)?;
+                            if cli.json {
+                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                            } else {
+                                print_additional_usage(&AdditionalUsage::from_json(&out));
+                            }
+                        }
+                        Some(UsageCmd::On {
+                            limit,
+                            auto,
+                            no_auto,
+                        }) => {
+                            let mut body = json!({"enabled": true});
+                            if let Some(usd) = limit {
+                                body["limit_usd"] = json!(usd);
+                            }
+                            if *auto || *no_auto {
+                                body["auto_continue"] = json!(*auto);
+                            }
+                            let out: Value = api.post_json(PATH, &body).map_err(|e| {
+                                if limit.is_none() && e.starts_with("Set a limit") {
+                                    format!("{e} Run `verdict plan usage on --limit <usd>`.")
+                                } else {
+                                    e
+                                }
+                            })?;
+                            if cli.json {
+                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                                return Ok(());
+                            }
+                            let usage = AdditionalUsage::from_json(&out);
+                            if usage.state == "on" {
+                                println!(
+                                    "Additional usage is on. The limit is {} for each block.",
+                                    fmt_whole_usd(usage.limit_usd)
+                                );
+                                println!(
+                                    "Runs use your plan credits first. Then usage adds to the open block."
+                                );
+                            } else {
+                                println!("Additional usage: {}", usage.state_words());
+                                println!("{}", usage.next_action());
+                            }
+                            if *auto && usage.auto_continue {
+                                println!(
+                                    "Continue automatically is on. {}",
+                                    usage.auto_continue_text()
+                                );
+                            } else if *no_auto {
+                                println!(
+                                    "Continue automatically is off. Runs stop when a block is full."
+                                );
+                            }
+                        }
+                        Some(UsageCmd::Off) => {
+                            let out: Value = api.post_json(PATH, &json!({"enabled": false}))?;
+                            if cli.json {
+                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                                return Ok(());
+                            }
+                            let usage = AdditionalUsage::from_json(&out);
+                            println!("Additional usage is off. Runs stop when your plan credits are used.");
+                            if usage.accrued_microusd > 0 {
+                                println!(
+                                    "The usage of the open block ({}) goes on your next renewal payment.",
+                                    fmt_usd(usage.accrued_microusd)
+                                );
+                            }
+                            if usage.pending_microusd > 0 {
+                                println!(
+                                    "A payment of {} is in progress.",
+                                    fmt_usd(usage.pending_microusd)
+                                );
+                            }
+                            if usage.failed_microusd > 0 {
+                                println!("{}", usage.next_action());
+                            }
+                        }
+                        Some(UsageCmd::Pay) => {
+                            let out: Value =
+                                api.post_json(&format!("{PATH}/pay"), &json!({}))?;
+                            if cli.json {
+                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                                return Ok(());
+                            }
+                            let usage = AdditionalUsage::from_json(&out);
+                            if usage.pending_microusd > 0 {
+                                println!(
+                                    "The payment of {} is in progress.",
+                                    fmt_usd(usage.pending_microusd)
+                                );
+                            } else {
+                                println!("The payment is complete.");
+                            }
+                            println!("{}", usage.next_action());
+                        }
                     }
                     Ok(())
                 }
@@ -1591,6 +1895,15 @@ fn run(cli: Cli) -> Result<(), String> {
                         println!(
                             "Subscription scheduled to cancel at end of billing period. Remaining credits stay usable until then."
                         );
+                        let pending_u = sub["additional_usage"]["pending_microusd"]
+                            .as_i64()
+                            .unwrap_or(0);
+                        if pending_u > 0 {
+                            println!(
+                                "Additional usage is off. We charge your card for the open block ({}) now.",
+                                fmt_usd(pending_u)
+                            );
+                        }
                         println!("Changed your mind? Run `verdict plan enable`.");
                     }
                     Ok(())
@@ -1624,6 +1937,7 @@ fn run(cli: Cli) -> Result<(), String> {
             rounds,
             log_retention,
             no_logs,
+            no_build_cache,
             follow,
             fail_on_regression,
         } => {
@@ -1662,6 +1976,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     rounds: rounds.unwrap_or(1),
                     timeout: *timeout,
                     log_retention: log_retention.clone(),
+                    build_cache: !*no_build_cache,
                     exclude: default_exclude_patterns(),
                 },
                 (None, _, None) => {
@@ -1769,6 +2084,12 @@ fn run(cli: Cli) -> Result<(), String> {
             if *detach && *local {
                 return Err("`--detach` cannot be combined with `--local`.".into());
             }
+            if *detach && (*fail_on_regression || share_wire.is_some()) {
+                return Err(
+                    "`--detach` cannot be combined with `--fail-on-regression` or `--share` (asynchronous submission exits before results exist). Remove `--detach`, or run `verdict results` / `verdict share` after completion."
+                        .into(),
+                );
+            }
 
             // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
             let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
@@ -1781,8 +2102,23 @@ fn run(cli: Cli) -> Result<(), String> {
                     deduped_candidates.push(norm);
                 }
             }
-            let per_cand_max_microusd = max_microusd_validated
-                .map(|total| (total / deduped_candidates.len().max(1) as u64).max(1));
+            // M-04: Enforce at least $0.0001 (100 micro-USD) per candidate so tiny caps cannot
+            // exceed the total ceiling or spin up unbilled micro-runs.
+            let per_cand_max_microusd = match max_microusd_validated {
+                Some(total) => {
+                    let count = deduped_candidates.len().max(1) as u64;
+                    let min_total = count.saturating_mul(100);
+                    if total < min_total {
+                        return Err(format!(
+                            "`--max-usd` must be at least {} for {} candidate(s) ($0.0001 per candidate).",
+                            fmt_usd(min_total as i64),
+                            count
+                        ));
+                    }
+                    Some(total / count)
+                }
+                None => None,
+            };
 
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
@@ -1799,60 +2135,64 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
+            let mut bench_header_lines: Vec<String> = Vec::new();
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
-                    eprintln!("⚠ Note        {warn}");
+                    let line = format!("⚠ Note        {warn}");
+                    safe_eprintln(&line);
+                    bench_header_lines.push(line);
                 }
             } else if let Some((ref api, _)) = api_and_upload {
                 // Fail fast on auth and zero credits BEFORE packaging or uploading bundles;
                 // the API service remains the sole enforcement authority for plans and quotas.
                 let bal = api.get_json::<Value>("/v1/billing/balance")?;
                 let avail_u = bal["available_microusd"].as_i64().unwrap_or(0);
+                // Credits plus the additional usage that the account can still consume.
+                let spendable_u = bal["spendable_microusd"].as_i64().unwrap_or(avail_u);
                 let rate = bal["rate_microusd_per_core_min"].as_u64().unwrap_or(2_500) as f64;
                 let plan = bal["plan"].as_str().unwrap_or("free");
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
-                if avail_u <= 0 {
+                if spendable_u <= 0 {
                     if interactive {
                         eprintln!(
                             "✗ Credits     0.0 core-min available ($0.00 · {} plan)",
                             title_plan(plan)
                         );
                     }
-                    return Err(
-                        "Insufficient credits ($0.00 available). Run `verdict plan topup 10` to add prepaid credits."
-                            .into(),
-                    );
+                    return Err(no_funds_hint(&bal));
                 }
                 if interactive {
-                    safe_eprintln(&format!(
-                        "✓ Credits     {} core-min available ({} · {} plan)",
+                    let additional_u = spendable_u - avail_u.max(0);
+                    let additional = if additional_u > 0 {
+                        format!(" · additional usage on, {} left", fmt_usd(additional_u))
+                    } else {
+                        String::new()
+                    };
+                    let line = format!(
+                        "✓ Credits     {} core-min available ({} · {} plan{additional})",
                         fmt_core_min(avail_min),
                         fmt_usd(avail_u),
                         title_plan(plan)
-                    ));
+                    );
+                    safe_eprintln(&line);
+                    bench_header_lines.push(line);
                 }
                 // Fail fast on plan candidate limit BEFORE spending time packaging all bundles!
-                let topup_u = bal["topup_microusd"].as_i64().unwrap_or(0);
-                let monthly_u = bal["monthly_plan_microusd"].as_i64().unwrap_or(0);
-                let eff_plan = if plan == "free" && (topup_u > 0 || monthly_u > 0) {
-                    "payg"
-                } else {
-                    plan
-                };
-                let plan_max_cands: usize = match eff_plan {
+                // The limit comes from the plan only. Credits do not change it.
+                let plan_max_cands: usize = match plan {
                     "max" => 25,
-                    "pro" | "payg" => 5,
+                    "pro" => 5,
                     _ => 1,
                 };
                 if deduped_candidates.len() > plan_max_cands {
-                    let hint = match eff_plan {
-                        "free" => " Add credits (`verdict plan topup 10`) for up to 5 candidates, or upgrade to Max for up to 25.",
-                        "payg" | "pro" => " Upgrade to Max (`verdict plan subscribe max`) for up to 25 candidates per benchmark.",
-                        _ => " Split into batches of 25 or fewer candidates.",
+                    let hint = match plan {
+                        "max" => " Split into batches of 25 or fewer candidates.",
+                        "pro" => " Upgrade to Max (`verdict plan subscribe max`) for up to 25 candidates per benchmark.",
+                        _ => " Upgrade to Pro (`verdict plan subscribe pro`) for up to 5 candidates, or to Max for up to 25.",
                     };
                     return Err(format!(
                         "Your {} plan supports up to {} candidate{} per benchmark (requested {}).{hint}",
-                        title_plan(eff_plan),
+                        title_plan(plan),
                         plan_max_cands,
                         if plan_max_cands == 1 { "" } else { "s" },
                         deduped_candidates.len()
@@ -1897,7 +2237,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     _ => String::new(),
                 };
                 let local_desc = if *local { " · local" } else { "" };
-                safe_eprintln(&format!(
+                let cfg_line = format!(
                     "✓ Config      {} vs {} · {}{}{}{}{}",
                     base_target.label(),
                     target_desc,
@@ -1906,9 +2246,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     prof_desc,
                     cap_desc,
                     local_desc
-                ));
+                );
+                safe_eprintln(&cfg_line);
+                bench_header_lines.push(cfg_line);
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
-                    eprintln!("⚠ Tip         {tip}");
+                    let tip_line = format!("⚠ Tip         {tip}");
+                    safe_eprintln(&tip_line);
+                    bench_header_lines.push(tip_line);
                 }
             }
 
@@ -1965,26 +2309,30 @@ fn run(cli: Cli) -> Result<(), String> {
                         String::new()
                     };
                     let file_word = if art.included_files == 1 { "file" } else { "files" };
-                    if candidate_targets.len() == 1 {
-                        safe_eprintln(&format!(
+                    let pkg_line = if candidate_targets.len() == 1 {
+                        format!(
                             "✓ Packaged    {kind_tag}{size_str} ({} {file_word}{excl_str})",
                             art.included_files
-                        ));
+                        )
                     } else {
-                        safe_eprintln(&format!(
+                        format!(
                             "✓ Packaged    {label} · {kind_tag}{size_str} ({} {file_word}{excl_str})",
                             art.included_files
-                        ));
-                    }
+                        )
+                    };
+                    safe_eprintln(&pkg_line);
+                    bench_header_lines.push(pkg_line);
                     if !target.is_worktree()
                         && !base_target.is_worktree()
                         && art.base_commit_sha == art.head_commit_sha
                     {
                         let short = &art.base_commit_sha[..art.base_commit_sha.len().min(7)];
-                        eprintln!(
+                        let note_line = format!(
                             "⚠ Note        `{}` and `{label}` resolve to the same commit ({short}); use `.` to diff against uncommitted changes.",
                             base_target.label()
                         );
+                        safe_eprintln(&note_line);
+                        bench_header_lines.push(note_line);
                     }
                 }
                 prepared.push(PreparedRun {
@@ -2008,18 +2356,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 let total_start = Instant::now();
                 let mut out = Vec::with_capacity(prepared.len());
                 let mut last_non_tty_line = String::new();
-                let key_guard = InteractiveKeyGuard::enter(interactive && tty);
+                let key_guard = InteractiveKeyGuard::enter(interactive && io::stdin().is_terminal());
                 let follow_active = AtomicBool::new(*follow && interactive);
+                let mut log_view = InlineLogView::new(tty, *follow && interactive, *follow);
                 for (idx, prep) in prepared.into_iter().enumerate() {
                     if interactive {
-                        if tty {
-                            eprint!("\r\x1b[2K");
-                        }
-                        if candidate_targets.len() == 1 {
-                            eprintln!("✓ Executed on {cpu_model} (local)");
+                        let exec_line = if candidate_targets.len() == 1 {
+                            format!("▸ Running on  {cpu_model} (local)")
                         } else {
-                            eprintln!("✓ Executed on {cpu_model} (local · {})", prep.label);
-                        }
+                            format!("▸ Running on  {cpu_model} (local · {})", prep.label)
+                        };
+                        log_view.print_header_line(&exec_line);
                     }
                     let outcome = run_local_diff(
                         &repo_name,
@@ -2038,23 +2385,31 @@ fn run(cli: Cli) -> Result<(), String> {
                             if !interactive {
                                 return;
                             }
-                            if key_guard.poll_toggle_follow() {
+                            let keys = key_guard.poll_keys();
+                            if keys.toggle_follow {
                                 let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
                                 if tty {
-                                    eprint!("\r\x1b[2K");
-                                }
-                                if now_on {
-                                    eprintln!("▸ Following   live output enabled (press f to hide)");
+                                    log_view.set_visible(now_on);
+                                } else if now_on {
+                                    safe_eprintln("▸ Following   live output enabled (press f to hide)");
                                 } else {
-                                    eprintln!("▸ Following   live output paused (press f to resume)");
+                                    safe_eprintln("▸ Following   live output paused (press f to resume)");
                                 }
+                            } else if tty && log_view.is_visible() && keys.close_logs {
+                                follow_active.store(false, Ordering::SeqCst);
+                                log_view.set_visible(false);
+                            } else if tty && log_view.is_visible() && keys.scroll_delta != 0 {
+                                log_view.scroll_by(keys.scroll_delta);
+                            } else if tty && log_view.is_visible() && keys.scroll_top {
+                                log_view.scroll_to_top();
+                            } else if tty && log_view.is_visible() && keys.scroll_bottom {
+                                log_view.scroll_to_bottom();
                             }
                             if snap.phase == "output" {
-                                if tty {
-                                    eprint!("\r\x1b[2K");
+                                log_view.push_log_chunk(snap.message);
+                                if !tty && follow_active.load(Ordering::Relaxed) {
+                                    safe_eprint(snap.message);
                                 }
-                                eprint!("{}", snap.message);
-                                let _ = io::stderr().flush();
                                 return;
                             }
                             if tty {
@@ -2068,9 +2423,10 @@ fn run(cli: Cli) -> Result<(), String> {
                                     snap.message,
                                     snap.elapsed,
                                     hint,
+                                    false,
+                                    log_view.cols,
                                 );
-                                eprint!("\r\x1b[2K{line}");
-                                let _ = io::stderr().flush();
+                                log_view.draw_footer(&line);
                             } else {
                                 let stable = format!("{}|{}", snap.phase, snap.message);
                                 if stable != last_non_tty_line {
@@ -2105,10 +2461,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         art: prep.art,
                     });
                 }
-                if tty {
-                    eprint!("\r\x1b[2K");
-                    let _ = io::stderr().flush();
-                }
+                log_view.finish_before_summary();
                 if interactive {
                     eprintln!(
                         "✓ Took        {}\n",
@@ -2178,6 +2531,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "repo": repo_name,
                                 "base_ref": prep.art.base_ref_in_bundle,
                                 "base_commit_sha": prep.art.base_commit_sha,
+                                "base_dirty": prep.art.base_dirty,
                                 "base_label": base_target.label(),
                                 "reuse_baseline": reuse_baseline,
                                 "head_ref": prep.art.head_ref_in_bundle,
@@ -2195,6 +2549,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "profile_level": profile_wire,
                                 "max_microusd": per_cand_max_microusd,
                                 "await_bundle": upload_url.is_none(),
+                                "build_cache": cfg.build_cache && !*no_build_cache,
                             }),
                         )
                         .inspect_err(|_| {
@@ -2230,11 +2585,13 @@ fn run(cli: Cli) -> Result<(), String> {
                         if tty {
                             eprint!("\r\x1b[2K");
                         }
-                        if multi_cand {
-                            eprintln!("✓ Accepted    {job_id} ({})", prep.label);
+                        let acc_line = if multi_cand {
+                            format!("✓ Accepted    {job_id} ({})", prep.label)
                         } else {
-                            eprintln!("✓ Accepted    {job_id}");
-                        }
+                            format!("✓ Accepted    {job_id}")
+                        };
+                        safe_eprintln(&acc_line);
+                        bench_header_lines.push(acc_line);
                     }
                     submitted.push((prep, job_id));
                 }
@@ -2293,51 +2650,172 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Ok(());
                 }
 
-                // Poll all submitted jobs with live in-place queue position & progress bar updates
+                // Poll all submitted jobs on a dedicated background thread so the foreground UI loop
+                // stays 100+ Hz responsive for trackpad/keyboard scrolling and instant Ctrl-C handling
+                // without ever blocking on HTTPS round-trips!
                 let queue_start = Instant::now();
                 let mut exec_start: Option<Instant> = None;
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut tick: usize = 0;
-                let mut completed: Vec<Option<Value>> = vec![None; submitted.len()];
                 let mut started_announced: Vec<bool> = vec![false; submitted.len()];
-                let mut last_event_id: Vec<i64> = vec![0; submitted.len()];
                 let mut last_non_tty_line = String::new();
-                let key_guard = InteractiveKeyGuard::enter(interactive && tty);
-                let follow_active = AtomicBool::new(*follow && interactive);
+                let key_guard = InteractiveKeyGuard::enter(interactive && io::stdin().is_terminal());
+                let follow_active = Arc::new(AtomicBool::new(*follow && interactive));
+                let mut log_view = InlineLogView::new(tty, *follow && interactive, *follow);
+                let _ = bench_header_lines;
                 let mut user_confirmed_cancel = false;
                 let mut user_detached = false;
-
-                loop {
-                    let keys = key_guard.poll_keys();
-                    if keys.toggle_follow {
-                        let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
+                let toggle_follow_view =
+                    |follow_flag: &AtomicBool, view: &mut InlineLogView| {
+                        let now_on = !follow_flag.fetch_xor(true, Ordering::SeqCst);
                         if tty {
-                            safe_eprint("\r\x1b[2K");
-                        }
-                        if now_on {
+                            view.set_visible(now_on);
+                        } else if now_on {
                             safe_eprintln("▸ Following   live output enabled (press f to hide)");
                         } else {
                             safe_eprintln("▸ Following   live output paused (press f to resume)");
+                        }
+                    };
+
+                struct RemotePollState {
+                    latest: Vec<Option<Value>>,
+                    completed: Vec<Option<Value>>,
+                    log_chunks: Vec<String>,
+                    fatal_err: Option<String>,
+                    dirty: bool,
+                }
+                let poll_state = Arc::new(std::sync::Mutex::new(RemotePollState {
+                    latest: vec![None; submitted.len()],
+                    completed: vec![None; submitted.len()],
+                    log_chunks: Vec::new(),
+                    fatal_err: None,
+                    dirty: false,
+                }));
+                let stop_poller = Arc::new(AtomicBool::new(false));
+                let poller_handle = {
+                    let api_bg = api.clone();
+                    let job_ids: Vec<String> = submitted.iter().map(|(_, jid)| jid.clone()).collect();
+                    let follow_bg = Arc::clone(&follow_active);
+                    let state_bg = Arc::clone(&poll_state);
+                    let stop_bg = Arc::clone(&stop_poller);
+                    std::thread::spawn(move || {
+                        let mut last_event_id: Vec<i64> = vec![0; job_ids.len()];
+                        let mut done_flags: Vec<bool> = vec![false; job_ids.len()];
+                        while !stop_bg.load(Ordering::Relaxed) {
+                            let mut any_pending = false;
+                            for (i, job_id) in job_ids.iter().enumerate() {
+                                if stop_bg.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                if done_flags[i] {
+                                    continue;
+                                }
+                                match api_bg.get_json_with_retry::<Value>(&format!("/v1/jobs/{job_id}"), 15) {
+                                    Ok(cur) => {
+                                        let st = cur["status"].as_str().unwrap_or("").to_string();
+                                        let mut new_chunks = Vec::new();
+                                        if follow_bg.load(Ordering::Relaxed) && interactive
+                                            && let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
+                                                "/v1/jobs/{job_id}/logs?after={}",
+                                                last_event_id[i]
+                                            ))
+                                            && let Some(evs) = ev_resp["events"].as_array()
+                                        {
+                                            for ev in evs {
+                                                let eid = ev["id"].as_i64().unwrap_or(last_event_id[i]);
+                                                if eid > last_event_id[i] {
+                                                    last_event_id[i] = eid;
+                                                }
+                                                if ev["phase"].as_str() == Some("output")
+                                                    && let Some(chunk) = ev["message"].as_str()
+                                                {
+                                                    new_chunks.push(chunk.to_string());
+                                                }
+                                            }
+                                        }
+                                        let is_term = matches!(st.as_str(), "succeeded" | "failed" | "cancelled");
+                                        if let Ok(mut s) = state_bg.lock() {
+                                            if !new_chunks.is_empty() {
+                                                s.log_chunks.extend(new_chunks);
+                                            }
+                                            if is_term {
+                                                s.completed[i] = Some(cur);
+                                                s.latest[i] = None;
+                                                done_flags[i] = true;
+                                            } else {
+                                                s.latest[i] = Some(cur);
+                                                any_pending = true;
+                                            }
+                                            s.dirty = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut s) = state_bg.lock() {
+                                            s.fatal_err = Some(format!(
+                                                "Lost connection while monitoring `{job_id}` ({e}). Your run is still active on Verdict — follow it with `verdict logs -f {job_id}` or inspect `verdict results {job_id}`."
+                                            ));
+                                            s.dirty = true;
+                                        }
+                                        return;
+                                    }
+                                }
+                            }
+                            if !any_pending {
+                                return;
+                            }
+                            let poll_ticks = match job_ids.len() {
+                                0 | 1 => 14,   // ~350ms
+                                2..=5 => 32,   // ~800ms
+                                _ => 72,       // ~1800ms (keeps 25-candidate Max batches well under rate limit)
+                            };
+                            for _ in 0..poll_ticks {
+                                if stop_bg.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                        }
+                    })
+                };
+
+                let mut completed: Vec<Option<Value>> = vec![None; submitted.len()];
+                let mut latest: Vec<Option<Value>> = vec![None; submitted.len()];
+                let mut last_frame = Instant::now() - Duration::from_secs(1);
+
+                loop {
+                    let keys = key_guard.poll_keys();
+                    if keys.detach {
+                        user_detached = true;
+                    } else if keys.toggle_follow {
+                        if warned_ctrlc {
+                            warned_ctrlc = false;
+                            sig_count.store(0, Ordering::SeqCst);
+                        }
+                        toggle_follow_view(&follow_active, &mut log_view);
+                    } else if tty && !warned_ctrlc && log_view.is_visible() {
+                        if keys.close_logs {
+                            follow_active.store(false, Ordering::SeqCst);
+                            log_view.set_visible(false);
+                        } else if keys.scroll_delta != 0 {
+                            log_view.scroll_by(keys.scroll_delta);
+                        } else if keys.scroll_top {
+                            log_view.scroll_to_top();
+                        } else if keys.scroll_bottom {
+                            log_view.scroll_to_bottom();
                         }
                     }
                     if warned_ctrlc {
                         if keys.confirm_yes {
                             user_confirmed_cancel = true;
-                        } else if keys.detach {
-                            user_detached = true;
                         } else if keys.confirm_no {
                             warned_ctrlc = false;
                             sig_count.store(0, Ordering::SeqCst);
-                            if tty {
-                                safe_eprint("\r\x1b[2K");
-                            }
-                            safe_eprintln("▸ Continuing  keeping run active...");
+                            log_view.print_notice("▸ Continuing  keeping run active...");
                         }
                     }
                     if user_detached {
-                        if tty {
-                            safe_eprint("\r\x1b[2K");
-                        }
+                        stop_poller.store(true, Ordering::Relaxed);
+                        log_view.finish_before_summary();
                         let active_ids: Vec<&str> = submitted
                             .iter()
                             .enumerate()
@@ -2358,19 +2836,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
                     if require_double_ctrlc && hits == 1 && !warned_ctrlc && !user_confirmed_cancel {
                         warned_ctrlc = true;
-                        if tty {
-                            safe_eprint("\r\x1b[2K");
+                        // Return to normal main view immediately so the user sees the Ctrl-C prompt!
+                        if log_view.is_visible() {
+                            follow_active.store(false, Ordering::SeqCst);
+                            log_view.set_visible(false);
                         }
-                        safe_eprintln(
+                        log_view.print_notice(
                             "⚠ Interrupt   Cancel active run(s)? Press [y] or Ctrl-C again to cancel, [d] to detach (keeps running), [n] to keep watching.",
                         );
                     } else if user_confirmed_cancel
                         || hits >= 2
                         || (!require_double_ctrlc && hits >= 1)
                     {
-                        if tty {
-                            safe_eprint("\r\x1b[2K");
-                        }
+                        stop_poller.store(true, Ordering::Relaxed);
+                        log_view.finish_before_summary();
                         if interactive {
                             safe_eprintln("▸ Cancelling  Cancelling active run(s) before exit...");
                         }
@@ -2392,75 +2871,64 @@ fn run(cli: Cli) -> Result<(), String> {
                             cancelled_ids.join(", ")
                         ));
                     }
-                    let mut pending = 0usize;
-                    let mut latest: Vec<Option<Value>> = vec![None; submitted.len()];
-                    for (i, (prep, job_id)) in submitted.iter().enumerate() {
-                        if completed[i].is_some() {
-                            continue;
-                        }
-                        let cur: Value = api
-                            .get_json_with_retry(&format!("/v1/jobs/{job_id}"), 15)
-                            .map_err(|e| {
-                                format!(
-                                    "Lost connection while monitoring `{job_id}` ({e}). Your run is still active on Verdict — follow it with `verdict logs -f {job_id}` or inspect `verdict results {job_id}`."
-                                )
-                            })?;
-                        let st = cur["status"].as_str().unwrap_or("");
-                        if st == "running" && !started_announced[i] {
-                            started_announced[i] = true;
-                            if exec_start.is_none() {
-                                exec_start = Some(Instant::now());
-                            }
-                            if interactive {
-                                let cpu = cur["worker_cpu_model"]
-                                    .as_str()
-                                    .unwrap_or("isolated bare metal");
-                                if tty {
-                                    eprint!("\r\x1b[2K");
+
+                    let mut got_update = false;
+                    let mut fatal_err = None;
+                    let mut drained_chunks = Vec::new();
+                    if let Ok(mut s) = poll_state.lock()
+                        && s.dirty
+                    {
+                        s.dirty = false;
+                        got_update = true;
+                        fatal_err = s.fatal_err.take();
+                        drained_chunks = std::mem::take(&mut s.log_chunks);
+                        latest = s.latest.clone();
+                        completed = s.completed.clone();
+                    }
+                    if let Some(err) = fatal_err {
+                        stop_poller.store(true, Ordering::Relaxed);
+                        log_view.finish_before_summary();
+                        return Err(err);
+                    }
+
+                    for (i, (prep, _)) in submitted.iter().enumerate() {
+                        let cur_opt = latest[i].as_ref().or(completed[i].as_ref());
+                        if let Some(cur) = cur_opt {
+                            let st = cur["status"].as_str().unwrap_or("");
+                            if matches!(st, "running" | "succeeded" | "failed" | "cancelled")
+                                && !started_announced[i]
+                            {
+                                started_announced[i] = true;
+                                if exec_start.is_none() {
+                                    exec_start = Some(Instant::now());
                                 }
-                                if submitted.len() == 1 {
-                                    eprintln!("✓ Executed on {cpu}");
-                                } else {
-                                    eprintln!("✓ Executed on {cpu} ({})", prep.label);
-                                }
-                            }
-                        }
-                        if follow_active.load(Ordering::Relaxed) && interactive
-                            && let Ok(ev_resp) = api.get_json::<Value>(&format!(
-                                "/v1/jobs/{job_id}/logs?after={}",
-                                last_event_id[i]
-                            ))
-                            && let Some(evs) = ev_resp["events"].as_array()
-                        {
-                            for ev in evs {
-                                let eid = ev["id"].as_i64().unwrap_or(last_event_id[i]);
-                                if eid > last_event_id[i] {
-                                    last_event_id[i] = eid;
-                                }
-                                if ev["phase"].as_str() == Some("output")
-                                    && let Some(chunk) = ev["message"].as_str()
-                                {
-                                    if tty {
-                                        eprint!("\r\x1b[2K");
-                                    }
-                                    eprint!("{chunk}");
-                                    let _ = io::stderr().flush();
+                                if interactive {
+                                    let cpu = cur["worker_cpu_model"]
+                                        .as_str()
+                                        .unwrap_or("isolated bare metal");
+                                    let exec_line = if submitted.len() == 1 {
+                                        format!("▸ Running on  {cpu}")
+                                    } else {
+                                        format!("▸ Running on  {cpu} ({})", prep.label)
+                                    };
+                                    log_view.print_header_line(&exec_line);
                                 }
                             }
-                        }
-                        if matches!(st, "succeeded" | "failed" | "cancelled") {
-                            completed[i] = Some(cur);
-                        } else {
-                            latest[i] = Some(cur);
-                            pending += 1;
                         }
                     }
 
-                    if pending == 0 {
-                        if tty {
-                            eprint!("\r\x1b[2K");
-                            let _ = io::stderr().flush();
+                    for chunk in &drained_chunks {
+                        log_view.push_log_chunk(chunk);
+                        if !tty {
+                            safe_eprint(chunk);
                         }
+                    }
+
+                    let pending = completed.iter().filter(|c| c.is_none()).count();
+                    if pending == 0 {
+                        stop_poller.store(true, Ordering::Relaxed);
+                        let _ = poller_handle.join();
+                        log_view.finish_before_summary();
                         if interactive {
                             let elapsed_str = fmt_duration_ms(
                                 exec_start.unwrap_or(queue_start).elapsed().as_secs_f64() * 1000.0,
@@ -2485,7 +2953,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         break;
                     }
 
-                    if interactive {
+                    let should_draw = got_update
+                        || !drained_chunks.is_empty()
+                        || last_frame.elapsed() >= Duration::from_millis(120);
+                    if interactive && should_draw {
+                        last_frame = Instant::now();
                         let spin = spinner[tick % spinner.len()];
                         let (tty_line, non_tty_key, non_tty_line) = if submitted.len() == 1 {
                             if let Some(ref cur) = latest[0] {
@@ -2513,8 +2985,9 @@ fn run(cli: Cli) -> Result<(), String> {
                                     let hint = key_guard
                                         .is_active()
                                         .then(|| follow_active.load(Ordering::Relaxed));
-                                    let tl =
-                                        render_live_progress_line(tick, pct, phase, msg, el, hint);
+                                    let tl = render_live_progress_line(
+                                        tick, pct, phase, msg, el, hint, true, log_view.cols,
+                                    );
                                     let key = format!("run:{phase}:{msg}");
                                     let ntl = if msg.is_empty() {
                                         format!("▸ {pct:>3}% · {phase}")
@@ -2591,54 +3064,16 @@ fn run(cli: Cli) -> Result<(), String> {
 
                         if !tty_line.is_empty() {
                             if tty {
-                                safe_eprint(&format!("\r\x1b[2K{tty_line}"));
+                                log_view.draw_footer(&tty_line);
                             } else if non_tty_key != last_non_tty_line {
                                 safe_eprintln(&non_tty_line);
                                 last_non_tty_line = non_tty_key;
                             }
                         }
+                        tick = tick.wrapping_add(1);
                     }
 
-                    tick = tick.wrapping_add(1);
-                    let prev_hits = sig_count.load(Ordering::SeqCst);
-                    for _ in 0..5 {
-                        if sig_count.load(Ordering::SeqCst) > prev_hits {
-                            break;
-                        }
-                        let k = key_guard.poll_keys();
-                        if k.toggle_follow {
-                            let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
-                            if tty {
-                                safe_eprint("\r\x1b[2K");
-                            }
-                            if now_on {
-                                safe_eprintln("▸ Following   live output enabled (press f to hide)");
-                            } else {
-                                safe_eprintln("▸ Following   live output paused (press f to resume)");
-                            }
-                            break;
-                        }
-                        if warned_ctrlc {
-                            if k.confirm_yes {
-                                user_confirmed_cancel = true;
-                                break;
-                            }
-                            if k.detach {
-                                user_detached = true;
-                                break;
-                            }
-                            if k.confirm_no {
-                                warned_ctrlc = false;
-                                sig_count.store(0, Ordering::SeqCst);
-                                if tty {
-                                    safe_eprint("\r\x1b[2K");
-                                }
-                                safe_eprintln("▸ Continuing  keeping run active...");
-                                break;
-                            }
-                        }
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    std::thread::sleep(Duration::from_millis(8));
                 }
 
                 let mut out = Vec::with_capacity(submitted.len());
@@ -2727,88 +3162,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                 } else {
-                    let base_row = format!("Baseline ({})", base_target.label());
-                    let cand_row = format!("Candidate ({})", item.label);
-                    let col_w = base_row.len().max(cand_row.len()).max(11) + 3;
-                    let mut footnote: Option<String> = None;
-                    if let Some(ref r) = item.receipt {
-                        let v = &r["verdict"];
-                        let label = v["verdict_label"].as_str().unwrap_or("Done");
-                        let ratio = v["speedup_ratio"].as_f64().unwrap_or(1.0);
-                        let delta = v["delta_pct"].as_f64().unwrap_or(0.0);
-                        let ci_lo = v["ci99_low_pct"].as_f64().unwrap_or(0.0).max(-99.99);
-                        let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0).max(-99.99);
-                        let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
-                        let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
-                        let cached_tag = if v["baseline_reused"].as_bool().unwrap_or(false) {
-                            " (cached)"
-                        } else {
-                            ""
-                        };
-                        let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
-                        let partial_reason = v["partial_reason"].as_str();
-                        footnote = match partial_reason {
-                            Some("spend_cap_reached") => Some(
-                                "Stopped early at your `--max-usd` spend cap. Raise `--max-usd` to complete more rounds."
-                                    .into(),
-                            ),
-                            Some("out_of_credits") => Some(
-                                "Stopped early because credits ran out. Run `verdict plan topup 10` to add prepaid credits."
-                                    .into(),
-                            ),
-                            Some("user_cancelled" | "cancelled") => None,
-                            _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
-                        };
-                        let mark = if footnote.is_some() { "*" } else { "" };
-                        println!(
-                            "{:<col_w$}{}{mark}",
-                            "Result",
-                            fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
-                        );
-                        if let Some(reason) = partial_reason {
-                            let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
-                            let tot_r = v["total_rounds"].as_u64().unwrap_or(0);
-                            let pct = (done_r * 100).checked_div(tot_r).unwrap_or(0);
-                            println!(
-                                "{:<col_w$}{pct}% ({done_r}/{tot_r} balanced rounds · {})",
-                                "Progress",
-                                friendly_stop_reason(reason)
-                            );
-                        }
-                        println!(
-                            "{:<col_w$}{}{cached_tag}",
-                            base_row,
-                            fmt_duration_ms(base_ms)
-                        );
-                        println!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms));
-                    }
-                    let cost = item.job["charged_microusd"].as_u64().unwrap_or(0) as i64;
-                    println!("{:<col_w$}{}", "Cost", fmt_usd(cost));
-                    if let Some(slug) = item.job["receipt_slug"].as_str() {
-                        println!("{:<col_w$}https://verdict.build/r/{slug}", "Report");
-                    } else if let Some(ref url) = item.report_url {
-                        println!("{:<col_w$}{url}", "Report");
-                    }
-                    if let Some(ref sh) = item.share
-                        && let Some(surl) = sh["share_url"].as_str()
-                    {
-                        println!("{:<col_w$}{surl} (public)", "Public share");
-                    }
-                    if let Some(run_id) = item.job["receipt_slug"].as_str() {
-                        println!(
-                            "{:<col_w$}run `verdict results {run_id}`",
-                            "Raw results"
-                        );
-                        if item.job["log_retention_sec"].as_i64().unwrap_or(86_400) != 0 {
-                            println!(
-                                "{:<col_w$}run `verdict logs {run_id}`",
-                                "Logs"
-                            );
-                        }
-                    }
-                    if let Some(tip) = footnote {
-                        println!("\n* {tip}");
-                    }
+                    print_human_run_summary(
+                        item.receipt.as_ref(),
+                        Some(&item.job),
+                        base_target.label(),
+                        &item.label,
+                        item.report_url.as_deref(),
+                        item.share.as_ref(),
+                        true,
+                        true,
+                    );
                 }
                 if item.job["status"].as_str() != Some("succeeded") {
                     let raw_reason = item.job["status_reason"].as_str().unwrap_or("failed");
@@ -2960,12 +3323,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     };
                     let rep = f.report_url.as_deref().unwrap_or("");
                     let pad = col_w.saturating_sub(row_label.chars().count());
-                    println!("{row_label}{:pad$}{summary}  {rep}", "");
+                    safe_println(&format!("{row_label}{:pad$}{summary}  {rep}", ""));
                 }
-                println!("\n{:<col_w$}{}", "Total cost", fmt_usd(total_cost));
-            }
-            if any_failed {
-                return Err("One or more candidate runs failed.".into());
+                safe_println(&format!("\n{:<col_w$}{}", "Total cost", fmt_usd(total_cost)));
             }
             if *fail_on_regression {
                 let regressed: Vec<&str> = finished
@@ -2985,6 +3345,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     ));
                 }
             }
+            if any_failed {
+                return Err("One or more candidate runs failed.".into());
+            }
             Ok(())
         }
         Cmd::Results { run_id } => {
@@ -2998,28 +3361,53 @@ fn run(cli: Cli) -> Result<(), String> {
             let job_res = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
                 Ok(raw) => {
-                    let mut clean = format_clean_result_json(&raw);
-                    if let Ok(job) = job_res {
-                        clean["status"] = job["status"].clone();
-                        let charged = job["charged_microusd"].as_i64().unwrap_or(0);
-                        clean["cost_usd"] = json!(microusd_to_json_usd(charged));
-                        if let Some(slug) = job["receipt_slug"].as_str() {
-                            clean["report_url"] = json!(format!("https://verdict.build/r/{slug}"));
-                        }
-                        if let Some(c_at) = job["created_at"].as_i64() {
-                            clean["created_at"] = json!(c_at);
-                        }
-                        if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-                            clean["status_reason"] = Value::String(friendly_stop_reason(r));
-                        }
-                        if job["status"].as_str() != Some("succeeded") {
-                            clean["stopped_early"] = json!(true);
-                            if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
-                                comp.insert("verdict".into(), Value::Null);
+                    let job_opt = job_res.ok();
+                    if cli.json {
+                        let mut clean = format_clean_result_json(&raw);
+                        if let Some(ref job) = job_opt {
+                            clean["status"] = job["status"].clone();
+                            let charged = job["charged_microusd"].as_i64().unwrap_or(0);
+                            clean["cost_usd"] = json!(microusd_to_json_usd(charged));
+                            if let Some(slug) = job["receipt_slug"].as_str() {
+                                clean["report_url"] =
+                                    json!(format!("https://verdict.build/r/{slug}"));
+                            }
+                            if let Some(c_at) = job["created_at"].as_i64() {
+                                clean["created_at"] = json!(c_at);
+                            }
+                            if let Some(r) =
+                                job["status_reason"].as_str().filter(|s| !s.is_empty())
+                            {
+                                clean["status_reason"] = Value::String(friendly_stop_reason(r));
+                            }
+                            if job["status"].as_str() != Some("succeeded") {
+                                clean["stopped_early"] = json!(true);
+                                if let Some(comp) =
+                                    clean.get_mut("comparison").and_then(Value::as_object_mut)
+                                {
+                                    comp.insert("verdict".into(), Value::Null);
+                                }
                             }
                         }
+                        safe_println(&serde_json::to_string_pretty(&clean).unwrap());
+                    } else {
+                        let (base_lbl, head_lbl) = resolve_summary_labels(job_opt.as_ref(), &raw);
+                        let report_url = job_opt
+                            .as_ref()
+                            .and_then(|j| j["receipt_slug"].as_str())
+                            .or_else(|| raw["slug"].as_str())
+                            .map(|slug| format!("https://verdict.build/r/{slug}"));
+                        print_human_run_summary(
+                            Some(&raw),
+                            job_opt.as_ref(),
+                            &base_lbl,
+                            &head_lbl,
+                            report_url.as_deref(),
+                            None,
+                            true,
+                            true,
+                        );
                     }
-                    safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                     Ok(())
                 }
                 Err(receipt_err) => match job_res {
@@ -3068,18 +3456,21 @@ fn run(cli: Cli) -> Result<(), String> {
             run_id,
             include,
             label,
+            hide_repo,
             list,
             revoke,
         } => {
-            if revoke.is_some() && (*list || run_id.is_some() || label.is_some() || include != "none") {
+            if revoke.is_some()
+                && (*list || run_id.is_some() || label.is_some() || *hide_repo || include != "none")
+            {
                 return Err(
-                    "Conflicting arguments: `--revoke <TOKEN>` cannot be combined with `RUN_ID`, `--list`, `--include`, or `--label`."
+                    "Conflicting arguments: `--revoke <TOKEN>` cannot be combined with `RUN_ID`, `--list`, `--include`, `--label`, or `--hide-repo`."
                         .into(),
                 );
             }
-            if *list && (label.is_some() || include != "none") {
+            if *list && (label.is_some() || *hide_repo || include != "none") {
                 return Err(
-                    "Conflicting arguments: `--list` cannot be combined with `--include` or `--label`."
+                    "Conflicting arguments: `--list` cannot be combined with `--include`, `--label`, or `--hide-repo`."
                         .into(),
                 );
             }
@@ -3137,7 +3528,11 @@ fn run(cli: Cli) -> Result<(), String> {
             let level_wire = parse_profile_spec(include, true)?;
             let link: Value = api.post_json(
                 &format!("/v1/receipts/{rid}/shares"),
-                &json!({"disclosure_level": level_wire, "label": label.as_deref().unwrap_or("")}),
+                &json!({
+                    "disclosure_level": level_wire,
+                    "label": label.as_deref().unwrap_or(""),
+                    "hide_repo": *hide_repo,
+                }),
             )?;
             if cli.json {
                 safe_println(
@@ -3171,11 +3566,226 @@ fn run(cli: Cli) -> Result<(), String> {
             run_id,
             follow,
             events,
+            no_summary,
         } => {
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
             let (api, _) = resolve_client(&cli)?;
+            let tty = io::stdout().is_terminal() && io::stderr().is_terminal();
+
+            // When reattaching to an active run on a TTY (`verdict logs <id>` or `verdict logs -f <id>`),
+            // open the same 120Hz trackpad-scrollable full-screen viewer with the sticky bottom progress bar!
+            if tty && !cli.json && !*events {
+                if let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}")) {
+                    let st = initial_job["status"].as_str().unwrap_or("");
+                    if matches!(st, "queued" | "running" | "awaiting_upload" | "terminating") {
+                        let created_at = initial_job["created_at"].as_i64().unwrap_or(0);
+                        let now_unix = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let initial_elapsed = Duration::from_secs(
+                            now_unix.saturating_sub(created_at).max(0) as u64,
+                        );
+                        let watch_start = Instant::now();
+                        let sig_stop = Arc::new(AtomicBool::new(false));
+                        let sig_c = Arc::clone(&sig_stop);
+                        let _ = ctrlc::set_handler(move || {
+                            sig_c.store(true, Ordering::SeqCst);
+                        });
+
+                        struct LogPollState {
+                            job: Value,
+                            chunks: Vec<String>,
+                            fatal_err: Option<String>,
+                            dirty: bool,
+                        }
+                        let shared = Arc::new(std::sync::Mutex::new(LogPollState {
+                            job: initial_job,
+                            chunks: Vec::new(),
+                            fatal_err: None,
+                            dirty: true,
+                        }));
+                        let stop_bg = Arc::new(AtomicBool::new(false));
+                        let poller = {
+                            let api_bg = api.clone();
+                            let rid = run_id.clone();
+                            let shared_bg = Arc::clone(&shared);
+                            let stop_flag = Arc::clone(&stop_bg);
+                            std::thread::spawn(move || {
+                                let mut after = 0i64;
+                                while !stop_flag.load(Ordering::Relaxed) {
+                                    let mut new_chunks = Vec::new();
+                                    if let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
+                                        "/v1/jobs/{rid}/logs?after={after}"
+                                    )) && let Some(evs) = ev_resp["events"].as_array()
+                                    {
+                                        for ev in evs {
+                                            let eid = ev["id"].as_i64().unwrap_or(after);
+                                            if eid > after {
+                                                after = eid;
+                                            }
+                                            if ev["phase"].as_str() == Some("output")
+                                                && let Some(chunk) = ev["message"].as_str()
+                                            {
+                                                new_chunks.push(chunk.to_string());
+                                            }
+                                        }
+                                    }
+                                    match api_bg.get_json_with_retry::<Value>(
+                                        &format!("/v1/jobs/{rid}"),
+                                        10,
+                                    ) {
+                                        Ok(cur) => {
+                                            let st = cur["status"].as_str().unwrap_or("").to_string();
+                                            if let Ok(mut s) = shared_bg.lock() {
+                                                if !new_chunks.is_empty() {
+                                                    s.chunks.extend(new_chunks);
+                                                }
+                                                s.job = cur;
+                                                s.dirty = true;
+                                            }
+                                            if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                                                return;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Ok(mut s) = shared_bg.lock() {
+                                                s.fatal_err = Some(e);
+                                                s.dirty = true;
+                                            }
+                                            return;
+                                        }
+                                    }
+                                    for _ in 0..12 {
+                                        if stop_flag.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        std::thread::sleep(Duration::from_millis(25));
+                                    }
+                                }
+                            })
+                        };
+
+                        let key_guard = InteractiveKeyGuard::enter(true);
+                        let mut log_view = InlineLogView::new(true, true, false);
+                        let mut cur_job = shared.lock().unwrap().job.clone();
+                        let mut tick: usize = 0;
+                        let mut last_frame = Instant::now() - Duration::from_secs(1);
+                        let mut detached = false;
+
+                        loop {
+                            if sig_stop.load(Ordering::SeqCst) {
+                                detached = true;
+                                break;
+                            }
+                            let keys = key_guard.poll_keys();
+                            if keys.close_logs || keys.detach || keys.toggle_follow {
+                                detached = true;
+                                break;
+                            }
+                            if keys.scroll_delta != 0 {
+                                log_view.scroll_by(keys.scroll_delta);
+                            } else if keys.scroll_top {
+                                log_view.scroll_to_top();
+                            } else if keys.scroll_bottom {
+                                log_view.scroll_to_bottom();
+                            }
+
+                            let mut got_update = false;
+                            let mut fatal_err = None;
+                            let mut drained = Vec::new();
+                            if let Ok(mut s) = shared.lock()
+                                && s.dirty
+                            {
+                                s.dirty = false;
+                                got_update = true;
+                                fatal_err = s.fatal_err.take();
+                                drained = std::mem::take(&mut s.chunks);
+                                cur_job = s.job.clone();
+                            }
+                            if let Some(err) = fatal_err {
+                                stop_bg.store(true, Ordering::Relaxed);
+                                log_view.finish_before_summary();
+                                return Err(err);
+                            }
+                            for chunk in &drained {
+                                log_view.push_log_chunk(chunk);
+                            }
+
+                            let st = cur_job["status"].as_str().unwrap_or("");
+                            if matches!(st, "succeeded" | "failed" | "cancelled") {
+                                break;
+                            }
+
+                            if got_update
+                                || !drained.is_empty()
+                                || last_frame.elapsed() >= Duration::from_millis(120)
+                            {
+                                last_frame = Instant::now();
+                                let el = initial_elapsed + watch_start.elapsed();
+                                let line = if st == "queued" {
+                                    const SPIN: [&str; 10] =
+                                        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                                    let sp = SPIN[tick % SPIN.len()];
+                                    let el_s = fmt_elapsed(el);
+                                    match cur_job["queue_position"].as_u64() {
+                                        Some(p) => format!(
+                                            "{sp} Queued · position #{p} · {el_s} · [q/d] detach"
+                                        ),
+                                        None => format!(
+                                            "{sp} Queued · waiting for bare-metal lane · {el_s} · [q/d] detach"
+                                        ),
+                                    }
+                                } else {
+                                    let pct =
+                                        cur_job["progress"]["percent"].as_u64().unwrap_or(5) as usize;
+                                    let phase =
+                                        cur_job["progress"]["phase"].as_str().unwrap_or("setup");
+                                    let msg =
+                                        cur_job["progress"]["message"].as_str().unwrap_or("");
+                                    let base = render_live_progress_line(
+                                        tick, pct, phase, msg, el, Some(true), false, log_view.cols,
+                                    );
+                                    base.replace(" · [f] return", " · [q/d] detach")
+                                };
+                                log_view.draw_footer(&line);
+                                tick = tick.wrapping_add(1);
+                            }
+                            std::thread::sleep(Duration::from_millis(8));
+                        }
+
+                        stop_bg.store(true, Ordering::Relaxed);
+                        log_view.finish_before_summary();
+                        drop(key_guard);
+                        if detached {
+                            safe_eprintln(&format!(
+                                "✓ Detached    {run_id} is still running on Verdict. Reattach with `verdict logs -f {run_id}`."
+                            ));
+                        } else {
+                            let _ = poller.join();
+                            let st = cur_job["status"].as_str().unwrap_or("succeeded");
+                            let elapsed_str = fmt_duration_ms(
+                                (initial_elapsed + watch_start.elapsed()).as_secs_f64() * 1000.0,
+                            );
+                            if st == "succeeded" {
+                                safe_eprintln(&format!("✓ Took        {elapsed_str}\n"));
+                            } else {
+                                let reason = friendly_stop_reason(
+                                    cur_job["status_reason"].as_str().unwrap_or(st),
+                                );
+                                safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
+                            }
+                            if !*no_summary {
+                                print_fetched_run_summary(&api, run_id, Some(&cur_job), false);
+                            }
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+
             if !*follow
                 && !*events
                 && let Ok(res) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}/raw-logs"))
@@ -3191,10 +3801,16 @@ fn run(cli: Cli) -> Result<(), String> {
                         .unwrap(),
                     );
                 } else {
-                    let mut out = io::stdout().lock();
-                    let _ = write!(out, "{clean}");
-                    if !clean.ends_with('\n') {
-                        let _ = writeln!(out);
+                    {
+                        let mut out = io::stdout().lock();
+                        let _ = write!(out, "{clean}");
+                        if !clean.ends_with('\n') {
+                            let _ = writeln!(out);
+                        }
+                    }
+                    if tty && !*no_summary {
+                        println!();
+                        print_fetched_run_summary(&api, run_id, None, false);
                     }
                 }
                 return Ok(());
@@ -3246,6 +3862,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     }))
                     .unwrap(),
                 );
+            } else if tty && !*no_summary && !*events {
+                println!();
+                print_fetched_run_summary(&api, run_id, None, false);
             }
             Ok(())
         }
@@ -3737,7 +4356,8 @@ fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) ->
 }
 
 /// Safe-Rust RAII cbreak terminal guard for single-keypress interactive controls (e.g. `f` to
-/// toggle live log following, `y`/`n`/`d` on Ctrl-C) without disabling `ISIG` (Ctrl-C) or output post-processing.
+/// toggle inline live logs, `y`/`n`/`d` on Ctrl-C) without disabling `ISIG` (Ctrl-C) or output
+/// post-processing.
 struct InteractiveKeyGuard {
     saved_stty: Option<String>,
 }
@@ -3745,9 +4365,14 @@ struct InteractiveKeyGuard {
 #[derive(Default, Clone, Copy)]
 struct KeyActions {
     toggle_follow: bool,
+    close_logs: bool,
     confirm_yes: bool,
     confirm_no: bool,
     detach: bool,
+    /// Positive = scroll up (older lines), negative = scroll down (newer lines).
+    scroll_delta: isize,
+    scroll_top: bool,
+    scroll_bottom: bool,
 }
 
 impl InteractiveKeyGuard {
@@ -3801,28 +4426,75 @@ impl InteractiveKeyGuard {
         if self.saved_stty.is_none() {
             return act;
         }
-        let mut buf = [0u8; 32];
-        if let Ok(n) = io::stdin().read(&mut buf)
-            && n > 0
-        {
+        // Drain all buffered stdin bytes in one batch so fast trackpad swipes never lag behind!
+        let mut all = Vec::new();
+        let mut buf = [0u8; 512];
+        for _ in 0..8 {
+            match io::stdin().read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    all.extend_from_slice(&buf[..n]);
+                    if n < buf.len() {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let n = all.len();
+        if n > 0 {
             let mut f_count = 0usize;
-            for &b in &buf[..n] {
-                match b {
+            let mut i = 0usize;
+            while i < n {
+                match all[i] {
+                    0x1b => {
+                        if i + 2 < n && (all[i + 1] == b'[' || all[i + 1] == b'O') {
+                            match all[i + 2] {
+                                b'A' => {
+                                    act.scroll_delta += 1;
+                                    i += 3;
+                                    continue;
+                                }
+                                b'B' => {
+                                    act.scroll_delta -= 1;
+                                    i += 3;
+                                    continue;
+                                }
+                                b'5' if i + 3 < n && all[i + 3] == b'~' => {
+                                    act.scroll_delta += 8;
+                                    i += 4;
+                                    continue;
+                                }
+                                b'6' if i + 3 < n && all[i + 3] == b'~' => {
+                                    act.scroll_delta -= 8;
+                                    i += 4;
+                                    continue;
+                                }
+                                _ => {
+                                    i += 3;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            act.confirm_no = true;
+                        }
+                    }
                     b'f' | b'F' => f_count += 1,
+                    b'q' | b'Q' => act.close_logs = true,
                     b'y' | b'Y' => act.confirm_yes = true,
-                    b'n' | b'N' | 0x1b => act.confirm_no = true,
+                    b'n' | b'N' => act.confirm_no = true,
                     b'd' | b'D' => act.detach = true,
+                    b'k' => act.scroll_delta += 1,
+                    b'j' => act.scroll_delta -= 1,
+                    b'u' => act.scroll_delta += 8,
+                    b'g' => act.scroll_top = true,
+                    b'G' => act.scroll_bottom = true,
                     _ => {}
                 }
+                i += 1;
             }
             act.toggle_follow = f_count % 2 == 1;
         }
         act
-    }
-
-    /// Non-blocking read of pending keypresses; returns `true` if `f`/`F` toggled follow mode.
-    fn poll_toggle_follow(&self) -> bool {
-        self.poll_keys().toggle_follow
     }
 }
 
@@ -3840,6 +4512,545 @@ impl Drop for InteractiveKeyGuard {
     }
 }
 
+fn terminal_size() -> (usize, usize) {
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("stty")
+            .arg("size")
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            && out.status.success()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut parts = txt.split_whitespace();
+            if let (Some(r), Some(c)) = (parts.next(), parts.next())
+                && let (Ok(rows), Ok(cols)) = (r.parse::<usize>(), c.parse::<usize>())
+                && rows > 0
+                && cols > 0
+            {
+                return (cols, rows);
+            }
+        }
+    }
+    (80, 24)
+}
+
+fn clip_single_row(s: &str, max_cols: usize) -> String {
+    let limit = max_cols.saturating_sub(1).max(1);
+    let mut out = String::with_capacity(s.len().min(limit * 4));
+    for (i, ch) in s.chars().enumerate() {
+        if i >= limit {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Alternate-screen live log viewer with DECSET Alternate Scroll (`\x1b[?1007h`) so mouse wheel /
+/// two-finger trackpad scrolling smoothly scrolls up to 10,000 buffered log lines while keeping
+/// native click-and-drag text selection intact and leaving zero dead whitespace on the main screen
+/// when closed with `f` (or `q`).
+struct InlineLogView {
+    tty: bool,
+    visible: bool,
+    raw_follow: bool,
+    alt_active: bool,
+    /// Number of rows currently occupied on the MAIN screen by our compact progress footer (0 or 2).
+    drawn_rows: usize,
+    last_footer: String,
+    lines: Vec<String>,
+    partial: String,
+    /// `0` = auto-follow latest bottom lines; `> 0` = scrolled up N lines from the bottom.
+    scroll_offset: usize,
+    cols: usize,
+    rows: usize,
+    last_size_check: Instant,
+}
+
+impl InlineLogView {
+    const MAX_STORED_LINES: usize = 10_000;
+
+    fn new(tty: bool, initially_visible: bool, raw_follow: bool) -> Self {
+        let (cols, rows) = if tty { terminal_size() } else { (80, 24) };
+        let mut view = Self {
+            tty,
+            visible: initially_visible,
+            raw_follow,
+            alt_active: false,
+            drawn_rows: 0,
+            last_footer: String::new(),
+            lines: Vec::new(),
+            partial: String::new(),
+            scroll_offset: 0,
+            cols,
+            rows,
+            last_size_check: Instant::now(),
+        };
+        if tty && initially_visible && !raw_follow {
+            view.enter_alt();
+        }
+        view
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn enter_alt(&mut self) {
+        if self.tty && !self.alt_active {
+            // Alternate screen buffer + Alternate Scroll Mode (?1007h): trackpad/mouse wheel
+            // generates Up/Down arrow keys while keeping native click-and-drag copy-paste!
+            safe_eprint("\x1b[?1049h\x1b[?1007h\x1b[2J\x1b[H");
+            self.alt_active = true;
+        }
+    }
+
+    fn leave_alt(&mut self) {
+        if self.alt_active {
+            safe_eprint("\x1b[?1007l\x1b[?1049l");
+            self.alt_active = false;
+        }
+    }
+
+    fn refresh_size_if_due(&mut self) {
+        if self.tty && self.last_size_check.elapsed() >= Duration::from_secs(5) {
+            let (c, r) = terminal_size();
+            self.cols = c;
+            self.rows = r;
+            self.last_size_check = Instant::now();
+        }
+    }
+
+    /// Number of log rows visible inside the alternate-screen viewer (spacer + bottom bar = 2).
+    fn viewport_rows(&self) -> usize {
+        self.rows.saturating_sub(2).max(1)
+    }
+
+    fn total_lines(&self) -> usize {
+        self.lines.len() + usize::from(!self.partial.is_empty())
+    }
+
+    fn max_scroll(&self) -> usize {
+        self.total_lines().saturating_sub(self.viewport_rows())
+    }
+
+    fn erase_main_footer_seq(&self) -> String {
+        if self.drawn_rows == 0 {
+            return String::new();
+        }
+        let mut s = String::new();
+        if self.drawn_rows > 1 {
+            s.push_str(&format!("\x1b[{}A", self.drawn_rows - 1));
+        }
+        s.push_str("\r\x1b[J");
+        s
+    }
+
+    fn clear_main_footer(&mut self) {
+        if !self.tty || self.drawn_rows == 0 {
+            return;
+        }
+        safe_eprint(&self.erase_main_footer_seq());
+        self.drawn_rows = 0;
+    }
+
+    fn print_header_line(&mut self, line: &str) {
+        let was_alt = self.alt_active;
+        if was_alt {
+            self.leave_alt();
+        }
+        self.clear_main_footer();
+        safe_eprintln(line);
+        if was_alt {
+            self.enter_alt();
+            self.render();
+        }
+    }
+
+    fn print_notice(&mut self, line: &str) {
+        let was_alt = self.alt_active;
+        if was_alt {
+            self.leave_alt();
+        }
+        self.clear_main_footer();
+        safe_eprintln(line);
+        if self.tty && !self.last_footer.is_empty() {
+            if was_alt {
+                self.enter_alt();
+            }
+            self.render();
+        }
+    }
+
+    fn push_log_chunk(&mut self, raw: &str) {
+        let clean = strip_terminal_escapes(raw);
+        if clean.is_empty() {
+            return;
+        }
+        if self.raw_follow {
+            self.clear_main_footer();
+            safe_eprint(&clean);
+            if self.tty && !self.last_footer.is_empty() {
+                self.render();
+            }
+            return;
+        }
+        let prev_total = self.total_lines();
+        for ch in clean.chars() {
+            match ch {
+                '\n' => {
+                    let line = std::mem::take(&mut self.partial).replace('\t', "    ");
+                    self.lines.push(line);
+                    if self.lines.len() > Self::MAX_STORED_LINES {
+                        let drop_n = self.lines.len() - Self::MAX_STORED_LINES;
+                        self.lines.drain(..drop_n);
+                    }
+                }
+                '\r' => {
+                    self.partial.clear();
+                }
+                _ => self.partial.push(ch),
+            }
+        }
+        if self.scroll_offset > 0 {
+            let added = self.total_lines().saturating_sub(prev_total);
+            self.scroll_offset = (self.scroll_offset + added).min(self.max_scroll());
+        }
+    }
+
+    fn set_visible(&mut self, show: bool) {
+        self.visible = show;
+        if !self.tty || self.raw_follow {
+            return;
+        }
+        if show {
+            self.enter_alt();
+            self.render();
+        } else {
+            self.scroll_offset = 0;
+            self.leave_alt();
+            self.render();
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        if delta > 0 {
+            self.scroll_offset =
+                self.scroll_offset.saturating_add(delta as usize).min(self.max_scroll());
+        } else if delta < 0 {
+            self.scroll_offset = self.scroll_offset.saturating_sub(delta.unsigned_abs());
+        }
+        if self.tty && self.alt_active {
+            self.render();
+        }
+    }
+
+    fn scroll_to_top(&mut self) {
+        self.scroll_offset = self.max_scroll();
+        if self.tty && self.alt_active {
+            self.render();
+        }
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        if self.tty && self.alt_active {
+            self.render();
+        }
+    }
+
+    fn draw_footer(&mut self, line: &str) {
+        self.last_footer = line.to_string();
+        if !self.tty || line.is_empty() {
+            return;
+        }
+        self.render();
+    }
+
+    fn render(&mut self) {
+        if !self.tty {
+            return;
+        }
+        self.refresh_size_if_due();
+
+        if !self.alt_active {
+            let base_footer = self
+                .last_footer
+                .replace(" · [f] hide logs", " · [f] logs")
+                .replace(" · [f] hide", " · [f] logs");
+            let mut frame = String::with_capacity(256);
+            frame.push_str("\x1b[?2026h");
+            frame.push_str(&self.erase_main_footer_seq());
+            frame.push('\n');
+            frame.push_str(&clip_single_row(&base_footer, self.cols));
+            frame.push_str("\x1b[?2026l");
+            self.drawn_rows = 2;
+            safe_eprint(&frame);
+            return;
+        }
+
+        // Full alternate-screen viewer: logs start right at row 1 (no top banner, like `less`),
+        // with only the sticky progress/status bar pinned at the very bottom row.
+        let vp_rows = self.viewport_rows();
+        let total = self.total_lines();
+        let clamped_scroll = self.scroll_offset.min(self.max_scroll());
+        self.scroll_offset = clamped_scroll;
+
+        let end = total.saturating_sub(clamped_scroll);
+        let start = end.saturating_sub(vp_rows);
+
+        let base_footer = self
+            .last_footer
+            .replace(" · [f] logs", " · [f] return")
+            .replace(" · [f] hide logs", " · [f] return")
+            .replace(" · [f] hide", " · [f] return");
+        let footer = if clamped_scroll > 0 {
+            format!("{base_footer} · {}-{end}/{total} · [G] bottom", start + 1)
+        } else {
+            base_footer
+        };
+
+        let mut frame = String::with_capacity(4096);
+        frame.push_str("\x1b[?2026h\x1b[H");
+
+        // Rows 1 ..= vp_rows: raw clean log lines from column 0 (zero chrome/bars)
+        let mut rendered = 0usize;
+        if total == 0 {
+            frame.push_str("\x1b[2mWaiting for output...\x1b[0m\x1b[K\n");
+            rendered = 1;
+        } else {
+            for idx in start..end {
+                let txt = if idx < self.lines.len() {
+                    self.lines[idx].as_str()
+                } else {
+                    self.partial.as_str()
+                };
+                frame.push_str(&clip_single_row(txt, self.cols));
+                frame.push_str("\x1b[K\n");
+                rendered += 1;
+            }
+        }
+        for _ in rendered..vp_rows {
+            frame.push_str("\x1b[K\n");
+        }
+        // Blank spacer row + bottom sticky progress bar row
+        frame.push_str("\x1b[K\n");
+        frame.push_str(&clip_single_row(&footer, self.cols));
+        frame.push_str("\x1b[K\x1b[?2026l");
+        safe_eprint(&frame);
+    }
+
+    fn finish_before_summary(&mut self) {
+        self.leave_alt();
+        self.clear_main_footer();
+    }
+}
+
+impl Drop for InlineLogView {
+    fn drop(&mut self) {
+        self.leave_alt();
+    }
+}
+
+#[cfg(test)]
+mod inline_log_tests {
+    use super::{InlineLogView, clip_single_row};
+
+    #[test]
+    fn alt_screen_log_viewer_scrolls_clamps_and_clips_lines_cleanly() {
+        let mut view = InlineLogView::new(false, true, false);
+        view.cols = 60;
+        view.rows = 24;
+        for i in 1..=50 {
+            view.push_log_chunk(&format!("line {i}: {}\n", "x".repeat(120)));
+        }
+        assert_eq!(view.total_lines(), 50);
+        assert_eq!(view.viewport_rows(), 22);
+        let max_s = view.max_scroll();
+        assert_eq!(max_s, 28);
+        view.scroll_by(5);
+        assert_eq!(view.scroll_offset, 5);
+        view.scroll_to_top();
+        assert_eq!(view.scroll_offset, max_s);
+        view.scroll_to_bottom();
+        assert_eq!(view.scroll_offset, 0);
+        assert_eq!(clip_single_row("abcdef", 5), "abcd");
+    }
+}
+
+/// Resolve human-friendly baseline and candidate labels from job metadata or receipt refs.
+fn resolve_summary_labels(job: Option<&Value>, receipt: &Value) -> (String, String) {
+    let base = job
+        .and_then(|j| j["base_label"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| receipt["base_ref"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("baseline")
+        .to_string();
+    let head = job
+        .and_then(|j| j["head_label"].as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| receipt["head_ref"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or("candidate")
+        .to_string();
+    (base, head)
+}
+
+fn truncate_display_label(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars {
+        s.to_string()
+    } else if s.contains('/') && max_chars > 6 {
+        // Keep trailing basename of long worktree paths (`…/my-worktree`)
+        let tail: String = chars[chars.len().saturating_sub(max_chars - 1)..]
+            .iter()
+            .collect();
+        format!("…{tail}")
+    } else {
+        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
+        format!("{head}…")
+    }
+}
+
+/// Print the canonical human TLDR summary table used at the end of `verdict bench`,
+/// by `verdict results <run_id>`, and at the end of `verdict logs <run_id>`.
+#[allow(clippy::too_many_arguments)]
+fn print_human_run_summary(
+    receipt: Option<&Value>,
+    job: Option<&Value>,
+    base_label: &str,
+    head_label: &str,
+    report_url: Option<&str>,
+    share: Option<&Value>,
+    show_results_hint: bool,
+    show_logs_hint: bool,
+) {
+    let base_short = truncate_display_label(base_label, 22);
+    let head_short = truncate_display_label(head_label, 22);
+    let base_row = format!("Baseline ({base_short})");
+    let cand_row = format!("Candidate ({head_short})");
+    let col_w = base_row.chars().count().max(cand_row.chars().count()).max(11) + 3;
+    let mut footnote: Option<String> = None;
+    if let Some(r) = receipt {
+        let v = &r["verdict"];
+        let label = v["verdict_label"].as_str().unwrap_or("Done");
+        let ratio = v["speedup_ratio"].as_f64().unwrap_or(1.0);
+        let delta = v["delta_pct"].as_f64().unwrap_or(0.0);
+        let ci_lo = v["ci99_low_pct"].as_f64().unwrap_or(0.0).max(-99.99);
+        let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0).max(-99.99);
+        let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
+        let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
+        let cached_tag = if v["baseline_reused"].as_bool().unwrap_or(false) {
+            " (cached)"
+        } else {
+            ""
+        };
+        let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
+        let partial_reason = v["partial_reason"].as_str();
+        footnote = match partial_reason {
+            Some("spend_cap_reached") => Some(
+                "Stopped early at your `--max-usd` spend cap. Raise `--max-usd` to complete more rounds."
+                    .into(),
+            ),
+            Some("out_of_credits") => Some(
+                "Stopped early. The credits are used, and additional usage is off or at its limit. Run `verdict plan usage` (Pro and Max) or `verdict plan subscribe pro` (Free)."
+                    .into(),
+            ),
+            Some("user_cancelled" | "cancelled") => None,
+            _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
+        };
+        let mark = if footnote.is_some() { "*" } else { "" };
+        safe_println(&format!(
+            "{:<col_w$}{}{mark}",
+            "Result",
+            fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
+        ));
+        if let Some(reason) = partial_reason {
+            let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
+            let tot_r = v["total_rounds"].as_u64().unwrap_or(0);
+            let pct = (done_r * 100).checked_div(tot_r).unwrap_or(0);
+            safe_println(&format!(
+                "{:<col_w$}{pct}% ({done_r}/{tot_r} balanced rounds · {})",
+                "Progress",
+                friendly_stop_reason(reason)
+            ));
+        }
+        safe_println(&format!(
+            "{:<col_w$}{}{cached_tag}",
+            base_row,
+            fmt_duration_ms(base_ms)
+        ));
+        safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+    }
+    if let Some(j) = job {
+        let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
+        safe_println(&format!("{:<col_w$}{}", "Cost", fmt_usd(cost)));
+    }
+    let slug = job
+        .and_then(|j| j["receipt_slug"].as_str())
+        .or_else(|| receipt.and_then(|r| r["slug"].as_str()));
+    if let Some(slug) = slug {
+        safe_println(&format!("{:<col_w$}https://verdict.build/r/{slug}", "Report"));
+    } else if let Some(url) = report_url {
+        safe_println(&format!("{:<col_w$}{url}", "Report"));
+    }
+    if let Some(sh) = share
+        && let Some(surl) = sh["share_url"].as_str()
+    {
+        safe_println(&format!("{:<col_w$}{surl} (public)", "Public share"));
+    }
+    if let Some(run_id) = slug {
+        if show_results_hint {
+            safe_println(&format!(
+                "{:<col_w$}run `verdict results {run_id} --json`",
+                "Raw results"
+            ));
+        }
+        if show_logs_hint && job.map_or(true, |j| j["log_retention_sec"].as_i64().unwrap_or(86_400) != 0) {
+            safe_println(&format!("{:<col_w$}run `verdict logs {run_id}`", "Logs"));
+        }
+    }
+    if let Some(tip) = footnote {
+        safe_println(&format!("\n* {tip}"));
+    }
+}
+
+/// Best-effort fetch + render of the TLDR results summary for `verdict logs <run_id>`.
+fn print_fetched_run_summary(
+    api: &ApiClient,
+    run_id: &str,
+    known_job: Option<&Value>,
+    show_logs_hint: bool,
+) {
+    let Ok(receipt) = api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) else {
+        return;
+    };
+    let fetched_job = if known_job.is_none() {
+        api.get_json::<Value>(&format!("/v1/jobs/{run_id}")).ok()
+    } else {
+        None
+    };
+    let job_ref = known_job.or(fetched_job.as_ref());
+    let (base_lbl, head_lbl) = resolve_summary_labels(job_ref, &receipt);
+    let report_url = job_ref
+        .and_then(|j| j["receipt_slug"].as_str())
+        .or_else(|| receipt["slug"].as_str())
+        .map(|slug| format!("https://verdict.build/r/{slug}"));
+    print_human_run_summary(
+        Some(&receipt),
+        job_ref,
+        &base_lbl,
+        &head_lbl,
+        report_url.as_deref(),
+        None,
+        true,
+        show_logs_hint,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_live_progress_line(
     tick: usize,
     pct: usize,
@@ -3847,20 +5058,42 @@ fn render_live_progress_line(
     msg: &str,
     elapsed: Duration,
     follow_hint: Option<bool>,
+    can_detach: bool,
+    max_cols: usize,
 ) -> String {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     let spin = SPINNER[tick % SPINNER.len()];
     let bar = render_progress_bar(pct, 20);
     let el = fmt_elapsed(elapsed);
-    let hint = match follow_hint {
-        Some(true) => " · [f] hide logs",
-        Some(false) => " · [f] logs",
-        None => "",
+    let detach_part = if can_detach { " · [d] detach" } else { "" };
+    let (hint, shown_msg) = match follow_hint {
+        // In full-screen log view, omit the trailing last-command/output snippet (` · ...`)
+        // since the full live output is already on screen right above the bar.
+        Some(true) => (
+            format!(" · [f] return{detach_part}"),
+            msg.split(" · ").next().unwrap_or(msg),
+        ),
+        Some(false) => (format!(" · [f] logs{detach_part}"), msg),
+        None => (String::new(), msg),
     };
-    if msg.is_empty() {
-        format!("{spin} [{bar}] {pct:>3}% · {phase} · {el}{hint}")
+    let prefix = format!("{spin} [{bar}] {pct:>3}% · {phase}");
+    let suffix = format!(" · {el}{hint}");
+    if shown_msg.is_empty() {
+        return format!("{prefix}{suffix}");
+    }
+    // Truncate only the middle `shown_msg` (never the right-hand elapsed/key hints!).
+    let budget = max_cols
+        .saturating_sub(1)
+        .saturating_sub(prefix.chars().count() + suffix.chars().count() + 3);
+    if budget < 4 {
+        return format!("{prefix}{suffix}");
+    }
+    let msg_chars: Vec<char> = shown_msg.chars().collect();
+    if msg_chars.len() <= budget {
+        format!("{prefix} · {shown_msg}{suffix}")
     } else {
-        format!("{spin} [{bar}] {pct:>3}% · {phase} · {msg} · {el}{hint}")
+        let kept: String = msg_chars[..budget.saturating_sub(1)].iter().collect();
+        format!("{prefix} · {kept}…{suffix}")
     }
 }
 
