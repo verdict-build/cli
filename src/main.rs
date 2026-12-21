@@ -2639,7 +2639,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         for (prep, jid) in &submitted {
                             if submitted.len() == 1 {
                                 safe_println(&format!("Run ID      {jid}"));
-                                safe_println(&format!("Status      queued"));
+                                safe_println("Status      queued");
                                 safe_println(&format!("Follow      verdict logs -f {jid}"));
                                 safe_println(&format!("Results     verdict results {jid}"));
                             } else {
@@ -3576,213 +3576,213 @@ fn run(cli: Cli) -> Result<(), String> {
 
             // When reattaching to an active run on a TTY (`verdict logs <id>` or `verdict logs -f <id>`),
             // open the same 120Hz trackpad-scrollable full-screen viewer with the sticky bottom progress bar!
-            if tty && !cli.json && !*events {
-                if let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}")) {
-                    let st = initial_job["status"].as_str().unwrap_or("");
-                    if matches!(st, "queued" | "running" | "awaiting_upload" | "terminating") {
-                        let created_at = initial_job["created_at"].as_i64().unwrap_or(0);
-                        let now_unix = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0);
-                        let initial_elapsed = Duration::from_secs(
-                            now_unix.saturating_sub(created_at).max(0) as u64,
-                        );
-                        let watch_start = Instant::now();
-                        let sig_stop = Arc::new(AtomicBool::new(false));
-                        let sig_c = Arc::clone(&sig_stop);
-                        let _ = ctrlc::set_handler(move || {
-                            sig_c.store(true, Ordering::SeqCst);
-                        });
+            if tty && !cli.json && !*events
+                && let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"))
+            {
+                let st = initial_job["status"].as_str().unwrap_or("");
+                if matches!(st, "queued" | "running" | "awaiting_upload" | "terminating") {
+                    let created_at = initial_job["created_at"].as_i64().unwrap_or(0);
+                    let now_unix = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let initial_elapsed = Duration::from_secs(
+                        now_unix.saturating_sub(created_at).max(0) as u64,
+                    );
+                    let watch_start = Instant::now();
+                    let sig_stop = Arc::new(AtomicBool::new(false));
+                    let sig_c = Arc::clone(&sig_stop);
+                    let _ = ctrlc::set_handler(move || {
+                        sig_c.store(true, Ordering::SeqCst);
+                    });
 
-                        struct LogPollState {
-                            job: Value,
-                            chunks: Vec<String>,
-                            fatal_err: Option<String>,
-                            dirty: bool,
-                        }
-                        let shared = Arc::new(std::sync::Mutex::new(LogPollState {
-                            job: initial_job,
-                            chunks: Vec::new(),
-                            fatal_err: None,
-                            dirty: true,
-                        }));
-                        let stop_bg = Arc::new(AtomicBool::new(false));
-                        let poller = {
-                            let api_bg = api.clone();
-                            let rid = run_id.clone();
-                            let shared_bg = Arc::clone(&shared);
-                            let stop_flag = Arc::clone(&stop_bg);
-                            std::thread::spawn(move || {
-                                let mut after = 0i64;
-                                while !stop_flag.load(Ordering::Relaxed) {
-                                    let mut new_chunks = Vec::new();
-                                    if let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
-                                        "/v1/jobs/{rid}/logs?after={after}"
-                                    )) && let Some(evs) = ev_resp["events"].as_array()
-                                    {
-                                        for ev in evs {
-                                            let eid = ev["id"].as_i64().unwrap_or(after);
-                                            if eid > after {
-                                                after = eid;
-                                            }
-                                            if ev["phase"].as_str() == Some("output")
-                                                && let Some(chunk) = ev["message"].as_str()
-                                            {
-                                                new_chunks.push(chunk.to_string());
-                                            }
+                    struct LogPollState {
+                        job: Value,
+                        chunks: Vec<String>,
+                        fatal_err: Option<String>,
+                        dirty: bool,
+                    }
+                    let shared = Arc::new(std::sync::Mutex::new(LogPollState {
+                        job: initial_job,
+                        chunks: Vec::new(),
+                        fatal_err: None,
+                        dirty: true,
+                    }));
+                    let stop_bg = Arc::new(AtomicBool::new(false));
+                    let poller = {
+                        let api_bg = api.clone();
+                        let rid = run_id.clone();
+                        let shared_bg = Arc::clone(&shared);
+                        let stop_flag = Arc::clone(&stop_bg);
+                        std::thread::spawn(move || {
+                            let mut after = 0i64;
+                            while !stop_flag.load(Ordering::Relaxed) {
+                                let mut new_chunks = Vec::new();
+                                if let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
+                                    "/v1/jobs/{rid}/logs?after={after}"
+                                )) && let Some(evs) = ev_resp["events"].as_array()
+                                {
+                                    for ev in evs {
+                                        let eid = ev["id"].as_i64().unwrap_or(after);
+                                        if eid > after {
+                                            after = eid;
                                         }
-                                    }
-                                    match api_bg.get_json_with_retry::<Value>(
-                                        &format!("/v1/jobs/{rid}"),
-                                        10,
-                                    ) {
-                                        Ok(cur) => {
-                                            let st = cur["status"].as_str().unwrap_or("").to_string();
-                                            if let Ok(mut s) = shared_bg.lock() {
-                                                if !new_chunks.is_empty() {
-                                                    s.chunks.extend(new_chunks);
-                                                }
-                                                s.job = cur;
-                                                s.dirty = true;
-                                            }
-                                            if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
-                                                return;
-                                            }
+                                        if ev["phase"].as_str() == Some("output")
+                                            && let Some(chunk) = ev["message"].as_str()
+                                        {
+                                            new_chunks.push(chunk.to_string());
                                         }
-                                        Err(e) => {
-                                            if let Ok(mut s) = shared_bg.lock() {
-                                                s.fatal_err = Some(e);
-                                                s.dirty = true;
-                                            }
-                                            return;
-                                        }
-                                    }
-                                    for _ in 0..12 {
-                                        if stop_flag.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        std::thread::sleep(Duration::from_millis(25));
                                     }
                                 }
-                            })
-                        };
-
-                        let key_guard = InteractiveKeyGuard::enter(true);
-                        let mut log_view = InlineLogView::new(true, true, false);
-                        let mut cur_job = shared.lock().unwrap().job.clone();
-                        let mut tick: usize = 0;
-                        let mut last_frame = Instant::now() - Duration::from_secs(1);
-                        let mut detached = false;
-
-                        loop {
-                            if sig_stop.load(Ordering::SeqCst) {
-                                detached = true;
-                                break;
-                            }
-                            let keys = key_guard.poll_keys();
-                            if keys.close_logs || keys.detach || keys.toggle_follow {
-                                detached = true;
-                                break;
-                            }
-                            if keys.scroll_delta != 0 {
-                                log_view.scroll_by(keys.scroll_delta);
-                            } else if keys.scroll_top {
-                                log_view.scroll_to_top();
-                            } else if keys.scroll_bottom {
-                                log_view.scroll_to_bottom();
-                            }
-
-                            let mut got_update = false;
-                            let mut fatal_err = None;
-                            let mut drained = Vec::new();
-                            if let Ok(mut s) = shared.lock()
-                                && s.dirty
-                            {
-                                s.dirty = false;
-                                got_update = true;
-                                fatal_err = s.fatal_err.take();
-                                drained = std::mem::take(&mut s.chunks);
-                                cur_job = s.job.clone();
-                            }
-                            if let Some(err) = fatal_err {
-                                stop_bg.store(true, Ordering::Relaxed);
-                                log_view.finish_before_summary();
-                                return Err(err);
-                            }
-                            for chunk in &drained {
-                                log_view.push_log_chunk(chunk);
-                            }
-
-                            let st = cur_job["status"].as_str().unwrap_or("");
-                            if matches!(st, "succeeded" | "failed" | "cancelled") {
-                                break;
-                            }
-
-                            if got_update
-                                || !drained.is_empty()
-                                || last_frame.elapsed() >= Duration::from_millis(120)
-                            {
-                                last_frame = Instant::now();
-                                let el = initial_elapsed + watch_start.elapsed();
-                                let line = if st == "queued" {
-                                    const SPIN: [&str; 10] =
-                                        ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-                                    let sp = SPIN[tick % SPIN.len()];
-                                    let el_s = fmt_elapsed(el);
-                                    match cur_job["queue_position"].as_u64() {
-                                        Some(p) => format!(
-                                            "{sp} Queued · position #{p} · {el_s} · [q/d] detach"
-                                        ),
-                                        None => format!(
-                                            "{sp} Queued · waiting for bare-metal lane · {el_s} · [q/d] detach"
-                                        ),
+                                match api_bg.get_json_with_retry::<Value>(
+                                    &format!("/v1/jobs/{rid}"),
+                                    10,
+                                ) {
+                                    Ok(cur) => {
+                                        let st = cur["status"].as_str().unwrap_or("").to_string();
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            if !new_chunks.is_empty() {
+                                                s.chunks.extend(new_chunks);
+                                            }
+                                            s.job = cur;
+                                            s.dirty = true;
+                                        }
+                                        if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                                            return;
+                                        }
                                     }
-                                } else {
-                                    let pct =
-                                        cur_job["progress"]["percent"].as_u64().unwrap_or(5) as usize;
-                                    let phase =
-                                        cur_job["progress"]["phase"].as_str().unwrap_or("setup");
-                                    let msg =
-                                        cur_job["progress"]["message"].as_str().unwrap_or("");
-                                    let base = render_live_progress_line(
-                                        tick, pct, phase, msg, el, Some(true), false, log_view.cols,
-                                    );
-                                    base.replace(" · [f] return", " · [q/d] detach")
-                                };
-                                log_view.draw_footer(&line);
-                                tick = tick.wrapping_add(1);
+                                    Err(e) => {
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.fatal_err = Some(e);
+                                            s.dirty = true;
+                                        }
+                                        return;
+                                    }
+                                }
+                                for _ in 0..12 {
+                                    if stop_flag.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
                             }
-                            std::thread::sleep(Duration::from_millis(8));
+                        })
+                    };
+
+                    let key_guard = InteractiveKeyGuard::enter(true);
+                    let mut log_view = InlineLogView::new(true, true, false);
+                    let mut cur_job = shared.lock().unwrap().job.clone();
+                    let mut tick: usize = 0;
+                    let mut last_frame = Instant::now() - Duration::from_secs(1);
+                    let mut detached = false;
+
+                    loop {
+                        if sig_stop.load(Ordering::SeqCst) {
+                            detached = true;
+                            break;
+                        }
+                        let keys = key_guard.poll_keys();
+                        if keys.close_logs || keys.detach || keys.toggle_follow {
+                            detached = true;
+                            break;
+                        }
+                        if keys.scroll_delta != 0 {
+                            log_view.scroll_by(keys.scroll_delta);
+                        } else if keys.scroll_top {
+                            log_view.scroll_to_top();
+                        } else if keys.scroll_bottom {
+                            log_view.scroll_to_bottom();
                         }
 
-                        stop_bg.store(true, Ordering::Relaxed);
-                        log_view.finish_before_summary();
-                        drop(key_guard);
-                        if detached {
-                            safe_eprintln(&format!(
-                                "✓ Detached    {run_id} is still running on Verdict. Reattach with `verdict logs -f {run_id}`."
-                            ));
-                        } else {
-                            let _ = poller.join();
-                            let st = cur_job["status"].as_str().unwrap_or("succeeded");
-                            let elapsed_str = fmt_duration_ms(
-                                (initial_elapsed + watch_start.elapsed()).as_secs_f64() * 1000.0,
-                            );
-                            if st == "succeeded" {
-                                safe_eprintln(&format!("✓ Took        {elapsed_str}\n"));
-                            } else {
-                                let reason = friendly_stop_reason(
-                                    cur_job["status_reason"].as_str().unwrap_or(st),
-                                );
-                                safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
-                            }
-                            if !*no_summary {
-                                print_fetched_run_summary(&api, run_id, Some(&cur_job), false);
-                            }
+                        let mut got_update = false;
+                        let mut fatal_err = None;
+                        let mut drained = Vec::new();
+                        if let Ok(mut s) = shared.lock()
+                            && s.dirty
+                        {
+                            s.dirty = false;
+                            got_update = true;
+                            fatal_err = s.fatal_err.take();
+                            drained = std::mem::take(&mut s.chunks);
+                            cur_job = s.job.clone();
                         }
-                        return Ok(());
+                        if let Some(err) = fatal_err {
+                            stop_bg.store(true, Ordering::Relaxed);
+                            log_view.finish_before_summary();
+                            return Err(err);
+                        }
+                        for chunk in &drained {
+                            log_view.push_log_chunk(chunk);
+                        }
+
+                        let st = cur_job["status"].as_str().unwrap_or("");
+                        if matches!(st, "succeeded" | "failed" | "cancelled") {
+                            break;
+                        }
+
+                        if got_update
+                            || !drained.is_empty()
+                            || last_frame.elapsed() >= Duration::from_millis(120)
+                        {
+                            last_frame = Instant::now();
+                            let el = initial_elapsed + watch_start.elapsed();
+                            let line = if st == "queued" {
+                                const SPIN: [&str; 10] =
+                                    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+                                let sp = SPIN[tick % SPIN.len()];
+                                let el_s = fmt_elapsed(el);
+                                match cur_job["queue_position"].as_u64() {
+                                    Some(p) => format!(
+                                        "{sp} Queued · position #{p} · {el_s} · [q/d] detach"
+                                    ),
+                                    None => format!(
+                                        "{sp} Queued · waiting for bare-metal lane · {el_s} · [q/d] detach"
+                                    ),
+                                }
+                            } else {
+                                let pct =
+                                    cur_job["progress"]["percent"].as_u64().unwrap_or(5) as usize;
+                                let phase =
+                                    cur_job["progress"]["phase"].as_str().unwrap_or("setup");
+                                let msg =
+                                    cur_job["progress"]["message"].as_str().unwrap_or("");
+                                let base = render_live_progress_line(
+                                    tick, pct, phase, msg, el, Some(true), false, log_view.cols,
+                                );
+                                base.replace(" · [f] return", " · [q/d] detach")
+                            };
+                            log_view.draw_footer(&line);
+                            tick = tick.wrapping_add(1);
+                        }
+                        std::thread::sleep(Duration::from_millis(8));
                     }
+
+                    stop_bg.store(true, Ordering::Relaxed);
+                    log_view.finish_before_summary();
+                    drop(key_guard);
+                    if detached {
+                        safe_eprintln(&format!(
+                            "✓ Detached    {run_id} is still running on Verdict. Reattach with `verdict logs -f {run_id}`."
+                        ));
+                    } else {
+                        let _ = poller.join();
+                        let st = cur_job["status"].as_str().unwrap_or("succeeded");
+                        let elapsed_str = fmt_duration_ms(
+                            (initial_elapsed + watch_start.elapsed()).as_secs_f64() * 1000.0,
+                        );
+                        if st == "succeeded" {
+                            safe_eprintln(&format!("✓ Took        {elapsed_str}\n"));
+                        } else {
+                            let reason = friendly_stop_reason(
+                                cur_job["status_reason"].as_str().unwrap_or(st),
+                            );
+                            safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
+                        }
+                        if !*no_summary {
+                            print_fetched_run_summary(&api, run_id, Some(&cur_job), false);
+                        }
+                    }
+                    return Ok(());
                 }
             }
 
@@ -4855,32 +4855,6 @@ impl Drop for InlineLogView {
     }
 }
 
-#[cfg(test)]
-mod inline_log_tests {
-    use super::{InlineLogView, clip_single_row};
-
-    #[test]
-    fn alt_screen_log_viewer_scrolls_clamps_and_clips_lines_cleanly() {
-        let mut view = InlineLogView::new(false, true, false);
-        view.cols = 60;
-        view.rows = 24;
-        for i in 1..=50 {
-            view.push_log_chunk(&format!("line {i}: {}\n", "x".repeat(120)));
-        }
-        assert_eq!(view.total_lines(), 50);
-        assert_eq!(view.viewport_rows(), 22);
-        let max_s = view.max_scroll();
-        assert_eq!(max_s, 28);
-        view.scroll_by(5);
-        assert_eq!(view.scroll_offset, 5);
-        view.scroll_to_top();
-        assert_eq!(view.scroll_offset, max_s);
-        view.scroll_to_bottom();
-        assert_eq!(view.scroll_offset, 0);
-        assert_eq!(clip_single_row("abcdef", 5), "abcd");
-    }
-}
-
 /// Resolve human-friendly baseline and candidate labels from job metadata or receipt refs.
 fn resolve_summary_labels(job: Option<&Value>, receipt: &Value) -> (String, String) {
     let base = job
@@ -5008,7 +4982,7 @@ fn print_human_run_summary(
                 "Raw results"
             ));
         }
-        if show_logs_hint && job.map_or(true, |j| j["log_retention_sec"].as_i64().unwrap_or(86_400) != 0) {
+        if show_logs_hint && job.is_none_or(|j| j["log_retention_sec"].as_i64().unwrap_or(86_400) != 0) {
             safe_println(&format!("{:<col_w$}run `verdict logs {run_id}`", "Logs"));
         }
     }
@@ -5153,5 +5127,31 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_log_tests {
+    use super::{InlineLogView, clip_single_row};
+
+    #[test]
+    fn alt_screen_log_viewer_scrolls_clamps_and_clips_lines_cleanly() {
+        let mut view = InlineLogView::new(false, true, false);
+        view.cols = 60;
+        view.rows = 24;
+        for i in 1..=50 {
+            view.push_log_chunk(&format!("line {i}: {}\n", "x".repeat(120)));
+        }
+        assert_eq!(view.total_lines(), 50);
+        assert_eq!(view.viewport_rows(), 22);
+        let max_s = view.max_scroll();
+        assert_eq!(max_s, 28);
+        view.scroll_by(5);
+        assert_eq!(view.scroll_offset, 5);
+        view.scroll_to_top();
+        assert_eq!(view.scroll_offset, max_s);
+        view.scroll_to_bottom();
+        assert_eq!(view.scroll_offset, 0);
+        assert_eq!(clip_single_row("abcdef", 5), "abcd");
     }
 }

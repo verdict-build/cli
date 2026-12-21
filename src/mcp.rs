@@ -532,14 +532,8 @@ fn handle_rpc_with_children(
         }));
     };
 
-    let id_opt = obj.get("id").cloned();
-
     // JSON-RPC 2.0: messages without `id` are notifications and MUST NEVER produce a response or unexpected side effect.
-    if id_opt.is_none() {
-        return None;
-    }
-
-    let id = id_opt.unwrap();
+    let id = obj.get("id").cloned()?;
     if !(id.is_string() || id.is_number() || id.is_null()) {
         return Some(json!({
             "jsonrpc": "2.0",
@@ -865,14 +859,13 @@ fn handle_rpc_with_children(
                 }));
             }
             let req_key = id.to_string();
-            let tool_result = match dispatch_tool(api, name, &args, &req_key, active_children) {
+            match dispatch_tool(api, name, &args, &req_key, active_children) {
                 Ok(val) => Ok(tool_ok(val)),
                 Err(ToolDispatchErr::UnknownTool(n)) => {
                     Err((-32602, format!("unknown tool: {}", truncate_echo(&n, 80))))
                 }
                 Err(ToolDispatchErr::ToolError(msg)) => Ok(tool_err(msg)),
-            };
-            tool_result
+            }
         }
         _ => Err((
             -32601,
