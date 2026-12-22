@@ -7,6 +7,7 @@
 //! - `verdict mcp` authenticated stdio JSON-RPC 2.0 bridge
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -513,91 +514,61 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(!bal_txt.contains("Granted credits"));
     assert!(!bal_txt.contains("Free plan credits"));
 
-    // 4. `verdict mcp` stdio JSON-RPC bridge + SEP-2640 Skills Extension
-    let mut mcp = Command::new(bin)
-        .env("VERDICT_API_URL", format!("http://{api_addr}"))
-        .env("VERDICT_TOKEN", "vrd_test_token")
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = mcp.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verdict_balance","arguments":{}}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":{}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":"skill://verdict-benchmark/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"skill://verdict-benchmark/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":6,"method":"resources/directory/read","params":{"uri":"skill://verdict-benchmark"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":"skills/get","params":{"uri":"skill://does-not-exist/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verdict_status","arguments":{"run_id":"../../v1/me"}}})
-        )
-        .unwrap();
-    }
-    let mcp_out = mcp.wait_with_output().unwrap();
-    assert!(mcp_out.status.success());
-    let lines: Vec<&str> = std::str::from_utf8(&mcp_out.stdout)
-        .unwrap()
-        .lines()
-        .collect();
-    assert_eq!(lines.len(), 8);
+    // 4. `verdict mcp` stdio MCP server + SEP-2640 Skills Extension
+    let replies = mcp_exchange(
+        api_addr,
+        "vrd_test_token",
+        &[
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (3, "skills/list", json!({})),
+            (
+                4,
+                "skills/get",
+                json!({"uri": "skill://verdict-benchmark/SKILL.md"}),
+            ),
+            (
+                5,
+                "resources/read",
+                json!({"uri": "skill://verdict-benchmark/SKILL.md"}),
+            ),
+            (
+                6,
+                "resources/directory/read",
+                json!({"uri": "skill://verdict-benchmark"}),
+            ),
+            (
+                7,
+                "skills/get",
+                json!({"uri": "skill://does-not-exist/SKILL.md"}),
+            ),
+            (
+                8,
+                "tools/call",
+                json!({"name": "verdict_status", "arguments": {"run_id": "../../v1/me"}}),
+            ),
+        ],
+    );
 
-    let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
+    let init_resp = &replies[&0];
+    assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL);
     assert_eq!(
         init_resp["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
             ["directoryRead"],
         true
     );
 
-    let bal_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    let bal_resp = &replies[&2];
     assert_eq!(
         bal_resp["result"]["structuredContent"]["available_usd"].as_f64(),
         Some(0.04875)
     );
 
     // Verify SEP-2640 skills/list + skills/get + resources/read digest & byte-length match!
-    let list_resp: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(list_resp["result"]["resultType"], "complete");
+    let list_resp = &replies[&3];
     let skill_entry = &list_resp["result"]["skills"][0];
     assert_eq!(skill_entry["uri"], "skill://verdict-benchmark/SKILL.md");
     assert_eq!(skill_entry["frontmatter"]["name"], "verdict-benchmark");
@@ -614,10 +585,10 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     );
     assert!(quality_entry["resources"].as_array().unwrap().len() > 1);
 
-    let get_resp: Value = serde_json::from_str(lines[3]).unwrap();
+    let get_resp = &replies[&4];
     assert_eq!(get_resp["result"]["skill"], *skill_entry);
 
-    let read_resp: Value = serde_json::from_str(lines[4]).unwrap();
+    let read_resp = &replies[&5];
     let skill_text = read_resp["result"]["contents"][0]["text"].as_str().unwrap();
     assert_eq!(
         skill_text.len() as u64,
@@ -632,14 +603,14 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         expected_digest
     );
 
-    let dir_resp: Value = serde_json::from_str(lines[5]).unwrap();
-    assert_eq!(dir_resp["result"]["entries"][0]["name"], "SKILL.md");
+    let dir_resp = &replies[&6];
+    assert_eq!(dir_resp["result"]["resources"][0]["name"], "SKILL.md");
 
-    let unknown_resp: Value = serde_json::from_str(lines[6]).unwrap();
+    let unknown_resp = &replies[&7];
     assert_eq!(unknown_resp["error"]["code"], -32602);
 
     // Path-traversal run_id MUST be rejected client-side as an MCP isError tool result!
-    let trav_resp: Value = serde_json::from_str(lines[7]).unwrap();
+    let trav_resp = &replies[&8];
     assert_eq!(trav_resp["result"]["isError"], true);
     assert!(
         trav_resp["result"]["content"][0]["text"]
@@ -702,6 +673,73 @@ fn run_verdict(api: SocketAddr, token: &str, dir: &Path, args: &[&str]) -> std::
         .args(args)
         .output()
         .unwrap()
+}
+
+/// The MCP protocol version that the tests ask for in `initialize`.
+const MCP_PROTOCOL: &str = "2025-11-25";
+
+/// Run `verdict mcp` against the mock API as the account that `token` selects.
+///
+/// Send `initialize` (id 0), `notifications/initialized` and then each request. Return the
+/// replies by request id: the server answers requests concurrently, so the order of the
+/// replies is not fixed.
+fn mcp_exchange(
+    api: SocketAddr,
+    token: &str,
+    requests: &[(u64, &str, Value)],
+) -> HashMap<u64, Value> {
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_TOKEN", token)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let initialize = json!({
+            "protocolVersion": MCP_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": {"name": "verdict-tests", "version": "1.0.0"}
+        });
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": initialize})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+        for (id, method, params) in requests {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            )
+            .unwrap();
+        }
+    }
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let replies: HashMap<u64, Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            (reply["id"].as_u64().unwrap(), reply)
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        requests.len() + 1,
+        "one reply for each request: {replies:?}"
+    );
+    replies
 }
 
 fn stdout_of(out: &std::process::Output) -> String {
@@ -880,50 +918,32 @@ fn balance_and_bench_limits_follow_the_plan() {
 #[test]
 fn mcp_reads_additional_usage_and_never_changes_it() {
     let (api, _, posts) = spawn_mock_api();
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
-        .env("VERDICT_API_URL", format!("http://{api}"))
-        .env("VERDICT_TOKEN", TOKEN_PRO)
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = mcp.stdin.as_mut().unwrap();
-        let mut send = |id: u64, method: &str, params: Value| {
-            writeln!(
-                stdin,
-                "{}",
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-            )
-            .unwrap();
-        };
-        send(1, "initialize", json!({"protocolVersion": "2026-07-28"}));
-        send(2, "tools/list", json!({}));
-        send(3, "tools/call", json!({"name": "verdict_balance", "arguments": {}}));
-        send(
-            4,
-            "tools/call",
-            json!({"name": "verdict_checkout", "arguments": {"mode": "topup", "amount_usd": 10}}),
-        );
-        send(
-            5,
-            "tools/call",
-            json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
-        );
-    }
-    let out = mcp.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 5);
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            (2, "tools/list", json!({})),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (
+                4,
+                "tools/call",
+                json!({"name": "verdict_checkout", "arguments": {"mode": "topup", "amount_usd": 10}}),
+            ),
+            (
+                5,
+                "tools/call",
+                json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
+            ),
+        ],
+    );
 
     // No tool changes billing: no additional usage tool, no cancel or resume of the plan.
     // The checkout tool takes a plan only and gives a link.
-    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let tools = replies[&2]["result"]["tools"].as_array().unwrap();
     assert!(!tools.iter().any(|t| {
         let name = t["name"].as_str().unwrap();
         name.contains("usage") || name.starts_with("verdict_subscription_")
@@ -933,7 +953,7 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
 
     // The balance has the new buckets and the additional usage state in dollars.
-    let bal = &lines[2]["result"]["structuredContent"];
+    let bal = &replies[&3]["result"]["structuredContent"];
     assert_eq!(bal["plan"], "pro");
     assert_eq!(bal["buckets_usd"]["plan_monthly"].as_f64(), Some(0.04875));
     assert_eq!(bal["buckets_usd"]["free_monthly"].as_f64(), Some(0.0));
@@ -944,8 +964,8 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(bal["additional_usage"]["headroom_usd"].as_f64(), Some(16.75));
 
     // The old checkout mode is refused before a request goes to the API.
-    assert_eq!(lines[3]["result"]["isError"], true);
-    assert!(lines[4]["result"]["isError"].as_bool() != Some(true));
+    assert_eq!(replies[&4]["result"]["isError"], true);
+    assert!(replies[&5]["result"]["isError"].as_bool() != Some(true));
     let sent = posts.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "/v1/billing/checkout");
@@ -983,30 +1003,16 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     assert!(!stdout_of(&manage).contains("dashboard/billing"));
 
     // The checkout tool of the agent gives the same message as a tool error.
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
-        .env("VERDICT_API_URL", format!("http://{api}"))
-        .env("VERDICT_TOKEN", TOKEN_SOFT)
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = mcp.stdin.as_mut().unwrap();
-        for (id, method, params) in [
-            (1, "initialize", json!({"protocolVersion": "2026-07-28"})),
-            (2, "tools/call", json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}})),
-        ] {
-            writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
-        }
-    }
-    let out = mcp.wait_with_output().unwrap();
-    let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    let result = &lines[1]["result"];
+    let replies = mcp_exchange(
+        api,
+        TOKEN_SOFT,
+        &[(
+            2,
+            "tools/call",
+            json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
+        )],
+    );
+    let result = &replies[&2]["result"];
     assert_eq!(result["isError"], true);
     assert_eq!(result["content"][0]["text"], CLOSED);
     let _ = fs::remove_dir_all(&dir);

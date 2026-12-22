@@ -3939,9 +3939,7 @@ jobs:
         },
         Cmd::Mcp => {
             let (api, _) = resolve_client(&cli)?;
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            mcp::run_stdio(&api, stdin.lock(), stdout).map_err(|e| e.to_string())
+            mcp::run_stdio(&api).map_err(|e| e.to_string())
         }
     }
 }
