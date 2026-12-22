@@ -14,16 +14,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: blacksmith-6vcpu-macos-26
             target: aarch64-apple-darwin
             asset: verdict-darwin-arm64
-          - os: macos-latest
+          - os: blacksmith-6vcpu-macos-26
             target: x86_64-apple-darwin
             asset: verdict-darwin-x86_64
-          - os: ubuntu-latest
+          - os: blacksmith-4vcpu-ubuntu-2604
             target: x86_64-unknown-linux-musl
             asset: verdict-linux-x86_64
-          - os: ubuntu-24.04-arm
+          - os: blacksmith-4vcpu-ubuntu-2404-arm
             target: aarch64-unknown-linux-musl
             asset: verdict-linux-arm64
     runs-on: ${{ matrix.os }}
@@ -53,7 +53,7 @@ jobs:
 
   release:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -96,7 +96,7 @@ jobs:
 
   homebrew:
     needs: release
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-2vcpu-ubuntu-2604
     env:
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
       TAG: ${{ github.ref_name }}
@@ -107,7 +107,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - uses: actions/checkout@v4
+      - uses: useblacksmith/checkout@v1
         if: env.HOMEBREW_TAP_TOKEN != ''
         with:
           repository: verdict-build/homebrew-tap
