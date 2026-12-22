@@ -1017,3 +1017,132 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     assert_eq!(result["content"][0]["text"], CLOSED);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
+    let (api, _, _) = spawn_mock_api();
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            (1, "tools/list", json!({})),
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_plans", "arguments": {}}),
+            ),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_runs", "arguments": {"limit": "many"}}),
+            ),
+            (
+                4,
+                "tools/call",
+                json!({"name": "verdict_nope", "arguments": {}}),
+            ),
+            (
+                5,
+                "tools/call",
+                json!({"name": "verdict_runs", "arguments": "not an object"}),
+            ),
+            (6, "bogus/method", json!({})),
+        ],
+    );
+
+    // initialize: the server name, the CLI version, the instructions and the capabilities.
+    let init = &replies[&0]["result"];
+    assert_eq!(init["protocolVersion"], MCP_PROTOCOL);
+    assert_eq!(
+        init["serverInfo"],
+        json!({"name": "verdict", "version": env!("CARGO_PKG_VERSION")})
+    );
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("skill://verdict-benchmark/SKILL.md")
+    );
+    assert_eq!(
+        init["capabilities"],
+        json!({
+            "tools": {},
+            "resources": {},
+            "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": true}}
+        })
+    );
+
+    // tools/list: the 12 tools, with their titles, hints and input schemas.
+    let tools = replies[&1]["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "verdict_balance",
+            "verdict_bench",
+            "verdict_cancel",
+            "verdict_checkout",
+            "verdict_logs",
+            "verdict_plans",
+            "verdict_results",
+            "verdict_runs",
+            "verdict_share",
+            "verdict_share_revoke",
+            "verdict_status",
+            "verdict_subscription",
+        ]
+    );
+    let bench = tools.iter().find(|t| t["name"] == "verdict_bench").unwrap();
+    assert_eq!(bench["title"], "Run Bare-Metal Benchmark");
+    assert_eq!(
+        bench["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
+    );
+    let schema = &bench["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["repo_path", "base", "candidates"])
+    );
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["wait"]["default"], false);
+    assert_eq!(schema["properties"]["build_cache"]["default"], true);
+    assert_eq!(
+        schema["properties"]["profile"]["enum"],
+        json!(["runtime", "symbols", "runtime,symbols"])
+    );
+    let plans_tool = tools.iter().find(|t| t["name"] == "verdict_plans").unwrap();
+    assert_eq!(
+        plans_tool["inputSchema"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(plans_tool["annotations"]["readOnlyHint"], true);
+
+    // tools/call: the text content is the JSON of the structured content, and no `isError`.
+    let plans = &replies[&2]["result"];
+    assert!(plans.get("isError").is_none(), "{plans}");
+    assert_eq!(plans["structuredContent"]["plans"][1]["id"], "pro");
+    let text: Value = serde_json::from_str(plans["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, plans["structuredContent"]);
+
+    // A bad argument is a tool error with the message of the tool.
+    let bad = &replies[&3]["result"];
+    assert_eq!(bad["isError"], true);
+    assert_eq!(
+        bad["content"][0]["text"],
+        "`limit` must be an integer between 1 and 100."
+    );
+
+    // An unknown tool, arguments that are not an object and an unknown method are protocol errors.
+    assert_eq!(replies[&4]["error"]["code"], -32602);
+    assert_eq!(
+        replies[&4]["error"]["message"],
+        "unknown tool: verdict_nope"
+    );
+    assert_eq!(replies[&5]["error"]["code"], -32602);
+    assert_eq!(replies[&6]["error"]["code"], -32601);
+    assert_eq!(
+        replies[&6]["error"]["message"],
+        "method not found: bogus/method"
+    );
+}
