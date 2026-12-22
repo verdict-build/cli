@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
-use verdict_cli::api::ApiClient;
+use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{create_clean_bundle_targets, parse_diff_target};
 use verdict_cli::config::{
     Credentials, RepoConfig, default_exclude_patterns, resolve_config_path, resolve_repo_root,
@@ -1044,8 +1044,10 @@ fn run(cli: Cli) -> Result<(), String> {
             let deadline = std::time::Instant::now() + Duration::from_secs(expires_in);
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(Duration::from_secs(interval));
-                let poll: Value =
-                    api.post_json("/v1/auth/device/poll", &json!({"device_code": dcode}))?;
+                let poll = match api.poll_device(dcode)? {
+                    DevicePoll::Answer(poll) => poll,
+                    DevicePoll::Waitlisted(text) => return Err(format!("{WAITLISTED}{text}")),
+                };
                 match poll["status"].as_str() {
                     Some("approved") => {
                         let tok = poll["api_token"].as_str().unwrap_or("").to_string();
@@ -4998,13 +5000,22 @@ fn fmt_elapsed(d: Duration) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
+/// The start of the error of a sign-in that ends on the waitlist. This is an expected outcome,
+/// not a failure: `main` shows the text after this mark without the "Error:" prefix and exits
+/// with code 1, because the person is not signed in. The mark starts with a control character,
+/// so a normal error text does not start with it.
+const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
+
 /// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
 /// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
 /// - `4` (`stopped_early` / `infra_error` / `connection_lost`): run stopped early or infra/monitoring issue
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
 /// - `1` (`run_failed` / `auth_error` / `error`): build/bench failure, auth, or config error
+/// - `1` (`waitlisted`): the sign-in ended on the waitlist
 fn classify_cli_error(e: &str) -> (u8, &'static str) {
-    if e.starts_with("Performance regression detected") {
+    if e.starts_with(WAITLISTED) {
+        (1, "waitlisted")
+    } else if e.starts_with("Performance regression detected") {
         (3, "regression")
     } else if e.starts_with("Cancelled active run") || e.starts_with("Benchmark cancelled") {
         (130, "cancelled")
@@ -5030,11 +5041,15 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let (code, kind) = classify_cli_error(&e);
+            let notice = e.strip_prefix(WAITLISTED);
+            let text = notice.unwrap_or(&e);
             if as_json {
                 safe_eprintln(
-                    &serde_json::to_string(&json!({"error": e, "error_code": kind}))
+                    &serde_json::to_string(&json!({"error": text, "error_code": kind}))
                         .unwrap_or_default(),
                 );
+            } else if notice.is_some() {
+                safe_eprintln(text);
             } else {
                 safe_eprintln(&format!("Error: {e}"));
             }
