@@ -24,3 +24,12 @@ tokio = { version = "=1.55.0", default-features = false, features = ["rt", "macr
 toml = "=0.8.23"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 uuid = { version = "=1.29.3", default-features = false, features = ["std", "v7"] }
+
+# The profile for the published binaries (.github/workflows/release.yml).
+# It makes the binary about 40% smaller. It makes the release build slower, so local
+# builds and `verdict update --from-source` keep the normal release profile.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
