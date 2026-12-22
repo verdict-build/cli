@@ -292,7 +292,10 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "interval": 1
             }),
         ),
-        ("POST", "/v1/auth/device/poll") => (403, json!({"error": WAITLIST_TEXT, "waitlist": true})),
+        ("POST", "/v1/auth/device/poll") => (
+            403,
+            json!({"status": "waitlisted", "waitlist": true, "error": WAITLIST_TEXT}),
+        ),
         ("POST", "/v1/billing/checkout") => {
             if req_json["mode"].as_str().is_some_and(|m| m != "subscription") {
                 (400, json!({"error": "unknown checkout mode"}))
@@ -1052,7 +1055,28 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
         shown.contains("Waiting for you to approve in your browser..."),
         "{shown}"
     );
-    assert!(stderr_of(&login).contains(&format!("Error: {WAITLIST_TEXT}")), "{}", stderr_of(&login));
+    // The waitlist is an expected outcome: the text of the server, no "Error:", and exit code 1.
+    assert_eq!(login.status.code(), Some(1));
+    assert!(shown.contains(&format!("\n{WAITLIST_TEXT}\n")), "{shown}");
+    assert!(!shown.contains("Error:"), "{shown}");
+    assert!(!creds.exists());
+
+    // With --json, the same text and a machine-readable code.
+    let login_json = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(&dir)
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_CREDENTIALS", &creds)
+        .env_remove("VERDICT_TOKEN")
+        .args(["login", "--no-browser", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(login_json.status.code(), Some(1));
+    let stderr = stderr_of(&login_json);
+    let last: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        last,
+        json!({"error": WAITLIST_TEXT, "error_code": "waitlisted"})
+    );
     assert!(!creds.exists());
 
     // Paid plans closed: subscribe and manage give the server's message.

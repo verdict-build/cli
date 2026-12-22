@@ -71,6 +71,23 @@ impl McpMeta {
     }
 }
 
+/// The answer of the server to one device poll of `verdict login`.
+#[derive(Debug, PartialEq)]
+pub enum DevicePoll {
+    /// A normal answer. Its `status` field gives the state of the sign-in.
+    Answer(serde_json::Value),
+    /// The sign-in ended on the waitlist. The text comes from the server.
+    Waitlisted(String),
+}
+
+/// The text of a waitlist answer (`"waitlist": true` or `"status": "waitlisted"`), if the
+/// answer is one and has a text.
+fn waitlist_text(v: &serde_json::Value) -> Option<String> {
+    let waitlisted = v["waitlist"].as_bool() == Some(true) || v["status"] == "waitlisted";
+    let text = v["error"].as_str().or_else(|| v["message"].as_str())?;
+    (waitlisted && !text.is_empty()).then(|| text.to_string())
+}
+
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     pub base_url: String,
@@ -176,16 +193,7 @@ impl ApiClient {
                 "Not signed in or session expired. Run `verdict login`.".into()
             }
             ureq::Error::Status(code, resp) => {
-                let body = resp.into_string().unwrap_or_default();
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
-                    && let Some(msg) = v.get("error").and_then(|e| e.as_str())
-                {
-                    if let Some(req_id) = v.get("request_id").and_then(|r| r.as_str()) {
-                        return format!("{msg} (ref: {req_id})");
-                    }
-                    return msg.to_string();
-                }
-                format!("Request failed (HTTP {code}). Please try again.")
+                Self::status_message(code, &resp.into_string().unwrap_or_default())
             }
             ureq::Error::Transport(t) => {
                 let host = self.host_only();
@@ -200,6 +208,55 @@ impl ApiClient {
                     )
                 }
             }
+        }
+    }
+
+    /// The message for an HTTP error status other than 401, from the body of the answer.
+    fn status_message(code: u16, body: &str) -> String {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
+            && let Some(msg) = v.get("error").and_then(|e| e.as_str())
+        {
+            if let Some(req_id) = v.get("request_id").and_then(|r| r.as_str()) {
+                return format!("{msg} (ref: {req_id})");
+            }
+            return msg.to_string();
+        }
+        format!("Request failed (HTTP {code}). Please try again.")
+    }
+
+    /// Ask the server one time if the person approved the sign-in with `device_code`.
+    ///
+    /// A sign-in that ends on the waitlist gives [`DevicePoll::Waitlisted`], not an error.
+    /// Other HTTP errors give the same messages as [`ApiClient::post_json`].
+    pub fn poll_device(&self, device_code: &str) -> Result<DevicePoll, String> {
+        self.validate_token()?;
+        let agent = self.agent();
+        let payload = serde_json::json!({ "device_code": device_code }).to_string();
+        match self
+            .build_request(&agent, "POST", "/v1/auth/device/poll")
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_string(&payload)
+        {
+            Ok(resp) => {
+                let v: serde_json::Value = Self::parse_json_response(resp)?;
+                Ok(match waitlist_text(&v) {
+                    Some(text) => DevicePoll::Waitlisted(text),
+                    None => DevicePoll::Answer(v),
+                })
+            }
+            Err(ureq::Error::Status(code, resp)) if code != 401 => {
+                let body = resp.into_string().unwrap_or_default();
+                match serde_json::from_str(&body)
+                    .ok()
+                    .as_ref()
+                    .and_then(waitlist_text)
+                {
+                    Some(text) => Ok(DevicePoll::Waitlisted(text)),
+                    None => Err(Self::status_message(code, &body)),
+                }
+            }
+            Err(e) => Err(self.handle_error(e)),
         }
     }
 
@@ -322,6 +379,28 @@ impl ApiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waitlist_answers_give_the_text_of_the_server() {
+        use serde_json::json;
+        let text = "You are on the waitlist.";
+        let both = json!({"status": "waitlisted", "waitlist": true, "error": text});
+        assert_eq!(waitlist_text(&both).as_deref(), Some(text));
+        let flag = json!({"waitlist": true, "error": text});
+        assert_eq!(waitlist_text(&flag).as_deref(), Some(text));
+        let status = json!({"status": "waitlisted", "message": text});
+        assert_eq!(waitlist_text(&status).as_deref(), Some(text));
+        // Other answers are not waitlist answers.
+        assert_eq!(waitlist_text(&json!({"status": "pending"})), None);
+        assert_eq!(waitlist_text(&json!({"error": "Forbidden"})), None);
+        assert_eq!(
+            waitlist_text(&json!({"waitlist": false, "error": text})),
+            None
+        );
+        // A waitlist answer without a text goes on as an error.
+        assert_eq!(waitlist_text(&json!({"waitlist": true})), None);
+        assert_eq!(waitlist_text(&json!({"waitlist": true, "error": ""})), None);
+    }
 
     #[test]
     fn mcp_metadata_keeps_printable_ascii_and_cuts_to_64_characters() {
