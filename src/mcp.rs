@@ -10,12 +10,99 @@ use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 
-pub const SKILL_NAME: &str = "verdict-benchmark";
-pub const SKILL_DESCRIPTION: &str = "Run bare-metal A/B benchmarks and verify performance changes with the Verdict CLI (`verdict bench`) or MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`). Use when benchmarking code, verifying speedups or regressions across commits, branches, working trees, or git worktrees, or profiling runtime bottlenecks. Skip for ordinary feature work, bug fixes, or unit tests where performance is not being measured.";
-pub const SKILL_LICENSE: &str = "MIT";
-pub const SKILL_DIR_URI: &str = "skill://verdict-benchmark";
-pub const SKILL_MD_URI: &str = "skill://verdict-benchmark/SKILL.md";
-pub const SKILL_MD_BYTES: &str = include_str!("../skills/verdict-benchmark/SKILL.md");
+/// One file of an Agent Skill, at `path` inside the skill directory.
+pub struct SkillFile {
+    pub path: &'static str,
+    pub text: &'static str,
+}
+
+/// An Agent Skill that this binary embeds. `files[0]` is always `SKILL.md`.
+pub struct Skill {
+    pub name: &'static str,
+    pub files: &'static [SkillFile],
+}
+
+macro_rules! skill_file {
+    ($skill:literal, $path:literal) => {
+        SkillFile {
+            path: $path,
+            text: include_str!(concat!("../skills/", $skill, "/", $path)),
+        }
+    };
+}
+
+/// The skills that `verdict skill install` writes and `verdict mcp` serves.
+pub const SKILLS: &[Skill] = &[
+    Skill {
+        name: "verdict-benchmark",
+        files: &[skill_file!("verdict-benchmark", "SKILL.md")],
+    },
+    Skill {
+        name: "verdict-benchmark-quality",
+        files: &[
+            skill_file!("verdict-benchmark-quality", "SKILL.md"),
+            skill_file!("verdict-benchmark-quality", "references/principles.md"),
+            skill_file!("verdict-benchmark-quality", "references/go.md"),
+            skill_file!("verdict-benchmark-quality", "references/rust.md"),
+            skill_file!("verdict-benchmark-quality", "references/c-cpp.md"),
+            skill_file!("verdict-benchmark-quality", "references/javascript.md"),
+            skill_file!("verdict-benchmark-quality", "references/python.md"),
+            skill_file!("verdict-benchmark-quality", "references/java.md"),
+            skill_file!("verdict-benchmark-quality", "references/dotnet.md"),
+            skill_file!("verdict-benchmark-quality", "references/ruby.md"),
+            skill_file!("verdict-benchmark-quality", "references/php.md"),
+            skill_file!("verdict-benchmark-quality", "references/zig.md"),
+        ],
+    },
+];
+
+impl Skill {
+    pub fn md(&self) -> &'static str {
+        self.files[0].text
+    }
+
+    /// A value from the `---` frontmatter of `SKILL.md`, such as `description`.
+    pub fn frontmatter(&self, key: &str) -> &'static str {
+        let md = self.md();
+        let Some(body) = md.strip_prefix("---\n") else {
+            return "";
+        };
+        let end = body.find("\n---").unwrap_or(body.len());
+        body[..end]
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+            .map(str::trim)
+            .unwrap_or("")
+    }
+
+    fn dir_uri(&self) -> String {
+        format!("skill://{}", self.name)
+    }
+
+    fn file_uri(&self, file: &SkillFile) -> String {
+        format!("skill://{}/{}", self.name, file.path)
+    }
+}
+
+/// The embedded skill with this name.
+pub fn skill(name: &str) -> Option<&'static Skill> {
+    SKILLS.iter().find(|s| s.name == name)
+}
+
+/// The skill and file that a `skill://<name>/<path>` URI names.
+fn skill_file_by_uri(uri: &str) -> Option<(&'static Skill, &'static SkillFile)> {
+    let rest = uri.strip_prefix("skill://")?;
+    let (name, path) = rest.split_once('/')?;
+    let s = skill(name)?;
+    s.files.iter().find(|f| f.path == path).map(|f| (s, f))
+}
+
+/// The skill that a `skill://<name>` or `skill://<name>/SKILL.md` URI names.
+fn skill_by_uri(uri: &str) -> Option<&'static Skill> {
+    let rest = uri.strip_prefix("skill://")?.trim_end_matches('/');
+    let name = rest.strip_suffix("/SKILL.md").unwrap_or(rest);
+    skill(name)
+}
 
 const SUPPORTED_PROTOCOL_VERSION: &str = "2026-07-28";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
@@ -40,23 +127,26 @@ fn truncate_echo(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn skill_entry_json() -> Value {
-    let raw = SKILL_MD_BYTES.as_bytes();
-    let digest = format!("sha256:{}", sha256_hex(raw));
+fn skill_entry_json(s: &Skill) -> Value {
+    let resources: Vec<Value> = s
+        .files
+        .iter()
+        .map(|f| {
+            json!({
+                "uri": s.file_uri(f),
+                "digest": format!("sha256:{}", sha256_hex(f.text.as_bytes())),
+                "size": f.text.len()
+            })
+        })
+        .collect();
     json!({
-        "uri": SKILL_MD_URI,
+        "uri": s.file_uri(&s.files[0]),
         "frontmatter": {
-            "name": SKILL_NAME,
-            "description": SKILL_DESCRIPTION,
-            "license": SKILL_LICENSE
+            "name": s.name,
+            "description": s.frontmatter("description"),
+            "license": s.frontmatter("license")
         },
-        "resources": [
-            {
-                "uri": SKILL_MD_URI,
-                "digest": digest,
-                "size": raw.len()
-            }
-        ]
+        "resources": resources
     })
 }
 
@@ -179,12 +269,12 @@ fn format_clean_receipt_json(r: &Value) -> Value {
     })
 }
 
-/// An agent must not raise the spend limit of its human. Additional usage is read-only here.
-const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not change additional usage. Ask the human to run `verdict plan usage on`, or to change it in the dashboard at https://verdict.build/dashboard. On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
+/// An agent must not raise the spend limit of its human. Billing is read-only here.
+const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not try to change billing. Only the human changes additional usage, in the browser. Give the human this link: https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
 
 /// Add the note for agents to an error that tells the customer to change additional usage.
 fn with_additional_usage_note(msg: String) -> String {
-    if msg.contains("`verdict plan usage") && !msg.contains(ADDITIONAL_USAGE_AGENT_NOTE) {
+    if msg.contains("billing page") && !msg.contains(ADDITIONAL_USAGE_AGENT_NOTE) {
         format!("{msg} {ADDITIONAL_USAGE_AGENT_NOTE}")
     } else {
         msg
@@ -200,7 +290,7 @@ fn friendly_mcp_stop_reason(raw: &str) -> String {
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "The run reached the 5-minute limit of the Free plan. Use `verdict_checkout` to give the human a link to subscribe to Pro."
+            "The run reached the run-duration limit of the plan. Call `verdict_plans` for the limits of each plan, and use `verdict_checkout` to give the human a link to subscribe."
                 .into()
         }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
@@ -313,7 +403,7 @@ fn sanitize_additional_usage(usage: &Value) -> Value {
         "in_payment_usd": usd("pending_microusd"),
         "failed_usd": usd("failed_microusd"),
         "headroom_usd": usd("headroom_microusd"),
-        "note": "Read-only for agents. Only the human changes additional usage: `verdict plan usage` or https://verdict.build/dashboard.",
+        "note": "Read-only for agents. Only the human changes additional usage, in the browser: https://verdict.build/dashboard/billing (`verdict plan manage`).",
     })
 }
 
@@ -575,62 +665,67 @@ fn handle_rpc_with_children(
                 "protocolVersion": negotiated,
                 "capabilities": server_capabilities_json(),
                 "serverInfo": {"name": "verdict", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": format!(
-                    "Use `{SKILL_MD_URI}` for the bare-metal A/B benchmarking workflow. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Additional usage is read-only for agents: when the credits are used, ask the human to run `verdict plan usage on` or to change it in the dashboard at https://verdict.build/dashboard."
-                )
+                "instructions": "Use `skill://verdict-benchmark/SKILL.md` for the bare-metal A/B benchmarking workflow, and `skill://verdict-benchmark-quality/SKILL.md` to check, fix or create the benchmark before a run. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Billing is read-only for agents: when the credits are used, give the human the billing page link https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). All billing changes happen in the browser."
             }))
         }
         // --- SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) ---
         "skills/list" => Ok(json!({
             "resultType": "complete",
-            "skills": [skill_entry_json()],
+            "skills": SKILLS.iter().map(skill_entry_json).collect::<Vec<_>>(),
             "ttlMs": SKILL_TTL_MS,
             "cacheScope": "public"
         })),
         "skills/get" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri == SKILL_MD_URI || uri == SKILL_DIR_URI {
-                Ok(json!({
+            match skill_by_uri(uri) {
+                Some(s) => Ok(json!({
                     "resultType": "complete",
-                    "skill": skill_entry_json(),
+                    "skill": skill_entry_json(s),
                     "ttlMs": SKILL_TTL_MS,
                     "cacheScope": "public"
-                }))
-            } else {
-                Err((
+                })),
+                None => Err((
                     -32602,
                     format!("unknown skill uri: {}", truncate_echo(uri, 120)),
-                ))
+                )),
             }
         }
         // --- MCP Resources (serving `skill://` files) ---
-        "resources/list" => Ok(json!({
-            "resources": [
-                {
-                    "uri": SKILL_MD_URI,
-                    "name": SKILL_NAME,
-                    "description": SKILL_DESCRIPTION,
-                    "mimeType": "text/markdown"
+        "resources/list" => {
+            let mut resources = Vec::new();
+            for s in SKILLS {
+                for f in s.files {
+                    let description = if f.path == "SKILL.md" {
+                        s.frontmatter("description").to_string()
+                    } else {
+                        format!("Reference file of the {} skill.", s.name)
+                    };
+                    resources.push(json!({
+                        "uri": s.file_uri(f),
+                        "name": format!("{}/{}", s.name, f.path),
+                        "description": description,
+                        "mimeType": "text/markdown"
+                    }));
                 }
-            ]
-        })),
+            }
+            Ok(json!({ "resources": resources }))
+        }
         "resources/read" => {
             let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri == SKILL_MD_URI {
-                Ok(json!({
+            match skill_file_by_uri(uri) {
+                Some((s, f)) => Ok(json!({
                     "contents": [
                         {
-                            "uri": SKILL_MD_URI,
+                            "uri": s.file_uri(f),
                             "mimeType": "text/markdown",
-                            "text": SKILL_MD_BYTES
+                            "text": f.text
                         }
                     ]
-                }))
-            } else {
-                Err((
+                })),
+                None => Err((
                     -32602,
                     format!("unknown resource uri: {}", truncate_echo(uri, 120)),
-                ))
+                )),
             }
         }
         "resources/directory/read" => {
@@ -639,22 +734,40 @@ fn handle_rpc_with_children(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .trim_end_matches('/');
-            if uri == SKILL_DIR_URI {
-                Ok(json!({
-                    "entries": [
-                        {
-                            "uri": SKILL_MD_URI,
-                            "name": "SKILL.md",
+            // A directory is a skill (`skill://<name>`) or a folder in it
+            // (`skill://<name>/references`). Entries list every file below it.
+            let found = SKILLS.iter().find_map(|s| {
+                let dir = s.dir_uri();
+                let sub = uri.strip_prefix(dir.as_str())?;
+                if !(sub.is_empty() || sub.starts_with('/')) {
+                    return None;
+                }
+                let prefix = sub.trim_start_matches('/');
+                let entries: Vec<Value> = s
+                    .files
+                    .iter()
+                    .filter_map(|f| {
+                        let name = if prefix.is_empty() {
+                            f.path
+                        } else {
+                            f.path.strip_prefix(prefix)?.strip_prefix('/')?
+                        };
+                        Some(json!({
+                            "uri": s.file_uri(f),
+                            "name": name,
                             "mimeType": "text/markdown",
-                            "size": SKILL_MD_BYTES.len()
-                        }
-                    ]
-                }))
-            } else {
-                Err((
+                            "size": f.text.len()
+                        }))
+                    })
+                    .collect();
+                (!entries.is_empty()).then_some(entries)
+            });
+            match found {
+                Some(entries) => Ok(json!({ "entries": entries })),
+                None => Err((
                     -32602,
                     format!("unknown directory uri: {}", truncate_echo(uri, 120)),
-                ))
+                )),
             }
         }
         // --- MCP Tools ---
@@ -683,7 +796,6 @@ fn handle_rpc_with_children(
                             "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
                             "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
                             "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings)."},
-                            "reuse_baseline": {"type": "boolean", "description": "Reuse cached baseline timings for the same commit and hardware."},
                             "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
                             "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
                             "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
@@ -819,7 +931,7 @@ fn handle_rpc_with_children(
                 {
                     "name": "verdict_checkout",
                     "title": "Create Checkout Link",
-                    "description": "Generate a checkout URL for the human to subscribe or switch to the `pro` or `max` plan.",
+                    "description": "Create a link for the human to subscribe to the `pro` or `max` plan in the browser. With a subscription, the link opens the billing page, where the human changes the plan. This tool never changes billing.",
                     "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
                     "inputSchema": {
                         "type": "object",
@@ -828,20 +940,6 @@ fn handle_rpc_with_children(
                         },
                         "required": ["plan"]
                     }
-                },
-                {
-                    "name": "verdict_subscription_cancel",
-                    "title": "Cancel Subscription",
-                    "description": "Schedule cancellation of the user's active monthly subscription at the end of the billing period.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                },
-                {
-                    "name": "verdict_subscription_resume",
-                    "title": "Resume Subscription",
-                    "description": "Re-enable a monthly subscription previously scheduled to cancel.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
                 }
             ]
         })),
@@ -923,7 +1021,6 @@ fn dispatch_tool(
                 "max_usd",
                 "profile",
                 "local",
-                "reuse_baseline",
                 "no_logs",
                 "log_retention",
                 "timeout",
@@ -1049,16 +1146,6 @@ fn dispatch_tool(
             };
             if !wait_for_done && !is_local {
                 cmd.arg("--detach");
-            }
-            if let Some(v) = args.get("reuse_baseline") {
-                let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError(
-                        "`reuse_baseline` must be a boolean.".into(),
-                    ));
-                };
-                if b {
-                    cmd.arg("--reuse-baseline");
-                }
             }
             if let Some(v) = args.get("no_logs") {
                 let Some(b) = v.as_bool() else {
@@ -1317,12 +1404,6 @@ fn dispatch_tool(
             }
             Ok(out)
         }
-        "verdict_subscription_cancel" => api
-            .post_json("/v1/billing/subscription/cancel", &json!({}))
-            .map_err(ToolDispatchErr::ToolError),
-        "verdict_subscription_resume" => api
-            .post_json("/v1/billing/subscription/resume", &json!({}))
-            .map_err(ToolDispatchErr::ToolError),
         "verdict_status" => {
             let id = run_id_arg()?;
             let job: Value = api

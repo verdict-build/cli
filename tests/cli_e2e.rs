@@ -2,7 +2,8 @@
 //! - `verdict init` + `.verdict/config.toml`
 //! - `verdict bench --json --share level0` client-side secret/junk deny-list & bundle upload
 //! - `verdict balance` human & JSON output
-//! - `verdict plan usage` (show, on, off, pay) and the plan limits of `verdict bench`
+//! - `verdict plan usage` (show), `verdict plan manage` (billing page link) and the plan limits
+//!   of `verdict bench`
 //! - `verdict mcp` authenticated stdio JSON-RPC 2.0 bridge
 
 use serde_json::{Value, json};
@@ -23,6 +24,10 @@ const TOKEN_FREE: &str = "vrd_test_free";
 const TOKEN_FREE_EMPTY: &str = "vrd_test_free_empty";
 const TOKEN_PRO_USAGE: &str = "vrd_test_pro_usage";
 const TOKEN_PRO_EMPTY: &str = "vrd_test_pro_empty";
+/// A server in soft launch: paid plans are closed.
+const TOKEN_SOFT: &str = "vrd_test_soft_launch";
+/// The answer of the API to a sign-in that would make a new account during the soft launch.
+const WAITLIST_TEXT: &str = "Verdict is in early access. You are on the waitlist, and we will email you when your account is ready.";
 
 /// 2027-01-01 00:00 UTC.
 const NEXT_MONTH_UNIX: i64 = 1_798_761_600;
@@ -110,30 +115,6 @@ fn mock_balance(token: &str) -> Value {
 }
 
 /// The answer of the mock API to a change of the additional usage settings.
-fn mock_set_usage(token: &str, req: &Value) -> (u16, Value) {
-    let mut usage = mock_usage(token);
-    if let Some(limit) = req["limit_usd"].as_u64() {
-        if limit == 0 || limit > 20 {
-            return (
-                400,
-                json!({"error": "The limit must be between $1 and $20. Contact support for a higher limit."}),
-            );
-        }
-        usage["limit_usd"] = json!(limit);
-    }
-    if let Some(auto) = req["auto_continue"].as_bool() {
-        usage["auto_continue"] = json!(auto);
-    }
-    if let Some(enabled) = req["enabled"].as_bool() {
-        if enabled && usage["limit_usd"].as_u64() == Some(0) {
-            return (400, json!({"error": "Set a limit to turn on additional usage."}));
-        }
-        usage["enabled"] = json!(enabled);
-        usage["state"] = json!(if enabled { "on" } else { "off" });
-    }
-    (200, usage)
-}
-
 fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -218,6 +199,14 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             }),
         ),
         ("GET", "/v1/billing/balance") => (200, mock_balance(&token)),
+        ("GET", "/v1/plans") => (
+            200,
+            json!({"plans": [
+                {"id": "free", "max_candidates": 1},
+                {"id": "pro", "max_candidates": 5},
+                {"id": "max", "max_candidates": 25}
+            ]}),
+        ),
         ("GET", "/v1/me") => (
             200,
             json!({"user": {"login": "dev", "email": "dev@verdict.build"}, "balance": mock_balance(&token)}),
@@ -239,10 +228,35 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             )
         }
         ("GET", "/v1/billing/additional-usage") => (200, mock_usage(&token)),
-        ("POST", "/v1/billing/additional-usage") => mock_set_usage(&token, &req_json),
-        ("POST", "/v1/billing/additional-usage/pay") => {
-            (404, json!({"error": "There is no failed payment."}))
+        (
+            "POST",
+            "/v1/billing/additional-usage"
+            | "/v1/billing/additional-usage/pay"
+            | "/v1/billing/subscription/cancel"
+            | "/v1/billing/subscription/resume",
+        ) => (
+            403,
+            json!({"error": "Change billing in your browser: https://verdict.build/dashboard/billing"}),
+        ),
+        // Soft launch: paid plans are closed and new accounts go on the waitlist.
+        ("GET", "/v1/features") => (
+            200,
+            json!({"signup": token != TOKEN_SOFT, "billing": token != TOKEN_SOFT, "agent_prompt": true}),
+        ),
+        ("POST", "/v1/billing/checkout") if token == TOKEN_SOFT => {
+            (403, json!({"error": "Paid plans are not available yet."}))
         }
+        ("POST", "/v1/auth/device/start") => (
+            200,
+            json!({
+                "device_code": "dev_mock",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://verdict.build/login/device",
+                "expires_in": 30,
+                "interval": 1
+            }),
+        ),
+        ("POST", "/v1/auth/device/poll") => (403, json!({"error": WAITLIST_TEXT, "waitlist": true})),
         ("POST", "/v1/billing/checkout") => {
             if req_json["mode"].as_str().is_some_and(|m| m != "subscription") {
                 (400, json!({"error": "unknown checkout mode"}))
@@ -587,6 +601,18 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let skill_entry = &list_resp["result"]["skills"][0];
     assert_eq!(skill_entry["uri"], "skill://verdict-benchmark/SKILL.md");
     assert_eq!(skill_entry["frontmatter"]["name"], "verdict-benchmark");
+    assert!(
+        skill_entry["frontmatter"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Run bare-metal A/B benchmarks")
+    );
+    let quality_entry = &list_resp["result"]["skills"][1];
+    assert_eq!(
+        quality_entry["frontmatter"]["name"],
+        "verdict-benchmark-quality"
+    );
+    assert!(quality_entry["resources"].as_array().unwrap().len() > 1);
 
     let get_resp: Value = serde_json::from_str(lines[3]).unwrap();
     assert_eq!(get_resp["result"]["skill"], *skill_entry);
@@ -631,6 +657,38 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(sk_st.success());
     assert!(repo.join(".agents/skills/verdict-benchmark/SKILL.md").exists());
     assert!(repo.join(".claude/skills/verdict-benchmark/SKILL.md").exists());
+    for dir in [".agents/skills", ".claude/skills"] {
+        let quality = repo.join(dir).join("verdict-benchmark-quality");
+        assert!(quality.join("SKILL.md").exists());
+        assert!(quality.join("references/principles.md").exists());
+        assert!(quality.join("references/go.md").exists());
+    }
+
+    // 6. A second install with unchanged files succeeds; a modified file is refused.
+    let again = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "install", "--project"])
+        .status()
+        .unwrap();
+    assert!(again.success());
+    let go_ref = repo.join(".claude/skills/verdict-benchmark-quality/references/go.md");
+    fs::write(&go_ref, "local edit").unwrap();
+    let refused = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "install", "--project"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(fs::read_to_string(&go_ref).unwrap(), "local edit");
+
+    // 7. `verdict skill print` prints one file of a named skill.
+    let printed = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "print", "verdict-benchmark-quality", "references/go.md"])
+        .output()
+        .unwrap();
+    assert!(printed.status.success());
+    assert!(String::from_utf8_lossy(&printed.stdout).contains("Go"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -652,18 +710,6 @@ fn stdout_of(out: &std::process::Output) -> String {
 
 fn stderr_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
-}
-
-/// The body of the last POST to `path`.
-fn last_post(posts: &PostLog, path: &str) -> Value {
-    posts
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(p, _)| p == path)
-        .map(|(_, body)| body.clone())
-        .unwrap_or_else(|| panic!("no POST to {path}"))
 }
 
 /// A repository with a `main` branch and two candidate branches (`opt`, `opt2`).
@@ -704,12 +750,12 @@ fn init_bench_repo(repo: &Path) {
 }
 
 #[test]
-fn plan_usage_shows_and_changes_additional_usage() {
-    const USAGE_PATH: &str = "/v1/billing/additional-usage";
+fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
+    const BILLING: &str = "https://verdict.build/dashboard/billing";
     let (api, _, posts) = spawn_mock_api();
     let dir = std::env::temp_dir();
 
-    // Show: the state, the limits, the open block, the payment and the next action.
+    // Show: the state, the limits, the open block, the payment, the next action and the link.
     let show = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage"]);
     assert!(show.status.success(), "{}", stderr_of(&show));
     let txt = stdout_of(&show);
@@ -720,7 +766,8 @@ fn plan_usage_shows_and_changes_additional_usage() {
         "Open block              $3.25 of $20 used",
         "In payment              $0.00",
         "Continue automatically  Off",
-        "Run `verdict plan usage off` to turn off additional usage.",
+        "To change or turn off additional usage, run `verdict plan manage`.",
+        "Billing page: https://verdict.build/dashboard/billing",
     ] {
         assert!(txt.contains(want), "missing `{want}` in:\n{txt}");
     }
@@ -731,12 +778,12 @@ fn plan_usage_shows_and_changes_additional_usage() {
     assert_eq!(parsed["state"], "on");
     assert_eq!(parsed["accrued_microusd"], 3_250_000);
 
-    // An account that never set a limit sees how to set one.
+    // An account that never set a limit sees where to set one.
     let unset = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage"]);
     let unset_txt = stdout_of(&unset);
     assert!(unset_txt.contains("Additional usage        Off"));
     assert!(unset_txt.contains("Limit                   Not set"));
-    assert!(unset_txt.contains("Run `verdict plan usage on --limit <usd>`"));
+    assert!(unset_txt.contains("Turn on additional usage on the billing page (`verdict plan manage`). The largest limit is $20."));
 
     // A Free account sees that additional usage needs a paid plan.
     let free = run_verdict(api, TOKEN_FREE, &dir, &["plan", "usage"]);
@@ -744,67 +791,32 @@ fn plan_usage_shows_and_changes_additional_usage() {
     assert!(free_txt.contains("Not available"));
     assert!(free_txt.contains("`verdict plan subscribe pro`"));
 
-    // On with a limit.
-    let on = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "15"]);
-    assert!(on.status.success(), "{}", stderr_of(&on));
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "limit_usd": 15})
-    );
-    assert!(stdout_of(&on).contains("Additional usage is on. The limit is $15 for each block."));
+    // `verdict plan manage` gives the billing page. Without a terminal it opens no browser.
+    let manage = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--no-browser"]);
+    assert!(manage.status.success(), "{}", stderr_of(&manage));
+    assert!(stdout_of(&manage).contains(BILLING), "{}", stdout_of(&manage));
+    let manage_json = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--json"]);
+    assert!(manage_json.status.success(), "{}", stderr_of(&manage_json));
+    let url: Value = serde_json::from_slice(&manage_json.stdout).unwrap();
+    assert_eq!(url, json!({"url": BILLING}));
 
-    // On with "continue automatically": one line gives the block and the largest total.
-    let auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto"]);
-    assert!(auto.status.success(), "{}", stderr_of(&auto));
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "auto_continue": true})
-    );
-    let auto_txt = stdout_of(&auto);
-    assert!(auto_txt.contains(
-        "Continue automatically is on. When additional usage reaches $20, we charge your card and start a new $20 block. Your runs do not stop. We charge up to $200 in one billing period."
-    ));
-
-    let no_auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--no-auto"]);
-    assert!(no_auto.status.success());
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "auto_continue": false})
-    );
-    assert!(stdout_of(&no_auto).contains("Continue automatically is off."));
-
-    let both = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto", "--no-auto"]);
-    assert!(!both.status.success());
-
-    // The API refuses a limit above the largest limit. The CLI shows the message of the API.
-    let too_high = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "50"]);
-    assert!(!too_high.status.success());
-    assert!(stderr_of(&too_high).contains("The limit must be between $1 and $20."));
-
-    // On without a limit, when no limit is set: the error names the option.
-    let no_limit = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage", "on"]);
-    assert!(!no_limit.status.success());
-    assert!(stderr_of(&no_limit).contains("`verdict plan usage on --limit <usd>`"));
-
-    // Off.
-    let off = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "off"]);
-    assert!(off.status.success(), "{}", stderr_of(&off));
-    assert_eq!(last_post(&posts, USAGE_PATH), json!({"enabled": false}));
-    let off_txt = stdout_of(&off);
-    assert!(off_txt.contains("Additional usage is off."));
-    assert!(off_txt.contains("($3.25) goes on your next renewal payment"));
-
-    // Pay, when no payment failed.
-    let pay = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "pay"]);
-    assert!(!pay.status.success());
-    assert!(stderr_of(&pay).contains("There is no failed payment."));
-
-    // The old command does not exist.
-    let topup = run_verdict(api, TOKEN_PRO, &dir, &["plan", "topup", "10"]);
-    assert!(!topup.status.success());
+    // The commands that changed billing from the terminal do not exist.
+    for old in [
+        &["plan", "usage", "on", "--limit", "15"][..],
+        &["plan", "usage", "on", "--auto"][..],
+        &["plan", "usage", "off"][..],
+        &["plan", "usage", "pay"][..],
+        &["plan", "cancel"][..],
+        &["plan", "enable"][..],
+        &["plan", "resume"][..],
+        &["plan", "topup", "10"][..],
+    ] {
+        let out = run_verdict(api, TOKEN_PRO, &dir, old);
+        assert!(!out.status.success(), "{old:?} must not exist");
+    }
     assert!(
-        !posts.lock().unwrap().iter().any(|(p, _)| p == "/v1/billing/checkout"),
-        "`verdict plan topup` must not start a checkout"
+        posts.lock().unwrap().iter().all(|(p, _)| !p.starts_with("/v1/billing/")),
+        "no billing change from the CLI"
     );
 
     // `verdict plan` and `verdict whoami` show the plan credits and additional usage.
@@ -838,7 +850,7 @@ fn balance_and_bench_limits_follow_the_plan() {
     assert!(!two.status.success());
     let two_err = stderr_of(&two);
     assert!(two_err.contains("Free plan supports up to 1 candidate"), "{two_err}");
-    assert!(two_err.contains("`verdict plan subscribe pro`"), "{two_err}");
+    assert!(two_err.contains("`verdict plans`"), "{two_err}");
 
     let one = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "--json"]);
     assert!(one.status.success(), "{}", stderr_of(&one));
@@ -856,11 +868,11 @@ fn balance_and_bench_limits_follow_the_plan() {
     let parsed: Value = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(parsed["results"].as_array().unwrap().len(), 2);
 
-    // Pro plan, credits used, additional usage off: the error points to `verdict plan usage`.
+    // Pro plan, credits used, additional usage off: the error points to the billing page.
     let off = run_verdict(api, TOKEN_PRO_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
     assert!(!off.status.success());
     let off_err = stderr_of(&off);
-    assert!(off_err.contains("`verdict plan usage on --limit 20`"), "{off_err}");
+    assert!(off_err.contains("limit up to $20") && off_err.contains("`verdict plan manage`"), "{off_err}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -909,13 +921,13 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
         .collect();
     assert_eq!(lines.len(), 5);
 
-    // No tool changes additional usage. The checkout tool takes a plan only.
+    // No tool changes billing: no additional usage tool, no cancel or resume of the plan.
+    // The checkout tool takes a plan only and gives a link.
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert!(
-        !tools
-            .iter()
-            .any(|t| t["name"].as_str().unwrap().contains("usage"))
-    );
+    assert!(!tools.iter().any(|t| {
+        let name = t["name"].as_str().unwrap();
+        name.contains("usage") || name.starts_with("verdict_subscription_")
+    }));
     let checkout = tools.iter().find(|t| t["name"] == "verdict_checkout").unwrap();
     let props = checkout["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
@@ -938,4 +950,64 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "/v1/billing/checkout");
     assert_eq!(sent[0].1, json!({"mode": "subscription", "plan": "pro"}));
+}
+
+#[test]
+fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
+    const CLOSED: &str = "Paid plans are not available yet.";
+    let (api, _, _) = spawn_mock_api();
+    let dir = std::env::temp_dir().join(format!("verdict-cli-soft-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // A sign-in that the server refuses: the waitlist message, and no saved credentials.
+    let creds = dir.join("credentials.json");
+    let login = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(&dir)
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_CREDENTIALS", &creds)
+        .env_remove("VERDICT_TOKEN")
+        .args(["login", "--no-browser"])
+        .output()
+        .unwrap();
+    assert!(!login.status.success());
+    assert!(stderr_of(&login).contains(&format!("Error: {WAITLIST_TEXT}")), "{}", stderr_of(&login));
+    assert!(!creds.exists());
+
+    // Paid plans closed: subscribe and manage give the server's message.
+    let subscribe = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "subscribe", "pro", "--no-browser"]);
+    assert!(!subscribe.status.success());
+    assert!(stderr_of(&subscribe).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&subscribe));
+    let manage = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "manage", "--no-browser"]);
+    assert!(!manage.status.success());
+    assert!(stderr_of(&manage).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&manage));
+    assert!(!stdout_of(&manage).contains("dashboard/billing"));
+
+    // The checkout tool of the agent gives the same message as a tool error.
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_TOKEN", TOKEN_SOFT)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        for (id, method, params) in [
+            (1, "initialize", json!({"protocolVersion": "2026-07-28"})),
+            (2, "tools/call", json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}})),
+        ] {
+            writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+        }
+    }
+    let out = mcp.wait_with_output().unwrap();
+    let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let result = &lines[1]["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], CLOSED);
+    let _ = fs::remove_dir_all(&dir);
 }
