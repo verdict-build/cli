@@ -2,15 +2,107 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+
+/// Names of the environment variables that give the MCP metadata to a process
+/// that `verdict mcp` starts (the `verdict bench` process of `verdict_bench`).
+const ENV_CLIENT: &str = "VERDICT_CLIENT";
+const ENV_MCP_SESSION: &str = "VERDICT_MCP_SESSION";
+const ENV_MCP_CLIENT: &str = "VERDICT_MCP_CLIENT";
+const ENV_MCP_TOOL: &str = "VERDICT_MCP_TOOL";
+
+/// Keep only printable ASCII without spaces or control characters, and at most 64 characters.
+fn header_value(raw: &str) -> String {
+    raw.chars()
+        .filter(char::is_ascii_graphic)
+        .take(64)
+        .collect()
+}
+
+/// A new value for the `Verdict-Mcp-Session` header: one for each `verdict mcp` process.
+pub fn new_mcp_session() -> String {
+    format!("ses_{}", uuid::Uuid::now_v7())
+}
+
+/// The request metadata of the `verdict mcp` server for the API requests of one tool call.
+///
+/// The API uses this metadata to count usage. It holds only the session, the name and
+/// version of the MCP client and the tool name: never tool arguments or customer data.
+#[derive(Clone, Debug)]
+pub struct McpMeta {
+    session: String,
+    client: String,
+    /// The tool name, sent once: on the first API request of the tool call.
+    tool: Arc<Mutex<Option<String>>>,
+}
+
+impl McpMeta {
+    /// The metadata of one tool call. `client` is `<name>/<version>` of the MCP client.
+    pub fn new(session: &str, client_name: &str, client_version: &str, tool: &str) -> Self {
+        let client = header_value(&format!("{client_name}/{client_version}"));
+        let tool = header_value(tool);
+        Self {
+            session: header_value(session),
+            client: if client == "/" { String::new() } else { client },
+            tool: Arc::new(Mutex::new((!tool.is_empty()).then_some(tool))),
+        }
+    }
+
+    /// The metadata that `verdict mcp` gave to this process, if it started this process.
+    /// All clients of the process share it, so only the first request sends the tool name.
+    fn from_env() -> Option<Self> {
+        static META: OnceLock<Option<McpMeta>> = OnceLock::new();
+        META.get_or_init(|| {
+            let var = |name: &str| std::env::var(name).unwrap_or_default();
+            (var(ENV_CLIENT) == "mcp").then(|| Self {
+                session: header_value(&var(ENV_MCP_SESSION)),
+                client: header_value(&var(ENV_MCP_CLIENT)),
+                tool: Arc::new(Mutex::new(
+                    Some(header_value(&var(ENV_MCP_TOOL))).filter(|t| !t.is_empty()),
+                )),
+            })
+        })
+        .clone()
+    }
+
+    fn take_tool(&self) -> Option<String> {
+        self.tool.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct ApiClient {
     pub base_url: String,
     pub bearer_token: Option<String>,
+    /// Set when the requests come from the `verdict mcp` server.
+    mcp: Option<McpMeta>,
 }
 
 impl ApiClient {
+    /// Send the requests of this client as part of an MCP tool call.
+    pub fn with_mcp(mut self, meta: McpMeta) -> Self {
+        self.mcp = Some(meta);
+        self
+    }
+
+    /// The environment for a `verdict` process that this client starts for an MCP tool call.
+    /// The process then sends the same metadata, and the tool name if no request sent it yet.
+    pub fn mcp_child_env(&self) -> Vec<(&'static str, String)> {
+        let Some(meta) = &self.mcp else {
+            return Vec::new();
+        };
+        let mut env = vec![
+            (ENV_CLIENT, "mcp".to_string()),
+            (ENV_MCP_SESSION, meta.session.clone()),
+            (ENV_MCP_CLIENT, meta.client.clone()),
+        ];
+        if let Some(tool) = meta.take_tool() {
+            env.push((ENV_MCP_TOOL, tool));
+        }
+        env
+    }
+
     pub fn new(base_url: &str, bearer_token: Option<String>) -> Self {
         let trimmed = base_url.trim().trim_end_matches('/');
         let normalized = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
@@ -22,6 +114,7 @@ impl ApiClient {
         Self {
             base_url: normalized,
             bearer_token: clean_token,
+            mcp: McpMeta::from_env(),
         }
     }
 
@@ -52,6 +145,19 @@ impl ApiClient {
         let mut req = agent.request(method, &url);
         if let Some(tok) = &self.bearer_token {
             req = req.set("Authorization", &format!("Bearer {tok}"));
+        }
+        let Some(meta) = &self.mcp else {
+            return req.set("Verdict-Client", "cli");
+        };
+        req = req.set("Verdict-Client", "mcp");
+        if !meta.session.is_empty() {
+            req = req.set("Verdict-Mcp-Session", &meta.session);
+        }
+        if !meta.client.is_empty() {
+            req = req.set("Verdict-Mcp-Client", &meta.client);
+        }
+        if let Some(tool) = meta.take_tool() {
+            req = req.set("Verdict-Mcp-Tool", &tool);
         }
         req
     }
@@ -210,5 +316,38 @@ impl ApiClient {
             .call()
             .map_err(|e| self.handle_error(e))?;
         Self::parse_json_response(resp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_metadata_keeps_printable_ascii_and_cuts_to_64_characters() {
+        let long = "a".repeat(80);
+        let meta = McpMeta::new("ses_1", &long, "1.0", "verdict_plans");
+        assert_eq!(meta.client, "a".repeat(64));
+
+        let meta = McpMeta::new(
+            "ses_1",
+            "Zed \u{1b}[31mÉditeur",
+            "0.9 (beta)",
+            "verdict_runs",
+        );
+        assert_eq!(meta.client, "Zed[31mditeur/0.9(beta)");
+
+        let meta = McpMeta::new("ses_1", " ", "", "verdict_runs");
+        assert_eq!(meta.client, "");
+        assert_eq!(meta.take_tool().as_deref(), Some("verdict_runs"));
+        assert_eq!(meta.take_tool(), None);
+    }
+
+    #[test]
+    fn mcp_session_is_a_uuid_v7() {
+        let session = new_mcp_session();
+        let uuid = uuid::Uuid::parse_str(session.strip_prefix("ses_").unwrap()).unwrap();
+        assert_eq!(uuid.get_version_num(), 7);
+        assert_ne!(session, new_mcp_session());
     }
 }

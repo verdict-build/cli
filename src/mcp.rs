@@ -1,7 +1,7 @@
 //! Authenticated stdio MCP server (`verdict mcp`), built on the rmcp SDK,
 //! with SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) support.
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, McpMeta, new_mcp_session};
 use crate::config::Credentials;
 use crate::update::sha256_hex;
 use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
@@ -497,7 +497,7 @@ pub fn run_stdio(api: &ApiClient) -> io::Result<()> {
         .enable_all()
         .build()?;
     let children: ActiveChildren = Arc::default();
-    let server = VerdictServer::new(api.clone(), Arc::clone(&children));
+    let server = VerdictServer::new(api.clone(), Arc::clone(&children), new_mcp_session());
     let result = runtime.block_on(async move {
         let (stdin, stdout) = rmcp::transport::stdio();
         let transport =
@@ -526,11 +526,13 @@ pub fn run_stdio(api: &ApiClient) -> io::Result<()> {
 struct VerdictServer {
     api: ApiClient,
     children: ActiveChildren,
+    /// The `Verdict-Mcp-Session` value of this process.
+    session: Arc<str>,
     tool_router: Arc<ToolRouter<VerdictServer>>,
 }
 
 impl VerdictServer {
-    fn new(api: ApiClient, children: ActiveChildren) -> Self {
+    fn new(api: ApiClient, children: ActiveChildren, session: String) -> Self {
         let mut tool_router = ToolRouter::new();
         for tool in tool_definitions() {
             tool_router.add_route(ToolRoute::new_dyn(tool, call_route));
@@ -538,6 +540,7 @@ impl VerdictServer {
         Self {
             api,
             children,
+            session: session.into(),
             tool_router: Arc::new(tool_router),
         }
     }
@@ -547,12 +550,20 @@ type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<CallToolResponse, McpEr
 
 /// The route of every tool: `dispatch_tool` selects the tool by its name.
 fn call_route(ctx: ToolCallContext<'_, VerdictServer>) -> ToolFuture<'_> {
+    let name = ctx.name.to_string();
+    let request = ctx.request_context;
+    // The request metadata of the tool call: no arguments and no customer data.
+    let client = request.client_info();
+    let meta = McpMeta::new(
+        &ctx.service.session,
+        client.as_ref().map_or("", |c| c.name.as_str()),
+        client.as_ref().map_or("", |c| c.version.as_str()),
+        &name,
+    );
     let api = ctx.service.api.clone();
     let children = Arc::clone(&ctx.service.children);
-    let name = ctx.name.to_string();
     let args = ctx.arguments.unwrap_or_default();
-    let request = ctx.request_context;
-    Box::pin(run_tool(api, children, name, args, request))
+    Box::pin(run_tool(api, meta, children, name, args, request))
 }
 
 /// Run one tool call on the blocking thread pool.
@@ -560,6 +571,7 @@ fn call_route(ctx: ToolCallContext<'_, VerdictServer>) -> ToolFuture<'_> {
 /// If the client cancels the request, the benchmark process of the request stops.
 async fn run_tool(
     api: ApiClient,
+    meta: McpMeta,
     children: ActiveChildren,
     name: String,
     args: JsonObject,
@@ -570,7 +582,7 @@ async fn run_tool(
         let children = Arc::clone(&children);
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
-            let api = effective_api_client(&api);
+            let api = effective_api_client(&api).with_mcp(meta);
             dispatch_tool(&api, &name, &Value::Object(args), &key, Some(&children))
         })
     };
@@ -1190,6 +1202,7 @@ fn dispatch_tool(
             if let Some(ref tok) = api.bearer_token {
                 cmd.env("VERDICT_TOKEN", tok);
             }
+            cmd.envs(api.mcp_child_env());
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());

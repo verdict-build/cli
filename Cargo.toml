@@ -23,3 +23,4 @@ sha2 = "=0.10.9"
 tokio = { version = "=1.55.0", default-features = false, features = ["rt", "macros"] }
 toml = "=0.8.23"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+uuid = { version = "=1.29.3", default-features = false, features = ["std", "v7"] }

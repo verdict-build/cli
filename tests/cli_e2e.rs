@@ -19,6 +19,27 @@ use std::sync::{Arc, Mutex};
 /// The path and the JSON body of each POST that the mock API received.
 type PostLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+/// One request that a mock API received: the token, the path, and the `User-Agent` and
+/// `Verdict-*` headers (names in lowercase), in the order of the request.
+struct LoggedRequest {
+    token: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl LoggedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The requests of all mock APIs of this test binary. Tests run in parallel, so each test
+/// selects its requests by a token that only it uses.
+static REQUEST_LOG: Mutex<Vec<LoggedRequest>> = Mutex::new(Vec::new());
+
 /// Tokens that select the account of the mock API.
 const TOKEN_PRO: &str = "vrd_test_token";
 const TOKEN_FREE: &str = "vrd_test_free";
@@ -143,6 +164,19 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 .then(|| v.trim().trim_start_matches("Bearer ").to_string())
         })
         .unwrap_or_default();
+    let meta_headers = head
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            let k = k.trim().to_ascii_lowercase();
+            (k == "user-agent" || k.starts_with("verdict-")).then(|| (k, v.trim().to_string()))
+        })
+        .collect();
+    REQUEST_LOG.lock().unwrap().push(LoggedRequest {
+        token: token.clone(),
+        path: path.to_string(),
+        headers: meta_headers,
+    });
     let content_len: usize = head
         .lines()
         .find_map(|l| {
@@ -688,6 +722,21 @@ fn mcp_exchange(
     token: &str,
     requests: &[(u64, &str, Value)],
 ) -> HashMap<u64, Value> {
+    mcp_exchange_as(
+        api,
+        token,
+        json!({"name": "verdict-tests", "version": "1.0.0"}),
+        requests,
+    )
+}
+
+/// [`mcp_exchange`] with the `clientInfo` that the MCP client gives in `initialize`.
+fn mcp_exchange_as(
+    api: SocketAddr,
+    token: &str,
+    client_info: Value,
+    requests: &[(u64, &str, Value)],
+) -> HashMap<u64, Value> {
     let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
         .env("VERDICT_API_URL", format!("http://{api}"))
         .env("VERDICT_TOKEN", token)
@@ -701,7 +750,7 @@ fn mcp_exchange(
         let initialize = json!({
             "protocolVersion": MCP_PROTOCOL,
             "capabilities": {},
-            "clientInfo": {"name": "verdict-tests", "version": "1.0.0"}
+            "clientInfo": client_info
         });
         writeln!(
             stdin,
@@ -1145,4 +1194,176 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         replies[&6]["error"]["message"],
         "method not found: bogus/method"
     );
+}
+
+/// The requests that the mock APIs received with `token`, in the order they arrived.
+fn requests_with_token(token: &str) -> Vec<LoggedRequest> {
+    let mut log = REQUEST_LOG.lock().unwrap();
+    let (mine, others): (Vec<_>, Vec<_>) = log.drain(..).partition(|r| r.token == token);
+    *log = others;
+    mine
+}
+
+#[test]
+fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
+    const TOKEN_CLI: &str = "vrd_test_headers_cli";
+    const TOKEN_MCP: &str = "vrd_test_headers_mcp";
+    const TOKEN_BENCH: &str = "vrd_test_headers_bench";
+    let user_agent = concat!("verdict-cli/", env!("CARGO_PKG_VERSION"));
+    let allowed = [
+        "user-agent",
+        "verdict-client",
+        "verdict-mcp-client",
+        "verdict-mcp-session",
+        "verdict-mcp-tool",
+    ];
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-headers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("headerrepo");
+    init_bench_repo(&repo);
+    let (api, _, _) = spawn_mock_api();
+
+    // The CLI: `Verdict-Client: cli` and no MCP headers.
+    let out = run_verdict(api, TOKEN_CLI, &repo, &["balance"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let cli = requests_with_token(TOKEN_CLI);
+    assert!(!cli.is_empty());
+    for r in &cli {
+        assert_eq!(r.header("user-agent"), Some(user_agent));
+        assert_eq!(r.header("verdict-client"), Some("cli"), "{}", r.path);
+        assert!(
+            r.headers
+                .iter()
+                .all(|(k, _)| !k.starts_with("verdict-mcp-")),
+            "{}",
+            r.path
+        );
+    }
+
+    // The MCP server: the client of `initialize` without spaces and control characters,
+    // one session for the process, and the tool name on the first request of each call.
+    let replies = mcp_exchange_as(
+        api,
+        TOKEN_MCP,
+        json!({"name": "Agent X\u{7}", "version": "2.0 beta"}),
+        &[
+            (
+                1,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_plans", "arguments": {}}),
+            ),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_results", "arguments": {"run_id": "job_mock_01"}}),
+            ),
+        ],
+    );
+    assert!(replies[&1]["result"].get("isError").is_none());
+    let mcp = requests_with_token(TOKEN_MCP);
+    let session = mcp[0].header("verdict-mcp-session").unwrap().to_string();
+    let uuid = session.strip_prefix("ses_").unwrap();
+    assert_eq!(uuid.len(), 36, "{session}");
+    assert_eq!(&uuid[14..15], "7", "a UUIDv7: {session}");
+    for r in &mcp {
+        assert_eq!(r.header("user-agent"), Some(user_agent));
+        assert_eq!(r.header("verdict-client"), Some("mcp"), "{}", r.path);
+        assert_eq!(
+            r.header("verdict-mcp-client"),
+            Some("AgentX/2.0beta"),
+            "{}",
+            r.path
+        );
+        assert_eq!(r.header("verdict-mcp-session"), Some(session.as_str()));
+        assert!(
+            r.headers.iter().all(|(k, _)| allowed.contains(&k.as_str())),
+            "{:?}",
+            r.headers
+        );
+    }
+    let mut tools: Vec<&str> = mcp
+        .iter()
+        .filter_map(|r| r.header("verdict-mcp-tool"))
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        ["verdict_balance", "verdict_plans", "verdict_results"]
+    );
+    // `verdict_results` reads the run and then the result: only the first request counts.
+    let results: Vec<&LoggedRequest> = mcp
+        .iter()
+        .filter(|r| r.path.ends_with("job_mock_01"))
+        .collect();
+    assert!(
+        results.len() >= 2,
+        "{:?}",
+        results.iter().map(|r| &r.path).collect::<Vec<_>>()
+    );
+    assert_eq!(results[0].path, "/v1/jobs/job_mock_01");
+    assert_eq!(
+        results[0].header("verdict-mcp-tool"),
+        Some("verdict_results")
+    );
+    assert!(
+        results[1..]
+            .iter()
+            .all(|r| r.header("verdict-mcp-tool").is_none())
+    );
+
+    // `verdict_bench` starts a `verdict bench` process: it sends the MCP metadata, a new
+    // session (a new `verdict mcp` process) and the tool name on its first request only.
+    let replies = mcp_exchange(
+        api,
+        TOKEN_BENCH,
+        &[(
+            1,
+            "tools/call",
+            json!({"name": "verdict_bench", "arguments": {
+                "repo_path": repo.to_str().unwrap(),
+                "base": "main",
+                "candidates": ["opt"]
+            }}),
+        )],
+    );
+    assert!(
+        replies[&1]["result"].get("isError").is_none(),
+        "{}",
+        replies[&1]
+    );
+    let bench = requests_with_token(TOKEN_BENCH);
+    assert!(
+        bench.len() > 1,
+        "{:?}",
+        bench.iter().map(|r| &r.path).collect::<Vec<_>>()
+    );
+    let bench_session = bench[0].header("verdict-mcp-session").unwrap();
+    assert!(bench_session.starts_with("ses_") && bench_session != session);
+    assert_eq!(bench[0].header("verdict-mcp-tool"), Some("verdict_bench"));
+    for r in &bench {
+        assert_eq!(r.header("verdict-client"), Some("mcp"), "{}", r.path);
+        assert_eq!(r.header("verdict-mcp-client"), Some("verdict-tests/1.0.0"));
+        assert_eq!(r.header("verdict-mcp-session"), Some(bench_session));
+        assert!(
+            r.headers.iter().all(|(k, _)| allowed.contains(&k.as_str())),
+            "{:?}",
+            r.headers
+        );
+        assert!(
+            r.headers.iter().all(|(_, v)| !v.contains("headerrepo")),
+            "{:?}",
+            r.headers
+        );
+    }
+    assert!(
+        bench[1..]
+            .iter()
+            .all(|r| r.header("verdict-mcp-tool").is_none())
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }
