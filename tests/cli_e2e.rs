@@ -285,8 +285,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({
                 "device_code": "dev_mock",
-                "user_code": "ABCD-EFGH",
-                "verification_uri": "https://verdict.build/login/device",
+                "user_code": "BCDF-GHJK",
+                "verification_uri": "https://verdict.build/device",
+                "verification_uri_complete": "https://verdict.build/device?code=BCDF-GHJK",
                 "expires_in": 30,
                 "interval": 1
             }),
@@ -1039,6 +1040,18 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
         .output()
         .unwrap();
     assert!(!login.status.success());
+    // The human checks the code on the page that the CLI opens.
+    let shown = stderr_of(&login);
+    assert!(shown.contains("Sign in to Verdict"), "{shown}");
+    assert!(shown.contains("BCDF-GHJK"), "{shown}");
+    assert!(
+        shown.contains("Open this page and confirm that it shows the same code:\n  https://verdict.build/device?code=BCDF-GHJK"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Waiting for you to approve in your browser..."),
+        "{shown}"
+    );
     assert!(stderr_of(&login).contains(&format!("Error: {WAITLIST_TEXT}")), "{}", stderr_of(&login));
     assert!(!creds.exists());
 

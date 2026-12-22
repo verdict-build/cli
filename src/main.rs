@@ -1033,12 +1033,13 @@ fn run(cli: Cli) -> Result<(), String> {
             let expires_in = start["expires_in"].as_u64().unwrap_or(300);
 
             eprintln!("Sign in to Verdict\n");
-            eprintln!("  Code:  {code}");
-            eprintln!("  Open:  {complete_uri}\n");
+            eprintln!("  Code:  {code}\n");
+            eprintln!("Open this page and confirm that it shows the same code:");
+            eprintln!("  {complete_uri}\n");
             if !no_browser && !complete_uri.is_empty() {
                 try_open_browser(complete_uri);
             }
-            eprintln!("Waiting for confirmation in your browser...");
+            eprintln!("Waiting for you to approve in your browser...");
 
             let deadline = std::time::Instant::now() + Duration::from_secs(expires_in);
             while std::time::Instant::now() < deadline {
@@ -1067,9 +1068,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     Some("slow_down") => {
                         interval = (interval + 5).min(30);
                     }
-                    Some("denied") => return Err("Sign-in was cancelled.".into()),
+                    Some("denied") => return Err("Sign-in was cancelled in the browser.".into()),
                     Some("expired") => {
-                        return Err("Sign-in code expired. Please run `verdict login` again.".into());
+                        return Err("Sign-in code expired. Run `verdict login` again.".into());
                     }
                     _ => {}
                 }
