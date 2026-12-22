@@ -16,8 +16,20 @@ clap = { version = "=4.5.47", features = ["derive", "env"] }
 clap_complete = "4.5"
 clap_mangen = "0.2"
 ctrlc = { version = "3.4", features = ["termination"] }
+rmcp = { version = "=3.17.0", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.10.9"
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "macros"] }
 toml = "=0.8.23"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+uuid = { version = "=1.29.3", default-features = false, features = ["std", "v7"] }
+
+# The profile for the published binaries (.github/workflows/release.yml).
+# It makes the binary about 40% smaller. It makes the release build slower, so local
+# builds and `verdict update --from-source` keep the normal release profile.
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -116,10 +116,11 @@ fn is_safe_env_template(file_name: &str) -> bool {
 }
 
 /// Returns `true` if `rel_path` matches `.git` (always structural) or any configured `exclude`
-/// pattern from `verdict.toml`. Supports:
+/// pattern from `verdict.toml`, and no `!` pattern matches it. Supports:
 /// - Leading `/` root-anchored patterns (`/target` matches `target/...` at repo root only, NOT `src/Target/...`)
 /// - Folder path patterns (`fixtures/secrets/`, `fixtures/secrets`, `**/cache`)
 /// - Segment wildcard patterns (`*.pem`, `.env.*`, `node_modules`)
+/// - `!` patterns, which upload a path that another pattern excludes (`!.env` uploads a committed `.env`)
 pub fn is_excluded_path(rel_path: &str, exclude_patterns: &[String]) -> bool {
     let norm = rel_path.replace('\\', "/");
     let norm = norm.trim_start_matches("./").trim_start_matches('/');
@@ -127,59 +128,45 @@ pub fn is_excluded_path(rel_path: &str, exclude_patterns: &[String]) -> bool {
     if segs.iter().any(|s| s.eq_ignore_ascii_case(".git")) {
         return true;
     }
+    let (allow, deny): (Vec<&String>, Vec<&String>) = exclude_patterns
+        .iter()
+        .partition(|p| p.trim().starts_with('!'));
+    deny.iter().any(|p| pattern_matches(p, norm, &segs))
+        && !allow
+            .iter()
+            .any(|p| pattern_matches(&p.trim()[1..], norm, &segs))
+}
+
+fn pattern_matches(raw_pat: &str, norm: &str, segs: &[&str]) -> bool {
     let file_name = segs.last().copied().unwrap_or("");
-    for raw_pat in exclude_patterns {
-        let trimmed = raw_pat.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let root_anchored = trimmed.starts_with('/');
-        let pat = trimmed.trim_matches('/');
-        if pat.is_empty() {
-            continue;
-        }
-        // Don't let wildcard `.env.*` drop safe `.env.example`/`.env.sample`/`.env.template` templates.
-        if (pat == ".env.*" || pat == ".env*") && is_safe_env_template(file_name) {
-            continue;
-        }
-        if root_anchored {
-            if glob_match_ci(pat, norm)
-                || norm
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", pat.to_ascii_lowercase()))
-            {
-                return true;
-            }
-            continue;
-        }
-        if let Some(sub) = pat.strip_prefix("**/") {
-            let sub = sub.trim_matches('/');
-            if glob_match_ci(sub, norm)
-                || norm
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", sub.to_ascii_lowercase()))
-                || norm
-                    .to_ascii_lowercase()
-                    .contains(&format!("/{}/", sub.to_ascii_lowercase()))
-                || segs.iter().any(|seg| glob_match_ci(sub, seg))
-            {
-                return true;
-            }
-            continue;
-        }
-        if pat.contains('/') {
-            if glob_match_ci(pat, norm)
-                || norm
-                    .to_ascii_lowercase()
-                    .starts_with(&format!("{}/", pat.to_ascii_lowercase()))
-            {
-                return true;
-            }
-        } else if segs.iter().any(|seg| glob_match_ci(pat, seg)) {
-            return true;
-        }
+    let trimmed = raw_pat.trim();
+    let root_anchored = trimmed.starts_with('/');
+    let pat = trimmed.trim_matches('/');
+    if pat.is_empty() {
+        return false;
     }
-    false
+    // Don't let wildcard `.env.*` drop safe `.env.example`/`.env.sample`/`.env.template` templates.
+    if (pat == ".env.*" || pat == ".env*") && is_safe_env_template(file_name) {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    if root_anchored {
+        return glob_match_ci(pat, norm)
+            || lower.starts_with(&format!("{}/", pat.to_ascii_lowercase()));
+    }
+    if let Some(sub) = pat.strip_prefix("**/") {
+        let sub = sub.trim_matches('/');
+        let sub_lower = sub.to_ascii_lowercase();
+        return glob_match_ci(sub, norm)
+            || lower.starts_with(&format!("{sub_lower}/"))
+            || lower.contains(&format!("/{sub_lower}/"))
+            || segs.iter().any(|seg| glob_match_ci(sub, seg));
+    }
+    if pat.contains('/') {
+        glob_match_ci(pat, norm) || lower.starts_with(&format!("{}/", pat.to_ascii_lowercase()))
+    } else {
+        segs.iter().any(|seg| glob_match_ci(pat, seg))
+    }
 }
 
 /// Legacy helper checking the default exclude list from `config::default_exclude_patterns()`.
@@ -525,4 +512,24 @@ pub fn create_clean_bundle(
     };
     let defaults = crate::config::default_exclude_patterns();
     create_clean_bundle_targets(repo, &base, &head, &defaults, out_bundle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_excluded_path;
+
+    #[test]
+    fn allow_patterns_upload_only_the_named_paths() {
+        let mut pats = crate::config::default_exclude_patterns();
+        assert!(is_excluded_path(".env", &pats));
+        assert!(is_excluded_path("app/.env", &pats));
+        assert!(!is_excluded_path(".env.example", &pats));
+        pats.push("!/.env".into());
+        assert!(!is_excluded_path(".env", &pats));
+        assert!(is_excluded_path("app/.env", &pats));
+        assert!(is_excluded_path(".env.local", &pats));
+        assert!(is_excluded_path("certs/server.pem", &pats));
+        pats.push("!.git".into());
+        assert!(is_excluded_path(".git/config", &pats));
+    }
 }

@@ -1,32 +1,128 @@
-//! Authenticated stdio JSON-RPC 2.0 MCP server (`verdict mcp`)
-//! with full SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) support.
+//! Authenticated stdio MCP server (`verdict mcp`), built on the rmcp SDK,
+//! with SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) support.
 
-use crate::api::ApiClient;
+use crate::api::{ApiClient, McpMeta, new_mcp_session};
 use crate::config::Credentials;
 use crate::update::sha256_hex;
+use rmcp::handler::server::router::tool::{ToolRoute, ToolRouter};
+use rmcp::handler::server::tool::ToolCallContext;
+use rmcp::model::{
+    CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
+    CustomRequest, CustomResult, ErrorCode, GetSkillRequestParams, GetSkillResult, Implementation,
+    JsonObject, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
+    ServerConfig, SkillFrontmatter, SkillResource, SkillResources, Tool, ToolAnnotations,
+};
+use rmcp::service::RequestContext;
+use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::{ErrorData as McpError, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub const SKILL_NAME: &str = "verdict-benchmark";
-pub const SKILL_DESCRIPTION: &str = "Run bare-metal A/B benchmarks and verify performance changes with the Verdict CLI (`verdict bench`) or MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`). Use when benchmarking code, verifying speedups or regressions across commits, branches, working trees, or git worktrees, or profiling runtime bottlenecks. Skip for ordinary feature work, bug fixes, or unit tests where performance is not being measured.";
-pub const SKILL_LICENSE: &str = "MIT";
-pub const SKILL_DIR_URI: &str = "skill://verdict-benchmark";
-pub const SKILL_MD_URI: &str = "skill://verdict-benchmark/SKILL.md";
-pub const SKILL_MD_BYTES: &str = include_str!("../skills/verdict-benchmark/SKILL.md");
+/// One file of an Agent Skill, at `path` inside the skill directory.
+pub struct SkillFile {
+    pub path: &'static str,
+    pub text: &'static str,
+}
 
-const SUPPORTED_PROTOCOL_VERSION: &str = "2026-07-28";
-const SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
-    "2026-07-28",
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
+/// An Agent Skill that this binary embeds. `files[0]` is always `SKILL.md`.
+pub struct Skill {
+    pub name: &'static str,
+    pub files: &'static [SkillFile],
+}
+
+macro_rules! skill_file {
+    ($skill:literal, $path:literal) => {
+        SkillFile {
+            path: $path,
+            text: include_str!(concat!("../skills/", $skill, "/", $path)),
+        }
+    };
+}
+
+/// The skills that `verdict skill install` writes and `verdict mcp` serves.
+pub const SKILLS: &[Skill] = &[
+    Skill {
+        name: "verdict-benchmark",
+        files: &[skill_file!("verdict-benchmark", "SKILL.md")],
+    },
+    Skill {
+        name: "verdict-benchmark-quality",
+        files: &[
+            skill_file!("verdict-benchmark-quality", "SKILL.md"),
+            skill_file!("verdict-benchmark-quality", "references/principles.md"),
+            skill_file!("verdict-benchmark-quality", "references/go.md"),
+            skill_file!("verdict-benchmark-quality", "references/rust.md"),
+            skill_file!("verdict-benchmark-quality", "references/c-cpp.md"),
+            skill_file!("verdict-benchmark-quality", "references/javascript.md"),
+            skill_file!("verdict-benchmark-quality", "references/python.md"),
+            skill_file!("verdict-benchmark-quality", "references/java.md"),
+            skill_file!("verdict-benchmark-quality", "references/dotnet.md"),
+            skill_file!("verdict-benchmark-quality", "references/ruby.md"),
+            skill_file!("verdict-benchmark-quality", "references/php.md"),
+            skill_file!("verdict-benchmark-quality", "references/zig.md"),
+        ],
+    },
 ];
+
+impl Skill {
+    pub fn md(&self) -> &'static str {
+        self.files[0].text
+    }
+
+    /// A value from the `---` frontmatter of `SKILL.md`, such as `description`.
+    pub fn frontmatter(&self, key: &str) -> &'static str {
+        let md = self.md();
+        let Some(body) = md.strip_prefix("---\n") else {
+            return "";
+        };
+        let end = body.find("\n---").unwrap_or(body.len());
+        body[..end]
+            .lines()
+            .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))
+            .map(str::trim)
+            .unwrap_or("")
+    }
+
+    fn dir_uri(&self) -> String {
+        format!("skill://{}", self.name)
+    }
+
+    fn file_uri(&self, file: &SkillFile) -> String {
+        format!("skill://{}/{}", self.name, file.path)
+    }
+}
+
+/// The embedded skill with this name.
+pub fn skill(name: &str) -> Option<&'static Skill> {
+    SKILLS.iter().find(|s| s.name == name)
+}
+
+/// The skill and file that a `skill://<name>/<path>` URI names.
+fn skill_file_by_uri(uri: &str) -> Option<(&'static Skill, &'static SkillFile)> {
+    let rest = uri.strip_prefix("skill://")?;
+    let (name, path) = rest.split_once('/')?;
+    let s = skill(name)?;
+    s.files.iter().find(|f| f.path == path).map(|f| (s, f))
+}
+
+/// The skill that a `skill://<name>/SKILL.md` URI names.
+fn skill_by_uri(uri: &str) -> Option<&'static Skill> {
+    let name = uri.strip_prefix("skill://")?.strip_suffix("/SKILL.md")?;
+    skill(name)
+}
+
 const SKILL_TTL_MS: u64 = 300_000;
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap against memory/echo abuse
+
+const SERVER_INSTRUCTIONS: &str = "Use `skill://verdict-benchmark/SKILL.md` for the bare-metal A/B benchmarking workflow, and `skill://verdict-benchmark-quality/SKILL.md` to check, fix or create the benchmark before a run. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Billing is read-only for agents: when the credits are used, give the human the billing page link https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). All billing changes happen in the browser.";
 
 fn truncate_echo(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -40,36 +136,25 @@ fn truncate_echo(s: &str, max_chars: usize) -> String {
     out
 }
 
-fn skill_entry_json() -> Value {
-    let raw = SKILL_MD_BYTES.as_bytes();
-    let digest = format!("sha256:{}", sha256_hex(raw));
-    json!({
-        "uri": SKILL_MD_URI,
-        "frontmatter": {
-            "name": SKILL_NAME,
-            "description": SKILL_DESCRIPTION,
-            "license": SKILL_LICENSE
-        },
-        "resources": [
-            {
-                "uri": SKILL_MD_URI,
-                "digest": digest,
-                "size": raw.len()
-            }
-        ]
-    })
-}
-
-fn server_capabilities_json() -> Value {
-    json!({
-        "tools": {},
-        "resources": {},
-        "extensions": {
-            "io.modelcontextprotocol/skills": {
-                "directoryRead": true
-            }
-        }
-    })
+fn skill_entry(s: &Skill) -> rmcp::model::Skill {
+    let resources = s
+        .files
+        .iter()
+        .map(|f| {
+            SkillResource::new(
+                s.file_uri(f),
+                format!("sha256:{}", sha256_hex(f.text.as_bytes())),
+                f.text.len() as u64,
+            )
+        })
+        .collect();
+    let frontmatter = SkillFrontmatter::new(s.name, s.frontmatter("description"))
+        .with_field("license", s.frontmatter("license"));
+    rmcp::model::Skill::new(
+        s.file_uri(&s.files[0]),
+        frontmatter,
+        SkillResources::Files(resources),
+    )
 }
 
 fn validate_id_token<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
@@ -179,12 +264,12 @@ fn format_clean_receipt_json(r: &Value) -> Value {
     })
 }
 
-/// An agent must not raise the spend limit of its human. Additional usage is read-only here.
-const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not change additional usage. Ask the human to run `verdict plan usage on`, or to change it in the dashboard at https://verdict.build/dashboard. On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
+/// An agent must not raise the spend limit of its human. Billing is read-only here.
+const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not try to change billing. Only the human changes additional usage, in the browser. Give the human this link: https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
 
 /// Add the note for agents to an error that tells the customer to change additional usage.
 fn with_additional_usage_note(msg: String) -> String {
-    if msg.contains("`verdict plan usage") && !msg.contains(ADDITIONAL_USAGE_AGENT_NOTE) {
+    if msg.contains("billing page") && !msg.contains(ADDITIONAL_USAGE_AGENT_NOTE) {
         format!("{msg} {ADDITIONAL_USAGE_AGENT_NOTE}")
     } else {
         msg
@@ -200,7 +285,7 @@ fn friendly_mcp_stop_reason(raw: &str) -> String {
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "The run reached the 5-minute limit of the Free plan. Use `verdict_checkout` to give the human a link to subscribe to Pro."
+            "The run reached the run-duration limit of the plan. Call `verdict_plans` for the limits of each plan, and use `verdict_checkout` to give the human a link to subscribe."
                 .into()
         }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
@@ -313,7 +398,7 @@ fn sanitize_additional_usage(usage: &Value) -> Value {
         "in_payment_usd": usd("pending_microusd"),
         "failed_usd": usd("failed_microusd"),
         "headroom_usd": usd("headroom_microusd"),
-        "note": "Read-only for agents. Only the human changes additional usage: `verdict plan usage` or https://verdict.build/dashboard.",
+        "note": "Read-only for agents. Only the human changes additional usage, in the browser: https://verdict.build/dashboard/billing (`verdict plan manage`).",
     })
 }
 
@@ -343,19 +428,17 @@ fn sanitize_balance(bal: &Value) -> Value {
     obj
 }
 
-fn tool_ok(payload: Value) -> Value {
-    json!({
-        "content": [{"type": "text", "text": serde_json::to_string(&payload).unwrap()}],
-        "structuredContent": payload
-    })
+fn tool_ok(payload: Value) -> CallToolResult {
+    let text = serde_json::to_string(&payload).unwrap();
+    let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+    result.structured_content = Some(payload);
+    // Keep the old wire shape: a successful result has no `isError` field.
+    result.is_error = None;
+    result
 }
 
-fn tool_err(message: impl Into<String>) -> Value {
-    let msg = message.into();
-    json!({
-        "content": [{"type": "text", "text": msg}],
-        "isError": true
-    })
+fn tool_err(message: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(message.into())])
 }
 
 type ActiveChildren = Arc<Mutex<HashMap<String, u32>>>;
@@ -405,480 +488,473 @@ fn effective_api_client(base: &ApiClient) -> ApiClient {
     }
 }
 
-pub fn run_stdio<R: BufRead, W: Write + Send>(
-    api: &ApiClient,
-    mut reader: R,
-    writer: W,
-) -> io::Result<()> {
-    let writer_mu = Mutex::new(writer);
-    let active_children: ActiveChildren = Arc::new(Mutex::new(HashMap::new()));
-    let write_resp = |val: &Value| -> io::Result<()> {
-        let mut w = writer_mu.lock().unwrap();
-        writeln!(w, "{val}")?;
-        w.flush()
-    };
-
-    std::thread::scope(|scope| -> io::Result<()> {
-        let mut raw_buf: Vec<u8> = Vec::new();
-        loop {
-            raw_buf.clear();
-            let n = reader.read_until(b'\n', &mut raw_buf)?;
-            if n == 0 {
-                break;
-            }
-            if raw_buf.len() > MAX_RPC_LINE_BYTES {
-                let resp = json!({
-                    "jsonrpc": "2.0",
-                    "id": null,
-                    "error": {"code": -32700, "message": "Request line exceeds 1 MiB limit."}
-                });
-                write_resp(&resp)?;
-                continue;
-            }
-            let line = match String::from_utf8(raw_buf.clone()) {
-                Ok(s) => s,
-                Err(_) => {
-                    let resp = json!({
-                        "jsonrpc": "2.0",
-                        "id": null,
-                        "error": {"code": -32700, "message": "Invalid UTF-8 in JSON-RPC request."}
-                    });
-                    write_resp(&resp)?;
-                    continue;
-                }
-            };
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            // Handle `notifications/cancelled` immediately without blocking!
-            if let Ok(req_v) = serde_json::from_str::<Value>(trimmed)
-                && req_v.get("id").is_none()
-                && req_v.get("method").and_then(Value::as_str) == Some("notifications/cancelled")
-            {
-                if let Some(req_id) = req_v.pointer("/params/requestId") {
-                    let key = req_id.to_string();
-                    if let Some(pid) = active_children.lock().unwrap().remove(&key) {
-                        terminate_pid(pid);
-                    }
-                }
-                continue;
-            }
-            // Dispatch blocking `verdict_bench` calls on a scoped background thread so `ping`,
-            // `verdict_status`, `verdict_runs`, and `notifications/cancelled` are NEVER blocked!
-            let is_long_bench = serde_json::from_str::<Value>(trimmed)
-                .ok()
-                .is_some_and(|v| {
-                    v.get("method").and_then(Value::as_str) == Some("tools/call")
-                        && v.pointer("/params/name").and_then(Value::as_str)
-                            == Some("verdict_bench")
-                });
-            if is_long_bench {
-                let line_owned = trimmed.to_string();
-                let children = Arc::clone(&active_children);
-                let writer_ref = &writer_mu;
-                let api_req = effective_api_client(api);
-                scope.spawn(move || {
-                    if let Some(resp) = handle_rpc_with_children(&api_req, &line_owned, Some(&children))
-                        && let Ok(mut w) = writer_ref.lock()
-                    {
-                        let _ = writeln!(w, "{resp}");
-                        let _ = w.flush();
-                    }
-                });
-            } else {
-                let api_req = effective_api_client(api);
-                if let Some(resp) =
-                    handle_rpc_with_children(&api_req, trimmed, Some(&active_children))
-                {
-                    write_resp(&resp)?;
-                }
-            }
-        }
-        // Client closed stdin: cleanly terminate any active bench children so paid runs don't leak.
-        let remaining: Vec<u32> = active_children.lock().unwrap().drain().map(|(_, p)| p).collect();
-        for pid in remaining {
-            terminate_pid(pid);
-        }
+/// Run the MCP server on stdin and stdout until the client closes the connection.
+///
+/// The rest of the CLI is synchronous. This function starts a small tokio runtime only for
+/// `verdict mcp`, and the tools run the blocking API calls on the blocking thread pool.
+pub fn run_stdio(api: &ApiClient) -> io::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let children: ActiveChildren = Arc::default();
+    let server = VerdictServer::new(api.clone(), Arc::clone(&children), new_mcp_session());
+    let result = runtime.block_on(async move {
+        let (stdin, stdout) = rmcp::transport::stdio();
+        let transport =
+            AsyncRwTransport::new_server(stdin, stdout).with_max_line_length(MAX_RPC_LINE_BYTES);
+        let service = match server.serve(transport).await {
+            Ok(service) => service,
+            // The client closed the connection before the handshake: nothing to serve.
+            Err(rmcp::service::ServerInitializeError::ConnectionClosed(_)) => return Ok(()),
+            Err(e) => return Err(io::Error::other(e)),
+        };
+        service.waiting().await.map_err(io::Error::other)?;
         Ok(())
-    })
+    });
+    // The client closed the connection: stop every benchmark that still runs,
+    // so that paid runs do not continue without a client.
+    let remaining: Vec<u32> = children.lock().unwrap().drain().map(|(_, p)| p).collect();
+    for pid in remaining {
+        terminate_pid(pid);
+    }
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    result
 }
 
-pub fn handle_rpc(api: &ApiClient, line: &str) -> Option<Value> {
-    handle_rpc_with_children(api, line, None)
+/// The `verdict mcp` server: the skills, their files as resources, and the tools.
+#[derive(Clone)]
+struct VerdictServer {
+    api: ApiClient,
+    children: ActiveChildren,
+    /// The `Verdict-Mcp-Session` value of this process.
+    session: Arc<str>,
+    tool_router: Arc<ToolRouter<VerdictServer>>,
 }
 
-fn handle_rpc_with_children(
-    api: &ApiClient,
-    line: &str,
-    active_children: Option<&ActiveChildren>,
-) -> Option<Value> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": null,
-                "error": {"code": -32700, "message": format!("Parse error: {}", truncate_echo(&e.to_string(), 160))}
-            }));
+impl VerdictServer {
+    fn new(api: ApiClient, children: ActiveChildren, session: String) -> Self {
+        let mut tool_router = ToolRouter::new();
+        for tool in tool_definitions() {
+            tool_router.add_route(ToolRoute::new_dyn(tool, call_route));
+        }
+        Self {
+            api,
+            children,
+            session: session.into(),
+            tool_router: Arc::new(tool_router),
+        }
+    }
+}
+
+type ToolFuture<'a> = Pin<Box<dyn Future<Output = Result<CallToolResponse, McpError>> + Send + 'a>>;
+
+/// The route of every tool: `dispatch_tool` selects the tool by its name.
+fn call_route(ctx: ToolCallContext<'_, VerdictServer>) -> ToolFuture<'_> {
+    let name = ctx.name.to_string();
+    let request = ctx.request_context;
+    // The request metadata of the tool call: no arguments and no customer data.
+    let client = request.client_info();
+    let meta = McpMeta::new(
+        &ctx.service.session,
+        client.as_ref().map_or("", |c| c.name.as_str()),
+        client.as_ref().map_or("", |c| c.version.as_str()),
+        &name,
+    );
+    let api = ctx.service.api.clone();
+    let children = Arc::clone(&ctx.service.children);
+    let args = ctx.arguments.unwrap_or_default();
+    Box::pin(run_tool(api, meta, children, name, args, request))
+}
+
+/// Run one tool call on the blocking thread pool.
+///
+/// If the client cancels the request, the benchmark process of the request stops.
+async fn run_tool(
+    api: ApiClient,
+    meta: McpMeta,
+    children: ActiveChildren,
+    name: String,
+    args: JsonObject,
+    request: RequestContext<RoleServer>,
+) -> Result<CallToolResponse, McpError> {
+    let key = request.id.to_string();
+    let task = {
+        let children = Arc::clone(&children);
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || {
+            let api = effective_api_client(&api).with_mcp(meta);
+            dispatch_tool(&api, &name, &Value::Object(args), &key, Some(&children))
+        })
+    };
+    let outcome = tokio::select! {
+        joined = task => joined
+            .map_err(|_| McpError::internal_error("The tool stopped unexpectedly.", None))?,
+        () = request.ct.cancelled() => {
+            if let Some(pid) = children.lock().unwrap().remove(&key) {
+                terminate_pid(pid);
+            }
+            return Err(McpError::internal_error("The request was cancelled.", None));
         }
     };
+    match outcome {
+        Ok(val) => Ok(tool_ok(val).into()),
+        Err(ToolDispatchErr::ToolError(msg)) => Ok(tool_err(msg).into()),
+        Err(ToolDispatchErr::UnknownTool(name)) => Err(unknown_tool(&name)),
+    }
+}
 
-    let Some(obj) = req.as_object() else {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": {"code": -32600, "message": "Invalid Request: expected a JSON-RPC 2.0 object."}
-        }));
-    };
+fn unknown_tool(name: &str) -> McpError {
+    McpError::invalid_params(format!("unknown tool: {}", truncate_echo(name, 80)), None)
+}
 
-    // JSON-RPC 2.0: messages without `id` are notifications and MUST NEVER produce a response or unexpected side effect.
-    let id = obj.get("id").cloned()?;
-    if !(id.is_string() || id.is_number() || id.is_null()) {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": null,
-            "error": {"code": -32600, "message": "Invalid Request: `id` must be a string, number, or null."}
-        }));
+impl ServerHandler for VerdictServer {
+    fn get_info(&self) -> ServerConfig {
+        let capabilities = ServerCapabilities::builder()
+            .enable_tools()
+            .enable_resources()
+            .enable_skills_with_directory_read()
+            .build();
+        ServerConfig::new(capabilities)
+            .with_server_info(Implementation::new("verdict", env!("CARGO_PKG_VERSION")))
+            .with_instructions(SERVER_INSTRUCTIONS)
     }
 
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32600, "message": "Invalid Request: `jsonrpc` must be \"2.0\"."}
-        }));
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
     }
 
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {"code": -32600, "message": "Invalid Request: missing string `method`."}
-        }));
-    };
-    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if !self.tool_router.has_route(&request.name) {
+            return Err(unknown_tool(&request.name));
+        }
+        self.tool_router
+            .call(ToolCallContext::new(self, request, context))
+            .await
+    }
 
-    let out: Result<Value, (i32, String)> = match method {
-        "ping" => Ok(json!({})),
-        "initialize" | "server/discover" => {
-            let requested = params.get("protocolVersion").and_then(Value::as_str);
-            let negotiated = requested
-                .and_then(|v| {
-                    SUPPORTED_PROTOCOL_VERSIONS
-                        .iter()
-                        .copied()
-                        .find(|&sup| sup == v)
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CustomResult, McpError> {
+        Err(McpError::new(
+            ErrorCode::METHOD_NOT_FOUND,
+            format!("method not found: {}", truncate_echo(&request.method, 80)),
+            None,
+        ))
+    }
+
+    // --- MCP Resources (serving `skill://` files) ---
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, McpError> {
+        let mut resources = Vec::new();
+        for s in SKILLS {
+            for f in s.files {
+                let description = if f.path == "SKILL.md" {
+                    s.frontmatter("description").to_string()
+                } else {
+                    format!("Reference file of the {} skill.", s.name)
+                };
+                resources.push(
+                    Resource::new(s.file_uri(f), format!("{}/{}", s.name, f.path))
+                        .with_description(description)
+                        .with_mime_type("text/markdown"),
+                );
+            }
+        }
+        Ok(ListResourcesResult::with_all_items(resources))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, McpError> {
+        match skill_file_by_uri(&request.uri) {
+            Some((s, f)) => Ok(ReadResourceResult::new(vec![
+                ResourceContents::text(f.text, s.file_uri(f)).with_mime_type("text/markdown"),
+            ])
+            .into()),
+            None => Err(McpError::invalid_params(
+                format!("unknown resource uri: {}", truncate_echo(&request.uri, 120)),
+                None,
+            )),
+        }
+    }
+
+    /// A directory is a skill (`skill://<name>`) or a folder in it
+    /// (`skill://<name>/references`). The reply lists every file below it.
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceDirectoryResult, McpError> {
+        let uri = request.uri.trim_end_matches('/');
+        let found = SKILLS.iter().find_map(|s| {
+            let dir = s.dir_uri();
+            let sub = uri.strip_prefix(dir.as_str())?;
+            if !(sub.is_empty() || sub.starts_with('/')) {
+                return None;
+            }
+            let prefix = sub.trim_start_matches('/');
+            let entries: Vec<Resource> = s
+                .files
+                .iter()
+                .filter_map(|f| {
+                    let name = if prefix.is_empty() {
+                        f.path
+                    } else {
+                        f.path.strip_prefix(prefix)?.strip_prefix('/')?
+                    };
+                    Some(
+                        Resource::new(s.file_uri(f), name)
+                            .with_mime_type("text/markdown")
+                            .with_size(f.text.len() as u64),
+                    )
                 })
-                .unwrap_or(SUPPORTED_PROTOCOL_VERSION);
-            Ok(json!({
-                "protocolVersion": negotiated,
-                "capabilities": server_capabilities_json(),
-                "serverInfo": {"name": "verdict", "version": env!("CARGO_PKG_VERSION")},
-                "instructions": format!(
-                    "Use `{SKILL_MD_URI}` for the bare-metal A/B benchmarking workflow. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Additional usage is read-only for agents: when the credits are used, ask the human to run `verdict plan usage on` or to change it in the dashboard at https://verdict.build/dashboard."
-                )
-            }))
+                .collect();
+            (!entries.is_empty()).then_some(entries)
+        });
+        match found {
+            Some(entries) => Ok(ListResourcesResult::with_all_items(entries)),
+            None => Err(McpError::invalid_params(
+                format!("unknown directory uri: {}", truncate_echo(uri, 120)),
+                None,
+            )),
         }
-        // --- SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) ---
-        "skills/list" => Ok(json!({
-            "resultType": "complete",
-            "skills": [skill_entry_json()],
-            "ttlMs": SKILL_TTL_MS,
-            "cacheScope": "public"
-        })),
-        "skills/get" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri == SKILL_MD_URI || uri == SKILL_DIR_URI {
-                Ok(json!({
-                    "resultType": "complete",
-                    "skill": skill_entry_json(),
-                    "ttlMs": SKILL_TTL_MS,
-                    "cacheScope": "public"
-                }))
-            } else {
-                Err((
-                    -32602,
-                    format!("unknown skill uri: {}", truncate_echo(uri, 120)),
-                ))
-            }
-        }
-        // --- MCP Resources (serving `skill://` files) ---
-        "resources/list" => Ok(json!({
-            "resources": [
-                {
-                    "uri": SKILL_MD_URI,
-                    "name": SKILL_NAME,
-                    "description": SKILL_DESCRIPTION,
-                    "mimeType": "text/markdown"
-                }
-            ]
-        })),
-        "resources/read" => {
-            let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-            if uri == SKILL_MD_URI {
-                Ok(json!({
-                    "contents": [
-                        {
-                            "uri": SKILL_MD_URI,
-                            "mimeType": "text/markdown",
-                            "text": SKILL_MD_BYTES
-                        }
-                    ]
-                }))
-            } else {
-                Err((
-                    -32602,
-                    format!("unknown resource uri: {}", truncate_echo(uri, 120)),
-                ))
-            }
-        }
-        "resources/directory/read" => {
-            let uri = params
-                .get("uri")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim_end_matches('/');
-            if uri == SKILL_DIR_URI {
-                Ok(json!({
-                    "entries": [
-                        {
-                            "uri": SKILL_MD_URI,
-                            "name": "SKILL.md",
-                            "mimeType": "text/markdown",
-                            "size": SKILL_MD_BYTES.len()
-                        }
-                    ]
-                }))
-            } else {
-                Err((
-                    -32602,
-                    format!("unknown directory uri: {}", truncate_echo(uri, 120)),
-                ))
-            }
-        }
-        // --- MCP Tools ---
-        "tools/list" => Ok(json!({
-            "tools": [
-                {
-                    "name": "verdict_bench",
-                    "title": "Run Bare-Metal Benchmark",
-                    "description": "Run a bare-metal A/B benchmark comparing a baseline target against one or more candidate targets (git refs, `.`, or worktrees) and return the structured comparison.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "repo_path": {"type": "string", "description": "Absolute path to the git repository to benchmark."},
-                            "base": {"type": "string", "description": "Baseline target (git ref/commit, `.`, or worktree path)."},
-                            "candidates": {
-                                "type": "array",
-                                "items": {"type": "string"},
-                                "minItems": 1,
-                                "description": "One or more candidate targets to compare against `base`."
-                            },
-                            "build": {"type": "string", "description": "Optional build command override (runs once per target, not timed)."},
-                            "bench": {"type": "string", "description": "Optional benchmark command override (fixed-work command)."},
-                            "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
-                            "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
-                            "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
-                            "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
-                            "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings)."},
-                            "reuse_baseline": {"type": "boolean", "description": "Reuse cached baseline timings for the same commit and hardware."},
-                            "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
-                            "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
-                            "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
-                            "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
-                            "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
-                            "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
-                            "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
-                        },
-                        "additionalProperties": false,
-                        "required": ["repo_path", "base", "candidates"]
-                    }
-                },
-                {
-                    "name": "verdict_runs",
-                    "title": "List Recent Runs",
-                    "description": "List recent benchmark runs, their status, targets, cost, and report URLs.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of recent runs to return (default 20)."}
-                        }
-                    }
-                },
-                {
-                    "name": "verdict_results",
-                    "title": "Read Benchmark Result",
-                    "description": "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, and optional profiling) for a completed run.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."}
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "verdict_status",
-                    "title": "Check Run Status",
-                    "description": "Inspect live status, queue position, cost, and (when completed) the benchmark verdict for a run.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."}
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "verdict_logs",
-                    "title": "Read Run Logs",
-                    "description": "Fetch raw build and benchmark logs (or phase events) for a run.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                            "after": {"type": "integer", "minimum": 0, "description": "Optional event cursor when streaming phase events."},
-                            "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 262144, "description": "Maximum log bytes to return from the tail (default 32768)."}
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "verdict_cancel",
-                    "title": "Cancel Benchmark Run",
-                    "description": "Cancel a queued or running benchmark immediately.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {"type": "string", "description": "Run identifier to cancel."}
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "verdict_share",
-                    "title": "Create Public Share Link",
-                    "description": "Create an independently revocable public share link and SVG summary card for a completed run.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "run_id": {"type": "string", "description": "Completed run identifier."},
-                            "include": {
-                                "type": "string",
-                                "enum": ["none", "runtime", "runtime,symbols"],
-                                "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, or `runtime,symbols`."
-                            },
-                            "label": {"type": "string", "description": "Optional label for this share link."},
-                            "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the public share page and card."}
-                        },
-                        "required": ["run_id"]
-                    }
-                },
-                {
-                    "name": "verdict_share_revoke",
-                    "title": "Revoke Public Share Link",
-                    "description": "Immediately revoke an existing public share link token.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "token": {"type": "string", "description": "Share link token (e.g. `s_...`)."}
-                        },
-                        "required": ["token"]
-                    }
-                },
-                {
-                    "name": "verdict_balance",
-                    "title": "Check Compute Balance",
-                    "description": "Inspect the available Verdict credits in USD and core-minutes, the plan, the credit buckets (`free_monthly`, `plan_monthly`, `granted`) and the additional usage state. Additional usage is read-only for agents: only the human changes it.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                },
-                {
-                    "name": "verdict_plans",
-                    "title": "List Plans & Limits",
-                    "description": "List all Verdict plans, limits, compute rates, and the user's current plan.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                },
-                {
-                    "name": "verdict_subscription",
-                    "title": "Check Subscription Status",
-                    "description": "Inspect the user's active plan and subscription renewal or cancellation state.",
-                    "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                },
-                {
-                    "name": "verdict_checkout",
-                    "title": "Create Checkout Link",
-                    "description": "Generate a checkout URL for the human to subscribe or switch to the `pro` or `max` plan.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "plan": {"type": "string", "enum": ["pro", "max"], "description": "Target plan."}
-                        },
-                        "required": ["plan"]
-                    }
-                },
-                {
-                    "name": "verdict_subscription_cancel",
-                    "title": "Cancel Subscription",
-                    "description": "Schedule cancellation of the user's active monthly subscription at the end of the billing period.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                },
-                {
-                    "name": "verdict_subscription_resume",
-                    "title": "Resume Subscription",
-                    "description": "Re-enable a monthly subscription previously scheduled to cancel.",
-                    "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
-                    "inputSchema": {"type": "object", "properties": {}}
-                }
-            ]
-        })),
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params
-                .get("arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
-            if !args.is_object() {
-                return Some(json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": tool_err("Tool `arguments` must be a JSON object.")
-                }));
-            }
-            let req_key = id.to_string();
-            match dispatch_tool(api, name, &args, &req_key, active_children) {
-                Ok(val) => Ok(tool_ok(val)),
-                Err(ToolDispatchErr::UnknownTool(n)) => {
-                    Err((-32602, format!("unknown tool: {}", truncate_echo(&n, 80))))
-                }
-                Err(ToolDispatchErr::ToolError(msg)) => Ok(tool_err(msg)),
-            }
-        }
-        _ => Err((
-            -32601,
-            format!("method not found: {}", truncate_echo(method, 80)),
-        )),
-    };
+    }
 
-    Some(match out {
-        Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => {
-            json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+    // --- SEP-2640 Skills Extension (`io.modelcontextprotocol/skills`) ---
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListSkillsResult, McpError> {
+        Ok(
+            ListSkillsResult::with_all_items(SKILLS.iter().map(skill_entry).collect())
+                .with_ttl_ms(SKILL_TTL_MS)
+                .with_cache_scope(CacheScope::Public),
+        )
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetSkillResult, McpError> {
+        match skill_by_uri(&request.uri) {
+            Some(s) => Ok(GetSkillResult::new(skill_entry(s))
+                .with_ttl_ms(SKILL_TTL_MS)
+                .with_cache_scope(CacheScope::Public)),
+            None => Err(McpError::invalid_params(
+                format!("unknown skill uri: {}", truncate_echo(&request.uri, 120)),
+                None,
+            )),
         }
-    })
+    }
+}
+
+/// Behavior hints of a tool: read-only, destructive, idempotent, open world.
+type Hints = [bool; 4];
+const READ_ONLY: Hints = [true, false, true, false];
+
+fn tool_def(
+    name: &'static str,
+    title: &str,
+    description: &'static str,
+    hints: Hints,
+    input_schema: Value,
+) -> Tool {
+    let Value::Object(schema) = input_schema else {
+        unreachable!("a tool input schema is a JSON object")
+    };
+    let [read_only, destructive, idempotent, open_world] = hints;
+    Tool::new(name, description, Arc::new(schema))
+        .with_title(title)
+        .with_annotations(ToolAnnotations::from_raw(
+            None,
+            Some(read_only),
+            Some(destructive),
+            Some(idempotent),
+            Some(open_world),
+        ))
+}
+
+/// The tools, with the same names, descriptions and input schemas as before the move to rmcp.
+fn tool_definitions() -> Vec<Tool> {
+    let run_id = |description: &str| {
+        json!({
+            "type": "object",
+            "properties": {
+                "run_id": {"type": "string", "description": description}
+            },
+            "required": ["run_id"]
+        })
+    };
+    let no_args = || json!({"type": "object", "properties": {}});
+    vec![
+        tool_def(
+            "verdict_bench",
+            "Run Bare-Metal Benchmark",
+            "Run a bare-metal A/B benchmark comparing a baseline target against one or more candidate targets (git refs, `.`, or worktrees) and return the structured comparison.",
+            [false, false, false, true],
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo_path": {"type": "string", "description": "Absolute path to the git repository to benchmark."},
+                    "base": {"type": "string", "description": "Baseline target (git ref/commit, `.`, or worktree path)."},
+                    "candidates": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "description": "One or more candidate targets to compare against `base`."
+                    },
+                    "build": {"type": "string", "description": "Optional build command override (runs once per target, not timed)."},
+                    "bench": {"type": "string", "description": "Optional benchmark command override (fixed-work command)."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
+                    "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
+                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
+                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
+                    "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings)."},
+                    "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
+                    "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
+                    "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
+                    "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
+                    "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
+                    "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
+                    "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
+                },
+                "additionalProperties": false,
+                "required": ["repo_path", "base", "candidates"]
+            }),
+        ),
+        tool_def(
+            "verdict_runs",
+            "List Recent Runs",
+            "List recent benchmark runs, their status, targets, cost, and report URLs.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of recent runs to return (default 20)."}
+                }
+            }),
+        ),
+        tool_def(
+            "verdict_results",
+            "Read Benchmark Result",
+            "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, and optional profiling) for a completed run.",
+            READ_ONLY,
+            run_id("Run identifier (e.g. `run_9f0d39a5c5`)."),
+        ),
+        tool_def(
+            "verdict_status",
+            "Check Run Status",
+            "Inspect live status, queue position, cost, and (when completed) the benchmark verdict for a run.",
+            READ_ONLY,
+            run_id("Run identifier (e.g. `run_9f0d39a5c5`)."),
+        ),
+        tool_def(
+            "verdict_logs",
+            "Read Run Logs",
+            "Fetch raw build and benchmark logs (or phase events) for a run.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
+                    "after": {"type": "integer", "minimum": 0, "description": "Optional event cursor when streaming phase events."},
+                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 262144, "description": "Maximum log bytes to return from the tail (default 32768)."}
+                },
+                "required": ["run_id"]
+            }),
+        ),
+        tool_def(
+            "verdict_cancel",
+            "Cancel Benchmark Run",
+            "Cancel a queued or running benchmark immediately.",
+            [false, true, true, false],
+            run_id("Run identifier to cancel."),
+        ),
+        tool_def(
+            "verdict_share",
+            "Create Public Share Link",
+            "Create an independently revocable public share link and SVG summary card for a completed run.",
+            [false, false, false, true],
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Completed run identifier."},
+                    "include": {
+                        "type": "string",
+                        "enum": ["none", "runtime", "runtime,symbols"],
+                        "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, or `runtime,symbols`."
+                    },
+                    "label": {"type": "string", "description": "Optional label for this share link."},
+                    "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the public share page and card."}
+                },
+                "required": ["run_id"]
+            }),
+        ),
+        tool_def(
+            "verdict_share_revoke",
+            "Revoke Public Share Link",
+            "Immediately revoke an existing public share link token.",
+            [false, true, true, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "token": {"type": "string", "description": "Share link token (e.g. `s_...`)."}
+                },
+                "required": ["token"]
+            }),
+        ),
+        tool_def(
+            "verdict_balance",
+            "Check Compute Balance",
+            "Inspect the available Verdict credits in USD and core-minutes, the plan, the credit buckets (`free_monthly`, `plan_monthly`, `granted`) and the additional usage state. Additional usage is read-only for agents: only the human changes it.",
+            READ_ONLY,
+            no_args(),
+        ),
+        tool_def(
+            "verdict_plans",
+            "List Plans & Limits",
+            "List all Verdict plans, limits, compute rates, and the user's current plan.",
+            READ_ONLY,
+            no_args(),
+        ),
+        tool_def(
+            "verdict_subscription",
+            "Check Subscription Status",
+            "Inspect the user's active plan and subscription renewal or cancellation state.",
+            READ_ONLY,
+            no_args(),
+        ),
+        tool_def(
+            "verdict_checkout",
+            "Create Checkout Link",
+            "Create a link for the human to subscribe to the `pro` or `max` plan in the browser. With a subscription, the link opens the billing page, where the human changes the plan. This tool never changes billing.",
+            [false, false, false, true],
+            json!({
+                "type": "object",
+                "properties": {
+                    "plan": {"type": "string", "enum": ["pro", "max"], "description": "Target plan."}
+                },
+                "required": ["plan"]
+            }),
+        ),
+    ]
 }
 
 enum ToolDispatchErr {
@@ -923,7 +999,6 @@ fn dispatch_tool(
                 "max_usd",
                 "profile",
                 "local",
-                "reuse_baseline",
                 "no_logs",
                 "log_retention",
                 "timeout",
@@ -1050,16 +1125,6 @@ fn dispatch_tool(
             if !wait_for_done && !is_local {
                 cmd.arg("--detach");
             }
-            if let Some(v) = args.get("reuse_baseline") {
-                let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError(
-                        "`reuse_baseline` must be a boolean.".into(),
-                    ));
-                };
-                if b {
-                    cmd.arg("--reuse-baseline");
-                }
-            }
             if let Some(v) = args.get("no_logs") {
                 let Some(b) = v.as_bool() else {
                     return Err(ToolDispatchErr::ToolError("`no_logs` must be a boolean.".into()));
@@ -1137,6 +1202,7 @@ fn dispatch_tool(
             if let Some(ref tok) = api.bearer_token {
                 cmd.env("VERDICT_TOKEN", tok);
             }
+            cmd.envs(api.mcp_child_env());
             cmd.stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
@@ -1317,12 +1383,6 @@ fn dispatch_tool(
             }
             Ok(out)
         }
-        "verdict_subscription_cancel" => api
-            .post_json("/v1/billing/subscription/cancel", &json!({}))
-            .map_err(ToolDispatchErr::ToolError),
-        "verdict_subscription_resume" => api
-            .post_json("/v1/billing/subscription/resume", &json!({}))
-            .map_err(ToolDispatchErr::ToolError),
         "verdict_status" => {
             let id = run_id_arg()?;
             let job: Value = api

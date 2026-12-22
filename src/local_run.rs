@@ -648,7 +648,6 @@ where
             "base_samples_ms": base_ms,
             "head_samples_ms": cand_ms,
             "verdict_label": verdict_label,
-            "baseline_reused": false,
             "completed_rounds": pairs as u32,
             "total_rounds": pairs as u32,
             "partial_reason": Value::Null

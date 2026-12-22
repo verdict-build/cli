@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::ApiClient;
 use verdict_cli::bundle::{create_clean_bundle_targets, parse_diff_target};
 use verdict_cli::config::{
@@ -88,9 +89,6 @@ enum Cmd {
         /// Hard total spend ceiling in USD for this benchmark command (e.g. `0.25`; split across candidates).
         #[arg(long)]
         max_usd: Option<f64>,
-        /// Reuse cached baseline timings for the same commit & hardware instead of re-running baseline.
-        #[arg(long)]
-        reuse_baseline: bool,
         /// Create a share link (optionally include profiling: `none`, `runtime`, `runtime,symbols`).
         #[arg(long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
@@ -219,7 +217,7 @@ enum Cmd {
         #[arg(long)]
         markdown: bool,
     },
-    /// Manage your plan, subscription and additional usage.
+    /// Show your plan and additional usage. Billing changes happen in the browser.
     Plan {
         #[command(subcommand)]
         action: Option<PlanCmd>,
@@ -238,6 +236,9 @@ enum Cmd {
     Mcp,
     /// Write a GitHub Actions PR benchmark workflow (`<repo-root>/.github/workflows/verdict.yml`).
     InitCi {
+        /// Optional spending cap in USD for each pull request run (no cap by default).
+        #[arg(long, value_name = "USD")]
+        max_usd: Option<f64>,
         /// Overwrite an existing workflow file if one is already present.
         #[arg(long)]
         force: bool,
@@ -305,7 +306,7 @@ enum ConfigCmd {
 enum PlanCmd {
     /// Show your current plan and subscription status.
     Status,
-    /// Subscribe or switch to a paid plan (`pro` or `max`).
+    /// Open the checkout for a paid plan (`pro` or `max`) in your browser.
     #[command(visible_alias = "upgrade", visible_alias = "switch")]
     Subscribe {
         /// Target plan (`pro` or `max`).
@@ -314,39 +315,14 @@ enum PlanCmd {
         #[arg(long)]
         no_browser: bool,
     },
-    /// Schedule cancellation of your monthly subscription at the end of the current period.
-    Cancel,
-    /// Re-enable a subscription that was scheduled to cancel.
-    #[command(visible_alias = "resume")]
-    Enable,
-    /// Show or change additional usage (Pro and Max plans).
-    #[command(
-        after_help = "Examples:\n  verdict plan usage                  Show the additional usage state\n  verdict plan usage on --limit 20    Turn on additional usage with a $20 limit\n  verdict plan usage on --auto        Continue automatically when a block is full\n  verdict plan usage off              Turn off additional usage\n  verdict plan usage pay              Send a failed payment again"
-    )]
-    Usage {
-        #[command(subcommand)]
-        action: Option<UsageCmd>,
-    },
-}
-
-#[derive(Subcommand)]
-enum UsageCmd {
-    /// Turn on additional usage. This opens a new block after a full block is paid.
-    On {
-        /// Limit in whole USD. The limit is the size of one block.
-        #[arg(long, value_name = "USD", value_parser = clap::value_parser!(u64).range(1..))]
-        limit: Option<u64>,
-        /// When a block is full, charge your card and open a new block. Runs do not stop.
-        #[arg(long, conflicts_with = "no_auto")]
-        auto: bool,
-        /// When a block is full, stop the runs.
+    /// Show additional usage (Pro and Max plans) and the link to change it.
+    Usage,
+    /// Open the billing page in your browser to change your plan, subscription or additional usage.
+    Manage {
+        /// Print the billing page URL without automatically opening your browser.
         #[arg(long)]
-        no_auto: bool,
+        no_browser: bool,
     },
-    /// Turn off additional usage. The usage of the open block goes on the next renewal payment.
-    Off,
-    /// Send a failed additional usage payment again.
-    Pay,
 }
 
 #[derive(Subcommand)]
@@ -368,7 +344,7 @@ enum TokensCmd {
 
 #[derive(Subcommand)]
 enum SkillCmd {
-    /// Install `verdict-benchmark/SKILL.md` for Claude Code and Agent Skills clients.
+    /// Install the `verdict-benchmark` and `verdict-benchmark-quality` skills for Claude Code and Agent Skills clients.
     Install {
         /// Install into the current repository root (`.agents/skills/` and `.claude/skills/`) instead of `~`.
         #[arg(long)]
@@ -376,12 +352,19 @@ enum SkillCmd {
         /// Target client directories: `all` (default), `agents` (`.agents/skills`), or `claude` (`.claude/skills`).
         #[arg(long, default_value = "all")]
         target: String,
-        /// Overwrite an existing locally modified `SKILL.md`.
+        /// Overwrite skill files that have local modifications.
         #[arg(long)]
         force: bool,
     },
-    /// Print the embedded `SKILL.md` to stdout.
-    Print,
+    /// Print an embedded skill file to stdout.
+    Print {
+        /// Skill name: `verdict-benchmark` (default) or `verdict-benchmark-quality`.
+        #[arg(default_value = "verdict-benchmark")]
+        name: String,
+        /// File inside the skill, such as `references/go.md` (default `SKILL.md`).
+        #[arg(default_value = "SKILL.md")]
+        file: String,
+    },
 }
 
 fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
@@ -548,14 +531,14 @@ impl AdditionalUsage {
                 fmt_usd(self.accrued_microusd),
                 fmt_whole_usd(self.limit_usd)
             ),
-            "off" => "Off (`verdict plan usage on` turns it on)".into(),
+            "off" => "Off (turn it on in the browser: `verdict plan manage`)".into(),
             "limit_reached" => "On · the block is full · the payment is in progress".into(),
             "payment_pending" => format!(
                 "Runs are stopped · payment of {} in progress",
                 fmt_usd(self.pending_microusd)
             ),
             "payment_failed" => format!(
-                "Payment of {} failed (`verdict plan usage pay`)",
+                "Payment of {} failed (pay in the browser: `verdict plan manage`)",
                 fmt_usd(self.failed_microusd)
             ),
             _ if self.max_limit_usd == 0 => "Not available for this account".into(),
@@ -567,38 +550,29 @@ impl AdditionalUsage {
     fn next_action(&self) -> String {
         match self.state.as_str() {
             "payment_failed" => format!(
-                "Update your payment method. Then run `verdict plan usage pay` to pay {}.",
+                "Update your payment method and pay {} on the billing page. Run `verdict plan manage` to open it.",
                 fmt_usd(self.failed_microusd)
             ),
-            "on" => "No action is necessary. Run `verdict plan usage off` to turn off additional usage."
+            "on" => "No action is necessary. To change or turn off additional usage, run `verdict plan manage`."
                 .into(),
             "limit_reached" => "The payment is in progress. Try again in a minute.".into(),
             "payment_pending" => {
-                "Wait for the payment. Then run `verdict plan usage on` to open a new block.".into()
+                "Wait for the payment. Then turn additional usage on again on the billing page (`verdict plan manage`).".into()
             }
             "off" if self.limit_usd == 0 => format!(
-                "Run `verdict plan usage on --limit <usd>` to turn on additional usage. The largest limit is {}.",
+                "Turn on additional usage on the billing page (`verdict plan manage`). The largest limit is {}.",
                 fmt_whole_usd(self.max_limit_usd)
             ),
             "off" if self.period_blocks > 0 && self.accrued_microusd == 0 => {
-                "Run `verdict plan usage on` to open a new block.".into()
+                "Open a new block on the billing page (`verdict plan manage`).".into()
             }
-            "off" => "Run `verdict plan usage on` to turn on additional usage.".into(),
+            "off" => "Turn on additional usage on the billing page (`verdict plan manage`).".into(),
             _ if self.max_limit_usd == 0 => {
                 "Additional usage is not available for this account. Contact support.".into()
             }
-            _ => "Additional usage needs a Pro or Max plan. Run `verdict plan subscribe pro` to subscribe. If your plan is set to cancel, run `verdict plan enable`."
+            _ => "Additional usage needs a Pro or Max plan. Run `verdict plan subscribe pro` to subscribe. If your plan is set to cancel, resume it on the billing page (`verdict plan manage`)."
                 .into(),
         }
-    }
-
-    /// The text of the "Continue automatically" option, with the two amounts of the account.
-    fn auto_continue_text(&self) -> String {
-        let block = fmt_whole_usd(self.limit_usd);
-        let total = fmt_whole_usd(self.limit_usd.saturating_mul(self.max_auto_blocks));
-        format!(
-            "When additional usage reaches {block}, we charge your card and start a new {block} block. Your runs do not stop. We charge up to {total} in one billing period. You can turn this off at any time."
-        )
     }
 }
 
@@ -643,7 +617,7 @@ fn print_additional_usage(u: &AdditionalUsage) {
             fmt_whole_usd(u.limit_usd.saturating_mul(u.max_auto_blocks))
         )
     } else if u.auto_continue_available {
-        "Off (`verdict plan usage on --auto` turns it on)".to_string()
+        "Off (turn it on in the browser: `verdict plan manage`)".to_string()
     } else {
         "Off (available after your first renewal payment)".to_string()
     };
@@ -706,7 +680,7 @@ fn print_credit_rows(bal: &Value, width: usize) {
 fn no_funds_hint(bal: &Value) -> String {
     let usage = AdditionalUsage::from_json(&bal["additional_usage"]);
     if usage.failed_microusd > 0 {
-        return "A payment for additional usage failed. Update your payment method, then run `verdict plan usage pay`.".into();
+        return "A payment for additional usage failed. Update your payment method and pay on the billing page (`verdict plan manage`).".into();
     }
     if !is_paid_plan(bal["plan"].as_str().unwrap_or("free")) {
         let when = match bal["monthly_free_expires_at"].as_i64() {
@@ -718,12 +692,12 @@ fn no_funds_hint(bal: &Value) -> String {
         );
     }
     match usage.state.as_str() {
-        "payment_pending" => "You reached your additional usage limit. The payment is in progress. Then run `verdict plan usage on` to continue.".into(),
+        "payment_pending" => "You reached your additional usage limit. The payment is in progress. Then turn additional usage on again on the billing page (`verdict plan manage`).".into(),
         "limit_reached" => "You reached your additional usage limit. The payment for the last block is in progress. Try again in a minute.".into(),
-        _ if usage.available && usage.limit_usd > 0 => "You used the credits of this billing period. Additional usage is off. Run `verdict plan usage on` to continue.".into(),
+        _ if usage.available && usage.limit_usd > 0 => "You used the credits of this billing period. Additional usage is off. Turn it on on the billing page to continue (`verdict plan manage`).".into(),
         _ if usage.available => format!(
-            "You used the credits of this billing period. Run `verdict plan usage on --limit {}` to turn on additional usage, or wait for the renewal.",
-            usage.max_limit_usd
+            "You used the credits of this billing period. Turn on additional usage (limit up to {}) on the billing page (`verdict plan manage`), or wait for the renewal.",
+            fmt_whole_usd(usage.max_limit_usd)
         ),
         _ => "You used the credits of this billing period. New credits come with the renewal.".into(),
     }
@@ -830,7 +804,7 @@ fn friendly_stop_reason(raw: &str) -> String {
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "The run reached the 5-minute limit of the Free plan (`verdict plan subscribe pro` removes this limit)"
+            "The run reached the run-duration limit of your plan (`verdict plans` shows the limits of each plan)"
                 .into()
         }
         "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
@@ -1400,11 +1374,17 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             for root in skill_roots {
                 for rel in [".agents/skills", ".claude/skills"] {
-                    let p = root.join(rel).join(mcp::SKILL_NAME).join("SKILL.md");
-                    if let Ok(existing) = fs::read_to_string(&p)
-                        && existing != mcp::SKILL_MD_BYTES
-                    {
-                        stale_skills.push(p.display().to_string());
+                    for skill in mcp::SKILLS {
+                        let dir = root.join(rel).join(skill.name);
+                        if !dir.join("SKILL.md").exists() {
+                            continue;
+                        }
+                        for file in skill.files {
+                            let p = dir.join(file.path);
+                            if fs::read_to_string(&p).ok().as_deref() != Some(file.text) {
+                                stale_skills.push(p.display().to_string());
+                            }
+                        }
                     }
                 }
             }
@@ -1600,7 +1580,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 print_credit_rows(&bal, 19);
                 if plan == "Free" {
                     println!(
-                        "\nThe Free plan permits 1 core, 1 candidate and 5 minutes for each run. Run `verdict plan subscribe pro` for more."
+                        "\nThe Free plan limits the cores, candidates and duration of each run. Run `verdict plans` to compare the plans."
                     );
                 }
             }
@@ -1742,7 +1722,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         "{:<19}{}",
                         "Subscription",
                         if cancel_end {
-                            "canceling at period end (`verdict plan enable` to keep)"
+                            "canceling at period end (`verdict plan manage` to keep it)"
                         } else {
                             status
                         }
@@ -1775,7 +1755,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let desc = out["description"].as_str().unwrap_or(plan);
                     let note = out["note"].as_str().unwrap_or("");
                     println!("{desc}");
-                    println!("Checkout URL: {url}");
+                    println!("Link: {url}");
                     if !note.is_empty() {
                         println!("{note}");
                     }
@@ -1784,137 +1764,41 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     Ok(())
                 }
-                Some(PlanCmd::Usage { action }) => {
-                    const PATH: &str = "/v1/billing/additional-usage";
-                    match action {
-                        None => {
-                            let out: Value = api.get_json(PATH)?;
-                            if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                            } else {
-                                print_additional_usage(&AdditionalUsage::from_json(&out));
-                            }
-                        }
-                        Some(UsageCmd::On {
-                            limit,
-                            auto,
-                            no_auto,
-                        }) => {
-                            let mut body = json!({"enabled": true});
-                            if let Some(usd) = limit {
-                                body["limit_usd"] = json!(usd);
-                            }
-                            if *auto || *no_auto {
-                                body["auto_continue"] = json!(*auto);
-                            }
-                            let out: Value = api.post_json(PATH, &body).map_err(|e| {
-                                if limit.is_none() && e.starts_with("Set a limit") {
-                                    format!("{e} Run `verdict plan usage on --limit <usd>`.")
-                                } else {
-                                    e
-                                }
-                            })?;
-                            if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                                return Ok(());
-                            }
-                            let usage = AdditionalUsage::from_json(&out);
-                            if usage.state == "on" {
-                                println!(
-                                    "Additional usage is on. The limit is {} for each block.",
-                                    fmt_whole_usd(usage.limit_usd)
-                                );
-                                println!(
-                                    "Runs use your plan credits first. Then usage adds to the open block."
-                                );
-                            } else {
-                                println!("Additional usage: {}", usage.state_words());
-                                println!("{}", usage.next_action());
-                            }
-                            if *auto && usage.auto_continue {
-                                println!(
-                                    "Continue automatically is on. {}",
-                                    usage.auto_continue_text()
-                                );
-                            } else if *no_auto {
-                                println!(
-                                    "Continue automatically is off. Runs stop when a block is full."
-                                );
-                            }
-                        }
-                        Some(UsageCmd::Off) => {
-                            let out: Value = api.post_json(PATH, &json!({"enabled": false}))?;
-                            if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                                return Ok(());
-                            }
-                            let usage = AdditionalUsage::from_json(&out);
-                            println!("Additional usage is off. Runs stop when your plan credits are used.");
-                            if usage.accrued_microusd > 0 {
-                                println!(
-                                    "The usage of the open block ({}) goes on your next renewal payment.",
-                                    fmt_usd(usage.accrued_microusd)
-                                );
-                            }
-                            if usage.pending_microusd > 0 {
-                                println!(
-                                    "A payment of {} is in progress.",
-                                    fmt_usd(usage.pending_microusd)
-                                );
-                            }
-                            if usage.failed_microusd > 0 {
-                                println!("{}", usage.next_action());
-                            }
-                        }
-                        Some(UsageCmd::Pay) => {
-                            let out: Value =
-                                api.post_json(&format!("{PATH}/pay"), &json!({}))?;
-                            if cli.json {
-                                println!("{}", serde_json::to_string_pretty(&out).unwrap());
-                                return Ok(());
-                            }
-                            let usage = AdditionalUsage::from_json(&out);
-                            if usage.pending_microusd > 0 {
-                                println!(
-                                    "The payment of {} is in progress.",
-                                    fmt_usd(usage.pending_microusd)
-                                );
-                            } else {
-                                println!("The payment is complete.");
-                            }
-                            println!("{}", usage.next_action());
+                Some(PlanCmd::Usage) => {
+                    let out: Value = api.get_json("/v1/billing/additional-usage")?;
+                    if cli.json {
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        print_additional_usage(&AdditionalUsage::from_json(&out));
+                        // The billing page exists only while paid plans are open.
+                        let features: Option<Value> = api.get_json("/v1/features").ok();
+                        if features.as_ref().and_then(|f| f["billing"].as_bool()) != Some(false) {
+                            println!("\nBilling page: {BILLING_PAGE_URL}");
                         }
                     }
                     Ok(())
                 }
-                Some(PlanCmd::Cancel) => {
-                    let sub: Value = api.post_json("/v1/billing/subscription/cancel", &json!({}))?;
+                Some(PlanCmd::Manage { no_browser }) => {
+                    // The server says if paid plans are open. When it cannot say (an older
+                    // server or a network error), show the billing page as before.
+                    let features: Option<Value> = api.get_json("/v1/features").ok();
+                    if features.as_ref().and_then(|f| f["billing"].as_bool()) == Some(false) {
+                        return Err(verdict_cli::PAID_PLANS_CLOSED.into());
+                    }
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&sub).unwrap());
-                    } else {
                         println!(
-                            "Subscription scheduled to cancel at end of billing period. Remaining credits stay usable until then."
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"url": BILLING_PAGE_URL}))
+                                .unwrap()
                         );
-                        let pending_u = sub["additional_usage"]["pending_microusd"]
-                            .as_i64()
-                            .unwrap_or(0);
-                        if pending_u > 0 {
-                            println!(
-                                "Additional usage is off. We charge your card for the open block ({}) now.",
-                                fmt_usd(pending_u)
-                            );
-                        }
-                        println!("Changed your mind? Run `verdict plan enable`.");
+                        return Ok(());
                     }
-                    Ok(())
-                }
-                Some(PlanCmd::Enable) => {
-                    let sub: Value = api.post_json("/v1/billing/subscription/resume", &json!({}))?;
-                    if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&sub).unwrap());
-                    } else {
-                        let plan = title_plan(sub["plan"].as_str().unwrap_or("pro"));
-                        println!("Subscription re-enabled ({plan} · active).");
+                    println!(
+                        "Change your plan, payment method and additional usage on the billing page:"
+                    );
+                    println!("{BILLING_PAGE_URL}");
+                    if !no_browser && io::stdin().is_terminal() {
+                        try_open_browser(BILLING_PAGE_URL);
                     }
                     Ok(())
                 }
@@ -1930,7 +1814,6 @@ fn run(cli: Cli) -> Result<(), String> {
             timeout,
             profile,
             max_usd,
-            reuse_baseline,
             share,
             local,
             detach,
@@ -2177,24 +2060,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     safe_eprintln(&line);
                     bench_header_lines.push(line);
                 }
-                // Fail fast on plan candidate limit BEFORE spending time packaging all bundles!
-                // The limit comes from the plan only. Credits do not change it.
-                let plan_max_cands: usize = match plan {
-                    "max" => 25,
-                    "pro" => 5,
-                    _ => 1,
-                };
-                if deduped_candidates.len() > plan_max_cands {
-                    let hint = match plan {
-                        "max" => " Split into batches of 25 or fewer candidates.",
-                        "pro" => " Upgrade to Max (`verdict plan subscribe max`) for up to 25 candidates per benchmark.",
-                        _ => " Upgrade to Pro (`verdict plan subscribe pro`) for up to 5 candidates, or to Max for up to 25.",
-                    };
+                // Fail fast on the plan candidate limit before packaging the bundles. The limit
+                // comes from the server's plan list; the server also enforces it.
+                if deduped_candidates.len() > 1
+                    && let Ok(plans) = api.get_json::<Value>("/v1/plans")
+                    && let Some(max) = plans["plans"]
+                        .as_array()
+                        .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(plan)))
+                        .and_then(|p| p["max_candidates"].as_u64())
+                    && deduped_candidates.len() as u64 > max
+                {
                     return Err(format!(
-                        "Your {} plan supports up to {} candidate{} per benchmark (requested {}).{hint}",
+                        "Your {} plan supports up to {max} candidate{} per benchmark (requested {}). Split the candidates into smaller runs, or run `verdict plans` to compare the plans.",
                         title_plan(plan),
-                        plan_max_cands,
-                        if plan_max_cands == 1 { "" } else { "s" },
+                        if max == 1 { "" } else { "s" },
                         deduped_candidates.len()
                     ));
                 }
@@ -2533,7 +2412,6 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "base_commit_sha": prep.art.base_commit_sha,
                                 "base_dirty": prep.art.base_dirty,
                                 "base_label": base_target.label(),
-                                "reuse_baseline": reuse_baseline,
                                 "head_ref": prep.art.head_ref_in_bundle,
                                 "head_label": prep.label,
                                 "batch_id": batch_id,
@@ -3868,7 +3746,14 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::InitCi { force } => {
+        Cmd::InitCi { max_usd, force } => {
+            let cap = match max_usd {
+                Some(usd) => {
+                    parse_max_usd_microusd(*usd)?;
+                    format!(" --max-usd {usd}")
+                }
+                None => String::new(),
+            };
             if !Command::new("git")
                 .args(["rev-parse", "--is-inside-work-tree"])
                 .current_dir(&cwd)
@@ -3881,27 +3766,29 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
             let wf = repo_root.join(".github/workflows/verdict.yml");
-            let yaml = r#"name: Verdict Benchmark
+            let yaml = format!(
+                r#"name: Verdict Benchmark
 on: [pull_request]
 jobs:
   verdict:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
+        with: {{ fetch-depth: 0 }}
       - name: Run Verdict A/B Benchmark
         env:
-          VERDICT_TOKEN: ${{ secrets.VERDICT_TOKEN }}
+          VERDICT_TOKEN: ${{{{ secrets.VERDICT_TOKEN }}}}
         run: |
           curl -fsSL https://verdict.build/install.sh | sh
           export PATH="$HOME/.local/bin:$PATH"
           set +e
-          verdict bench origin/${{ github.base_ref }} HEAD --rounds 10 --fail-on-regression --json > verdict.json
+          verdict bench origin/${{{{ github.base_ref }}}} HEAD --rounds 10{cap} --fail-on-regression --json > verdict.json
           RC=$?
           set -e
           cat verdict.json
           exit $RC
-"#;
+"#
+            );
             if wf.exists() && !*force {
                 let existing = fs::read_to_string(&wf).unwrap_or_default();
                 if existing != yaml {
@@ -3943,8 +3830,27 @@ jobs:
             as_json: cli.json,
         }),
         Cmd::Skill { action } => match action {
-            SkillCmd::Print => {
-                print!("{}", mcp::SKILL_MD_BYTES);
+            SkillCmd::Print { name, file } => {
+                let names: Vec<&str> = mcp::SKILLS.iter().map(|s| s.name).collect();
+                let skill = mcp::skill(name).ok_or_else(|| {
+                    format!(
+                        "Unknown skill `{name}` (expected one of: {}).",
+                        names.join(", ")
+                    )
+                })?;
+                let text = skill
+                    .files
+                    .iter()
+                    .find(|f| f.path == file)
+                    .map(|f| f.text)
+                    .ok_or_else(|| {
+                        let files: Vec<&str> = skill.files.iter().map(|f| f.path).collect();
+                        format!(
+                            "The `{name}` skill has no file `{file}` (files: {}).",
+                            files.join(", ")
+                        )
+                    })?;
+                print!("{text}");
                 Ok(())
             }
             SkillCmd::Install {
@@ -3985,27 +3891,41 @@ jobs:
                         ));
                     }
                 };
-                let mut installed: Vec<String> = Vec::new();
-                for rel in dirs {
-                    let dest = root.join(rel).join(mcp::SKILL_NAME).join("SKILL.md");
-                    if dest.exists() && !*force {
-                        let existing = fs::read_to_string(&dest).unwrap_or_default();
-                        if existing != mcp::SKILL_MD_BYTES {
-                            return Err(format!(
-                                "Skill file at {} has local modifications. Pass `--force` to overwrite it.",
-                                dest.display()
-                            ));
+                // Check every destination first, so that a refused install writes nothing.
+                if !*force {
+                    for rel in &dirs {
+                        for skill in mcp::SKILLS {
+                            for file in skill.files {
+                                let dest = root.join(rel).join(skill.name).join(file.path);
+                                if let Ok(existing) = fs::read_to_string(&dest)
+                                    && existing != file.text
+                                {
+                                    return Err(format!(
+                                        "Skill file at {} has local modifications. Pass `--force` to overwrite it.",
+                                        dest.display()
+                                    ));
+                                }
+                            }
                         }
                     }
-                    if let Some(p) = dest.parent() {
-                        fs::create_dir_all(p)
-                            .map_err(|e| format!("mkdir {}: {e}", p.display()))?;
-                    }
-                    fs::write(&dest, mcp::SKILL_MD_BYTES)
-                        .map_err(|e| format!("write {}: {e}", dest.display()))?;
-                    installed.push(dest.display().to_string());
-                    if !cli.json {
-                        println!("Installed skill to {}", dest.display());
+                }
+                let mut installed: Vec<String> = Vec::new();
+                for rel in dirs {
+                    for skill in mcp::SKILLS {
+                        let dir = root.join(rel).join(skill.name);
+                        for file in skill.files {
+                            let dest = dir.join(file.path);
+                            if let Some(p) = dest.parent() {
+                                fs::create_dir_all(p)
+                                    .map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+                            }
+                            fs::write(&dest, file.text)
+                                .map_err(|e| format!("write {}: {e}", dest.display()))?;
+                        }
+                        installed.push(dir.display().to_string());
+                        if !cli.json {
+                            println!("Installed skill to {}", dir.display());
+                        }
                     }
                 }
                 if cli.json {
@@ -4019,9 +3939,7 @@ jobs:
         },
         Cmd::Mcp => {
             let (api, _) = resolve_client(&cli)?;
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            mcp::run_stdio(&api, stdin.lock(), stdout).map_err(|e| e.to_string())
+            mcp::run_stdio(&api).map_err(|e| e.to_string())
         }
     }
 }
@@ -4114,7 +4032,6 @@ fn format_clean_result_json(r: &Value) -> Value {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],
             "samples_ms": v["base_samples_ms"],
-            "reused": v["baseline_reused"].as_bool().unwrap_or(false),
         },
         "candidate": {
             "ref": r["head_ref"],
@@ -4916,11 +4833,6 @@ fn print_human_run_summary(
         let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0).max(-99.99);
         let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
         let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
-        let cached_tag = if v["baseline_reused"].as_bool().unwrap_or(false) {
-            " (cached)"
-        } else {
-            ""
-        };
         let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
         let partial_reason = v["partial_reason"].as_str();
         footnote = match partial_reason {
@@ -4952,7 +4864,7 @@ fn print_human_run_summary(
             ));
         }
         safe_println(&format!(
-            "{:<col_w$}{}{cached_tag}",
+            "{:<col_w$}{}",
             base_row,
             fmt_duration_ms(base_ms)
         ));

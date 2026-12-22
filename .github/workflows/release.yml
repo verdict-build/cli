@@ -38,13 +38,13 @@ jobs:
       - name: Build release CLI
         run: |
           if [ -f cli/Cargo.toml ]; then
-            cargo build --release --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
+            cargo build --profile dist --manifest-path cli/Cargo.toml --target ${{ matrix.target }}
             mkdir -p dist
-            cp cli/target/${{ matrix.target }}/release/verdict dist/${{ matrix.asset }}
+            cp cli/target/${{ matrix.target }}/dist/verdict dist/${{ matrix.asset }}
           else
-            cargo build --release --target ${{ matrix.target }}
+            cargo build --profile dist --target ${{ matrix.target }}
             mkdir -p dist
-            cp target/${{ matrix.target }}/release/verdict dist/${{ matrix.asset }}
+            cp target/${{ matrix.target }}/dist/verdict dist/${{ matrix.asset }}
           fi
       - uses: actions/upload-artifact@v4
         with:

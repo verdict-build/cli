@@ -414,19 +414,22 @@ impl RepoConfig {
     /// Suggest default `(build, bench)` commands from common repository marker files.
     pub fn suggest_defaults(repo_root: &Path) -> (String, String) {
         if repo_root.join("go.mod").exists() || repo_root.join("go.work").exists() {
-            let has_tests = fs::read_dir(repo_root)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().ends_with("_test.go"));
-            if has_tests {
-                (
+            // A Go test binary must run in its package folder, so that `testdata` paths work.
+            match go_benchmark_package(repo_root) {
+                Some(pkg) if pkg.is_empty() => (
                     "go test -c -o ./verdict_bench.bin .".into(),
                     "./verdict_bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x".into(),
-                )
-            } else {
-                ("go build -o ./verdict_bench.bin .".into(), "./verdict_bench.bin".into())
+                ),
+                Some(pkg) => (
+                    format!("go test -c -o ./{pkg}/verdict_bench.bin ./{pkg}"),
+                    format!(
+                        "cd {pkg} && ./verdict_bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x"
+                    ),
+                ),
+                None if go_dir_has_main(repo_root) => {
+                    ("go build -o ./verdict_bench.bin .".into(), "./verdict_bench.bin".into())
+                }
+                None => ("go build ./...".into(), "./bench".into()),
             }
         } else if repo_root.join("Cargo.toml").exists() {
             let raw = fs::read_to_string(repo_root.join("Cargo.toml")).unwrap_or_default();
@@ -660,5 +663,99 @@ impl Credentials {
         }
         fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
         Ok(true)
+    }
+}
+
+/// The package folder (relative, `/`-separated; empty for the root) with the most Go benchmark
+/// functions. The root wins when it has any. Skips `vendor`, `testdata`, hidden folders and
+/// `node_modules`.
+fn go_benchmark_package(repo_root: &Path) -> Option<String> {
+    fn count(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with("_test.go"))
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .map(|text| text.lines().filter(|l| l.starts_with("func Benchmark")).count())
+            .sum()
+    }
+    fn walk(dir: &Path, rel: &str, depth: usize, best: &mut Option<(usize, String)>) {
+        let n = count(dir);
+        let better = match best {
+            None => n > 0,
+            Some((m, path)) => n > *m || (n == *m && n > 0 && rel.len() < path.len()),
+        };
+        if better {
+            *best = Some((n, rel.to_string()));
+        }
+        if depth == 0 {
+            return;
+        }
+        let mut subdirs: Vec<_> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                !name.starts_with('.') && !matches!(name.as_str(), "vendor" | "testdata" | "node_modules")
+            })
+            .collect();
+        subdirs.sort();
+        for name in subdirs {
+            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            walk(&dir.join(&name), &child_rel, depth - 1, best);
+        }
+    }
+    if count(repo_root) > 0 {
+        return Some(String::new());
+    }
+    let mut best = None;
+    walk(repo_root, "", 6, &mut best);
+    best.map(|(_, rel)| rel)
+}
+
+fn go_dir_has_main(dir: &Path) -> bool {
+    fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        name.ends_with(".go")
+            && !name.ends_with("_test.go")
+            && fs::read_to_string(e.path())
+                .is_ok_and(|t| t.lines().any(|l| l.trim() == "package main"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RepoConfig;
+    use std::fs;
+
+    #[test]
+    fn go_defaults_build_the_package_that_has_benchmarks() {
+        let root = std::env::temp_dir().join(format!("verdict-go-init-{}", std::process::id()));
+        let pkg = root.join("internal/parse");
+        fs::create_dir_all(root.join("vendor/x")).unwrap();
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(root.join("go.mod"), "module example.com/m\n").unwrap();
+        fs::write(root.join("lib.go"), "package m\n").unwrap();
+        fs::write(root.join("lib_test.go"), "package m\nfunc TestA(t *testing.T) {}\n").unwrap();
+        fs::write(root.join("vendor/x/x_test.go"), "package x\nfunc BenchmarkX(b *testing.B) {}\nfunc BenchmarkY(b *testing.B) {}\n").unwrap();
+        fs::write(pkg.join("p_test.go"), "package parse\nfunc BenchmarkParse(b *testing.B) {}\n").unwrap();
+        let (build, bench) = RepoConfig::suggest_defaults(&root);
+        assert_eq!(build, "go test -c -o ./internal/parse/verdict_bench.bin ./internal/parse");
+        assert!(bench.starts_with("cd internal/parse && ./verdict_bench.bin -test.bench=. "));
+
+        fs::write(root.join("lib_test.go"), "package m\nfunc BenchmarkRoot(b *testing.B) {}\n").unwrap();
+        let (build, _) = RepoConfig::suggest_defaults(&root);
+        assert_eq!(build, "go test -c -o ./verdict_bench.bin .");
+
+        fs::write(root.join("lib_test.go"), "package m\n").unwrap();
+        fs::write(pkg.join("p_test.go"), "package parse\n").unwrap();
+        let (build, bench) = RepoConfig::suggest_defaults(&root);
+        assert_eq!((build.as_str(), bench.as_str()), ("go build ./...", "./bench"));
+        fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        let (build, _) = RepoConfig::suggest_defaults(&root);
+        assert_eq!(build, "go build -o ./verdict_bench.bin .");
     }
 }

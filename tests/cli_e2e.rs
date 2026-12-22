@@ -2,10 +2,12 @@
 //! - `verdict init` + `.verdict/config.toml`
 //! - `verdict bench --json --share level0` client-side secret/junk deny-list & bundle upload
 //! - `verdict balance` human & JSON output
-//! - `verdict plan usage` (show, on, off, pay) and the plan limits of `verdict bench`
+//! - `verdict plan usage` (show), `verdict plan manage` (billing page link) and the plan limits
+//!   of `verdict bench`
 //! - `verdict mcp` authenticated stdio JSON-RPC 2.0 bridge
 
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
@@ -17,12 +19,37 @@ use std::sync::{Arc, Mutex};
 /// The path and the JSON body of each POST that the mock API received.
 type PostLog = Arc<Mutex<Vec<(String, Value)>>>;
 
+/// One request that a mock API received: the token, the path, and the `User-Agent` and
+/// `Verdict-*` headers (names in lowercase), in the order of the request.
+struct LoggedRequest {
+    token: String,
+    path: String,
+    headers: Vec<(String, String)>,
+}
+
+impl LoggedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// The requests of all mock APIs of this test binary. Tests run in parallel, so each test
+/// selects its requests by a token that only it uses.
+static REQUEST_LOG: Mutex<Vec<LoggedRequest>> = Mutex::new(Vec::new());
+
 /// Tokens that select the account of the mock API.
 const TOKEN_PRO: &str = "vrd_test_token";
 const TOKEN_FREE: &str = "vrd_test_free";
 const TOKEN_FREE_EMPTY: &str = "vrd_test_free_empty";
 const TOKEN_PRO_USAGE: &str = "vrd_test_pro_usage";
 const TOKEN_PRO_EMPTY: &str = "vrd_test_pro_empty";
+/// A server in soft launch: paid plans are closed.
+const TOKEN_SOFT: &str = "vrd_test_soft_launch";
+/// The answer of the API to a sign-in that would make a new account during the soft launch.
+const WAITLIST_TEXT: &str = "Verdict is in early access. You are on the waitlist, and we will email you when your account is ready.";
 
 /// 2027-01-01 00:00 UTC.
 const NEXT_MONTH_UNIX: i64 = 1_798_761_600;
@@ -110,30 +137,6 @@ fn mock_balance(token: &str) -> Value {
 }
 
 /// The answer of the mock API to a change of the additional usage settings.
-fn mock_set_usage(token: &str, req: &Value) -> (u16, Value) {
-    let mut usage = mock_usage(token);
-    if let Some(limit) = req["limit_usd"].as_u64() {
-        if limit == 0 || limit > 20 {
-            return (
-                400,
-                json!({"error": "The limit must be between $1 and $20. Contact support for a higher limit."}),
-            );
-        }
-        usage["limit_usd"] = json!(limit);
-    }
-    if let Some(auto) = req["auto_continue"].as_bool() {
-        usage["auto_continue"] = json!(auto);
-    }
-    if let Some(enabled) = req["enabled"].as_bool() {
-        if enabled && usage["limit_usd"].as_u64() == Some(0) {
-            return (400, json!({"error": "Set a limit to turn on additional usage."}));
-        }
-        usage["enabled"] = json!(enabled);
-        usage["state"] = json!(if enabled { "on" } else { "off" });
-    }
-    (200, usage)
-}
-
 fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -161,6 +164,19 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 .then(|| v.trim().trim_start_matches("Bearer ").to_string())
         })
         .unwrap_or_default();
+    let meta_headers = head
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            let k = k.trim().to_ascii_lowercase();
+            (k == "user-agent" || k.starts_with("verdict-")).then(|| (k, v.trim().to_string()))
+        })
+        .collect();
+    REQUEST_LOG.lock().unwrap().push(LoggedRequest {
+        token: token.clone(),
+        path: path.to_string(),
+        headers: meta_headers,
+    });
     let content_len: usize = head
         .lines()
         .find_map(|l| {
@@ -218,6 +234,14 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             }),
         ),
         ("GET", "/v1/billing/balance") => (200, mock_balance(&token)),
+        ("GET", "/v1/plans") => (
+            200,
+            json!({"plans": [
+                {"id": "free", "max_candidates": 1},
+                {"id": "pro", "max_candidates": 5},
+                {"id": "max", "max_candidates": 25}
+            ]}),
+        ),
         ("GET", "/v1/me") => (
             200,
             json!({"user": {"login": "dev", "email": "dev@verdict.build"}, "balance": mock_balance(&token)}),
@@ -239,10 +263,35 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             )
         }
         ("GET", "/v1/billing/additional-usage") => (200, mock_usage(&token)),
-        ("POST", "/v1/billing/additional-usage") => mock_set_usage(&token, &req_json),
-        ("POST", "/v1/billing/additional-usage/pay") => {
-            (404, json!({"error": "There is no failed payment."}))
+        (
+            "POST",
+            "/v1/billing/additional-usage"
+            | "/v1/billing/additional-usage/pay"
+            | "/v1/billing/subscription/cancel"
+            | "/v1/billing/subscription/resume",
+        ) => (
+            403,
+            json!({"error": "Change billing in your browser: https://verdict.build/dashboard/billing"}),
+        ),
+        // Soft launch: paid plans are closed and new accounts go on the waitlist.
+        ("GET", "/v1/features") => (
+            200,
+            json!({"signup": token != TOKEN_SOFT, "billing": token != TOKEN_SOFT, "agent_prompt": true}),
+        ),
+        ("POST", "/v1/billing/checkout") if token == TOKEN_SOFT => {
+            (403, json!({"error": "Paid plans are not available yet."}))
         }
+        ("POST", "/v1/auth/device/start") => (
+            200,
+            json!({
+                "device_code": "dev_mock",
+                "user_code": "ABCD-EFGH",
+                "verification_uri": "https://verdict.build/login/device",
+                "expires_in": 30,
+                "interval": 1
+            }),
+        ),
+        ("POST", "/v1/auth/device/poll") => (403, json!({"error": WAITLIST_TEXT, "waitlist": true})),
         ("POST", "/v1/billing/checkout") => {
             if req_json["mode"].as_str().is_some_and(|m| m != "subscription") {
                 (400, json!({"error": "unknown checkout mode"}))
@@ -499,99 +548,81 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(!bal_txt.contains("Granted credits"));
     assert!(!bal_txt.contains("Free plan credits"));
 
-    // 4. `verdict mcp` stdio JSON-RPC bridge + SEP-2640 Skills Extension
-    let mut mcp = Command::new(bin)
-        .env("VERDICT_API_URL", format!("http://{api_addr}"))
-        .env("VERDICT_TOKEN", "vrd_test_token")
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = mcp.stdin.as_mut().unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"verdict_balance","arguments":{}}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":3,"method":"skills/list","params":{}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":4,"method":"skills/get","params":{"uri":"skill://verdict-benchmark/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"skill://verdict-benchmark/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":6,"method":"resources/directory/read","params":{"uri":"skill://verdict-benchmark"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":7,"method":"skills/get","params":{"uri":"skill://does-not-exist/SKILL.md"}})
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            "{}",
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"verdict_status","arguments":{"run_id":"../../v1/me"}}})
-        )
-        .unwrap();
-    }
-    let mcp_out = mcp.wait_with_output().unwrap();
-    assert!(mcp_out.status.success());
-    let lines: Vec<&str> = std::str::from_utf8(&mcp_out.stdout)
-        .unwrap()
-        .lines()
-        .collect();
-    assert_eq!(lines.len(), 8);
+    // 4. `verdict mcp` stdio MCP server + SEP-2640 Skills Extension
+    let replies = mcp_exchange(
+        api_addr,
+        "vrd_test_token",
+        &[
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (3, "skills/list", json!({})),
+            (
+                4,
+                "skills/get",
+                json!({"uri": "skill://verdict-benchmark/SKILL.md"}),
+            ),
+            (
+                5,
+                "resources/read",
+                json!({"uri": "skill://verdict-benchmark/SKILL.md"}),
+            ),
+            (
+                6,
+                "resources/directory/read",
+                json!({"uri": "skill://verdict-benchmark"}),
+            ),
+            (
+                7,
+                "skills/get",
+                json!({"uri": "skill://does-not-exist/SKILL.md"}),
+            ),
+            (
+                8,
+                "tools/call",
+                json!({"name": "verdict_status", "arguments": {"run_id": "../../v1/me"}}),
+            ),
+        ],
+    );
 
-    let init_resp: Value = serde_json::from_str(lines[0]).unwrap();
-    assert_eq!(init_resp["result"]["protocolVersion"], "2026-07-28");
+    let init_resp = &replies[&0];
+    assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL);
     assert_eq!(
         init_resp["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
             ["directoryRead"],
         true
     );
 
-    let bal_resp: Value = serde_json::from_str(lines[1]).unwrap();
+    let bal_resp = &replies[&2];
     assert_eq!(
         bal_resp["result"]["structuredContent"]["available_usd"].as_f64(),
         Some(0.04875)
     );
 
     // Verify SEP-2640 skills/list + skills/get + resources/read digest & byte-length match!
-    let list_resp: Value = serde_json::from_str(lines[2]).unwrap();
-    assert_eq!(list_resp["result"]["resultType"], "complete");
+    let list_resp = &replies[&3];
     let skill_entry = &list_resp["result"]["skills"][0];
     assert_eq!(skill_entry["uri"], "skill://verdict-benchmark/SKILL.md");
     assert_eq!(skill_entry["frontmatter"]["name"], "verdict-benchmark");
+    assert!(
+        skill_entry["frontmatter"]["description"]
+            .as_str()
+            .unwrap()
+            .starts_with("Run bare-metal A/B benchmarks")
+    );
+    let quality_entry = &list_resp["result"]["skills"][1];
+    assert_eq!(
+        quality_entry["frontmatter"]["name"],
+        "verdict-benchmark-quality"
+    );
+    assert!(quality_entry["resources"].as_array().unwrap().len() > 1);
 
-    let get_resp: Value = serde_json::from_str(lines[3]).unwrap();
+    let get_resp = &replies[&4];
     assert_eq!(get_resp["result"]["skill"], *skill_entry);
 
-    let read_resp: Value = serde_json::from_str(lines[4]).unwrap();
+    let read_resp = &replies[&5];
     let skill_text = read_resp["result"]["contents"][0]["text"].as_str().unwrap();
     assert_eq!(
         skill_text.len() as u64,
@@ -606,14 +637,14 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         expected_digest
     );
 
-    let dir_resp: Value = serde_json::from_str(lines[5]).unwrap();
-    assert_eq!(dir_resp["result"]["entries"][0]["name"], "SKILL.md");
+    let dir_resp = &replies[&6];
+    assert_eq!(dir_resp["result"]["resources"][0]["name"], "SKILL.md");
 
-    let unknown_resp: Value = serde_json::from_str(lines[6]).unwrap();
+    let unknown_resp = &replies[&7];
     assert_eq!(unknown_resp["error"]["code"], -32602);
 
     // Path-traversal run_id MUST be rejected client-side as an MCP isError tool result!
-    let trav_resp: Value = serde_json::from_str(lines[7]).unwrap();
+    let trav_resp = &replies[&8];
     assert_eq!(trav_resp["result"]["isError"], true);
     assert!(
         trav_resp["result"]["content"][0]["text"]
@@ -631,6 +662,38 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(sk_st.success());
     assert!(repo.join(".agents/skills/verdict-benchmark/SKILL.md").exists());
     assert!(repo.join(".claude/skills/verdict-benchmark/SKILL.md").exists());
+    for dir in [".agents/skills", ".claude/skills"] {
+        let quality = repo.join(dir).join("verdict-benchmark-quality");
+        assert!(quality.join("SKILL.md").exists());
+        assert!(quality.join("references/principles.md").exists());
+        assert!(quality.join("references/go.md").exists());
+    }
+
+    // 6. A second install with unchanged files succeeds; a modified file is refused.
+    let again = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "install", "--project"])
+        .status()
+        .unwrap();
+    assert!(again.success());
+    let go_ref = repo.join(".claude/skills/verdict-benchmark-quality/references/go.md");
+    fs::write(&go_ref, "local edit").unwrap();
+    let refused = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "install", "--project"])
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(fs::read_to_string(&go_ref).unwrap(), "local edit");
+
+    // 7. `verdict skill print` prints one file of a named skill.
+    let printed = Command::new(bin)
+        .current_dir(&repo)
+        .args(["skill", "print", "verdict-benchmark-quality", "references/go.md"])
+        .output()
+        .unwrap();
+    assert!(printed.status.success());
+    assert!(String::from_utf8_lossy(&printed.stdout).contains("Go"));
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -646,24 +709,94 @@ fn run_verdict(api: SocketAddr, token: &str, dir: &Path, args: &[&str]) -> std::
         .unwrap()
 }
 
+/// The MCP protocol version that the tests ask for in `initialize`.
+const MCP_PROTOCOL: &str = "2025-11-25";
+
+/// Run `verdict mcp` against the mock API as the account that `token` selects.
+///
+/// Send `initialize` (id 0), `notifications/initialized` and then each request. Return the
+/// replies by request id: the server answers requests concurrently, so the order of the
+/// replies is not fixed.
+fn mcp_exchange(
+    api: SocketAddr,
+    token: &str,
+    requests: &[(u64, &str, Value)],
+) -> HashMap<u64, Value> {
+    mcp_exchange_as(
+        api,
+        token,
+        json!({"name": "verdict-tests", "version": "1.0.0"}),
+        requests,
+    )
+}
+
+/// [`mcp_exchange`] with the `clientInfo` that the MCP client gives in `initialize`.
+fn mcp_exchange_as(
+    api: SocketAddr,
+    token: &str,
+    client_info: Value,
+    requests: &[(u64, &str, Value)],
+) -> HashMap<u64, Value> {
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_TOKEN", token)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = mcp.stdin.as_mut().unwrap();
+        let initialize = json!({
+            "protocolVersion": MCP_PROTOCOL,
+            "capabilities": {},
+            "clientInfo": client_info
+        });
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": initialize})
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .unwrap();
+        for (id, method, params) in requests {
+            writeln!(
+                stdin,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            )
+            .unwrap();
+        }
+    }
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let replies: HashMap<u64, Value> = std::str::from_utf8(&out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let reply: Value = serde_json::from_str(line).unwrap();
+            (reply["id"].as_u64().unwrap(), reply)
+        })
+        .collect();
+    assert_eq!(
+        replies.len(),
+        requests.len() + 1,
+        "one reply for each request: {replies:?}"
+    );
+    replies
+}
+
 fn stdout_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
 fn stderr_of(out: &std::process::Output) -> String {
     String::from_utf8_lossy(&out.stderr).to_string()
-}
-
-/// The body of the last POST to `path`.
-fn last_post(posts: &PostLog, path: &str) -> Value {
-    posts
-        .lock()
-        .unwrap()
-        .iter()
-        .rev()
-        .find(|(p, _)| p == path)
-        .map(|(_, body)| body.clone())
-        .unwrap_or_else(|| panic!("no POST to {path}"))
 }
 
 /// A repository with a `main` branch and two candidate branches (`opt`, `opt2`).
@@ -704,12 +837,12 @@ fn init_bench_repo(repo: &Path) {
 }
 
 #[test]
-fn plan_usage_shows_and_changes_additional_usage() {
-    const USAGE_PATH: &str = "/v1/billing/additional-usage";
+fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
+    const BILLING: &str = "https://verdict.build/dashboard/billing";
     let (api, _, posts) = spawn_mock_api();
     let dir = std::env::temp_dir();
 
-    // Show: the state, the limits, the open block, the payment and the next action.
+    // Show: the state, the limits, the open block, the payment, the next action and the link.
     let show = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage"]);
     assert!(show.status.success(), "{}", stderr_of(&show));
     let txt = stdout_of(&show);
@@ -720,7 +853,8 @@ fn plan_usage_shows_and_changes_additional_usage() {
         "Open block              $3.25 of $20 used",
         "In payment              $0.00",
         "Continue automatically  Off",
-        "Run `verdict plan usage off` to turn off additional usage.",
+        "To change or turn off additional usage, run `verdict plan manage`.",
+        "Billing page: https://verdict.build/dashboard/billing",
     ] {
         assert!(txt.contains(want), "missing `{want}` in:\n{txt}");
     }
@@ -731,12 +865,12 @@ fn plan_usage_shows_and_changes_additional_usage() {
     assert_eq!(parsed["state"], "on");
     assert_eq!(parsed["accrued_microusd"], 3_250_000);
 
-    // An account that never set a limit sees how to set one.
+    // An account that never set a limit sees where to set one.
     let unset = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage"]);
     let unset_txt = stdout_of(&unset);
     assert!(unset_txt.contains("Additional usage        Off"));
     assert!(unset_txt.contains("Limit                   Not set"));
-    assert!(unset_txt.contains("Run `verdict plan usage on --limit <usd>`"));
+    assert!(unset_txt.contains("Turn on additional usage on the billing page (`verdict plan manage`). The largest limit is $20."));
 
     // A Free account sees that additional usage needs a paid plan.
     let free = run_verdict(api, TOKEN_FREE, &dir, &["plan", "usage"]);
@@ -744,67 +878,32 @@ fn plan_usage_shows_and_changes_additional_usage() {
     assert!(free_txt.contains("Not available"));
     assert!(free_txt.contains("`verdict plan subscribe pro`"));
 
-    // On with a limit.
-    let on = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "15"]);
-    assert!(on.status.success(), "{}", stderr_of(&on));
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "limit_usd": 15})
-    );
-    assert!(stdout_of(&on).contains("Additional usage is on. The limit is $15 for each block."));
+    // `verdict plan manage` gives the billing page. Without a terminal it opens no browser.
+    let manage = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--no-browser"]);
+    assert!(manage.status.success(), "{}", stderr_of(&manage));
+    assert!(stdout_of(&manage).contains(BILLING), "{}", stdout_of(&manage));
+    let manage_json = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--json"]);
+    assert!(manage_json.status.success(), "{}", stderr_of(&manage_json));
+    let url: Value = serde_json::from_slice(&manage_json.stdout).unwrap();
+    assert_eq!(url, json!({"url": BILLING}));
 
-    // On with "continue automatically": one line gives the block and the largest total.
-    let auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto"]);
-    assert!(auto.status.success(), "{}", stderr_of(&auto));
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "auto_continue": true})
-    );
-    let auto_txt = stdout_of(&auto);
-    assert!(auto_txt.contains(
-        "Continue automatically is on. When additional usage reaches $20, we charge your card and start a new $20 block. Your runs do not stop. We charge up to $200 in one billing period."
-    ));
-
-    let no_auto = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--no-auto"]);
-    assert!(no_auto.status.success());
-    assert_eq!(
-        last_post(&posts, USAGE_PATH),
-        json!({"enabled": true, "auto_continue": false})
-    );
-    assert!(stdout_of(&no_auto).contains("Continue automatically is off."));
-
-    let both = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--auto", "--no-auto"]);
-    assert!(!both.status.success());
-
-    // The API refuses a limit above the largest limit. The CLI shows the message of the API.
-    let too_high = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "on", "--limit", "50"]);
-    assert!(!too_high.status.success());
-    assert!(stderr_of(&too_high).contains("The limit must be between $1 and $20."));
-
-    // On without a limit, when no limit is set: the error names the option.
-    let no_limit = run_verdict(api, TOKEN_PRO_EMPTY, &dir, &["plan", "usage", "on"]);
-    assert!(!no_limit.status.success());
-    assert!(stderr_of(&no_limit).contains("`verdict plan usage on --limit <usd>`"));
-
-    // Off.
-    let off = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "off"]);
-    assert!(off.status.success(), "{}", stderr_of(&off));
-    assert_eq!(last_post(&posts, USAGE_PATH), json!({"enabled": false}));
-    let off_txt = stdout_of(&off);
-    assert!(off_txt.contains("Additional usage is off."));
-    assert!(off_txt.contains("($3.25) goes on your next renewal payment"));
-
-    // Pay, when no payment failed.
-    let pay = run_verdict(api, TOKEN_PRO, &dir, &["plan", "usage", "pay"]);
-    assert!(!pay.status.success());
-    assert!(stderr_of(&pay).contains("There is no failed payment."));
-
-    // The old command does not exist.
-    let topup = run_verdict(api, TOKEN_PRO, &dir, &["plan", "topup", "10"]);
-    assert!(!topup.status.success());
+    // The commands that changed billing from the terminal do not exist.
+    for old in [
+        &["plan", "usage", "on", "--limit", "15"][..],
+        &["plan", "usage", "on", "--auto"][..],
+        &["plan", "usage", "off"][..],
+        &["plan", "usage", "pay"][..],
+        &["plan", "cancel"][..],
+        &["plan", "enable"][..],
+        &["plan", "resume"][..],
+        &["plan", "topup", "10"][..],
+    ] {
+        let out = run_verdict(api, TOKEN_PRO, &dir, old);
+        assert!(!out.status.success(), "{old:?} must not exist");
+    }
     assert!(
-        !posts.lock().unwrap().iter().any(|(p, _)| p == "/v1/billing/checkout"),
-        "`verdict plan topup` must not start a checkout"
+        posts.lock().unwrap().iter().all(|(p, _)| !p.starts_with("/v1/billing/")),
+        "no billing change from the CLI"
     );
 
     // `verdict plan` and `verdict whoami` show the plan credits and additional usage.
@@ -838,7 +937,7 @@ fn balance_and_bench_limits_follow_the_plan() {
     assert!(!two.status.success());
     let two_err = stderr_of(&two);
     assert!(two_err.contains("Free plan supports up to 1 candidate"), "{two_err}");
-    assert!(two_err.contains("`verdict plan subscribe pro`"), "{two_err}");
+    assert!(two_err.contains("`verdict plans`"), "{two_err}");
 
     let one = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "--json"]);
     assert!(one.status.success(), "{}", stderr_of(&one));
@@ -856,11 +955,11 @@ fn balance_and_bench_limits_follow_the_plan() {
     let parsed: Value = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(parsed["results"].as_array().unwrap().len(), 2);
 
-    // Pro plan, credits used, additional usage off: the error points to `verdict plan usage`.
+    // Pro plan, credits used, additional usage off: the error points to the billing page.
     let off = run_verdict(api, TOKEN_PRO_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
     assert!(!off.status.success());
     let off_err = stderr_of(&off);
-    assert!(off_err.contains("`verdict plan usage on --limit 20`"), "{off_err}");
+    assert!(off_err.contains("limit up to $20") && off_err.contains("`verdict plan manage`"), "{off_err}");
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -868,60 +967,42 @@ fn balance_and_bench_limits_follow_the_plan() {
 #[test]
 fn mcp_reads_additional_usage_and_never_changes_it() {
     let (api, _, posts) = spawn_mock_api();
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
-        .env("VERDICT_API_URL", format!("http://{api}"))
-        .env("VERDICT_TOKEN", TOKEN_PRO)
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        let stdin = mcp.stdin.as_mut().unwrap();
-        let mut send = |id: u64, method: &str, params: Value| {
-            writeln!(
-                stdin,
-                "{}",
-                json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
-            )
-            .unwrap();
-        };
-        send(1, "initialize", json!({"protocolVersion": "2026-07-28"}));
-        send(2, "tools/list", json!({}));
-        send(3, "tools/call", json!({"name": "verdict_balance", "arguments": {}}));
-        send(
-            4,
-            "tools/call",
-            json!({"name": "verdict_checkout", "arguments": {"mode": "topup", "amount_usd": 10}}),
-        );
-        send(
-            5,
-            "tools/call",
-            json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
-        );
-    }
-    let out = mcp.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let lines: Vec<Value> = std::str::from_utf8(&out.stdout)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(lines.len(), 5);
-
-    // No tool changes additional usage. The checkout tool takes a plan only.
-    let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert!(
-        !tools
-            .iter()
-            .any(|t| t["name"].as_str().unwrap().contains("usage"))
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            (2, "tools/list", json!({})),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (
+                4,
+                "tools/call",
+                json!({"name": "verdict_checkout", "arguments": {"mode": "topup", "amount_usd": 10}}),
+            ),
+            (
+                5,
+                "tools/call",
+                json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
+            ),
+        ],
     );
+
+    // No tool changes billing: no additional usage tool, no cancel or resume of the plan.
+    // The checkout tool takes a plan only and gives a link.
+    let tools = replies[&2]["result"]["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|t| {
+        let name = t["name"].as_str().unwrap();
+        name.contains("usage") || name.starts_with("verdict_subscription_")
+    }));
     let checkout = tools.iter().find(|t| t["name"] == "verdict_checkout").unwrap();
     let props = checkout["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
 
     // The balance has the new buckets and the additional usage state in dollars.
-    let bal = &lines[2]["result"]["structuredContent"];
+    let bal = &replies[&3]["result"]["structuredContent"];
     assert_eq!(bal["plan"], "pro");
     assert_eq!(bal["buckets_usd"]["plan_monthly"].as_f64(), Some(0.04875));
     assert_eq!(bal["buckets_usd"]["free_monthly"].as_f64(), Some(0.0));
@@ -932,10 +1013,357 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(bal["additional_usage"]["headroom_usd"].as_f64(), Some(16.75));
 
     // The old checkout mode is refused before a request goes to the API.
-    assert_eq!(lines[3]["result"]["isError"], true);
-    assert!(lines[4]["result"]["isError"].as_bool() != Some(true));
+    assert_eq!(replies[&4]["result"]["isError"], true);
+    assert!(replies[&5]["result"]["isError"].as_bool() != Some(true));
     let sent = posts.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].0, "/v1/billing/checkout");
     assert_eq!(sent[0].1, json!({"mode": "subscription", "plan": "pro"}));
+}
+
+#[test]
+fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
+    const CLOSED: &str = "Paid plans are not available yet.";
+    let (api, _, _) = spawn_mock_api();
+    let dir = std::env::temp_dir().join(format!("verdict-cli-soft-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // A sign-in that the server refuses: the waitlist message, and no saved credentials.
+    let creds = dir.join("credentials.json");
+    let login = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        .current_dir(&dir)
+        .env("VERDICT_API_URL", format!("http://{api}"))
+        .env("VERDICT_CREDENTIALS", &creds)
+        .env_remove("VERDICT_TOKEN")
+        .args(["login", "--no-browser"])
+        .output()
+        .unwrap();
+    assert!(!login.status.success());
+    assert!(stderr_of(&login).contains(&format!("Error: {WAITLIST_TEXT}")), "{}", stderr_of(&login));
+    assert!(!creds.exists());
+
+    // Paid plans closed: subscribe and manage give the server's message.
+    let subscribe = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "subscribe", "pro", "--no-browser"]);
+    assert!(!subscribe.status.success());
+    assert!(stderr_of(&subscribe).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&subscribe));
+    let manage = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "manage", "--no-browser"]);
+    assert!(!manage.status.success());
+    assert!(stderr_of(&manage).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&manage));
+    assert!(!stdout_of(&manage).contains("dashboard/billing"));
+
+    // The checkout tool of the agent gives the same message as a tool error.
+    let replies = mcp_exchange(
+        api,
+        TOKEN_SOFT,
+        &[(
+            2,
+            "tools/call",
+            json!({"name": "verdict_checkout", "arguments": {"plan": "pro"}}),
+        )],
+    );
+    let result = &replies[&2]["result"];
+    assert_eq!(result["isError"], true);
+    assert_eq!(result["content"][0]["text"], CLOSED);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
+    let (api, _, _) = spawn_mock_api();
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            (1, "tools/list", json!({})),
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_plans", "arguments": {}}),
+            ),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_runs", "arguments": {"limit": "many"}}),
+            ),
+            (
+                4,
+                "tools/call",
+                json!({"name": "verdict_nope", "arguments": {}}),
+            ),
+            (
+                5,
+                "tools/call",
+                json!({"name": "verdict_runs", "arguments": "not an object"}),
+            ),
+            (6, "bogus/method", json!({})),
+        ],
+    );
+
+    // initialize: the server name, the CLI version, the instructions and the capabilities.
+    let init = &replies[&0]["result"];
+    assert_eq!(init["protocolVersion"], MCP_PROTOCOL);
+    assert_eq!(
+        init["serverInfo"],
+        json!({"name": "verdict", "version": env!("CARGO_PKG_VERSION")})
+    );
+    assert!(
+        init["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("skill://verdict-benchmark/SKILL.md")
+    );
+    assert_eq!(
+        init["capabilities"],
+        json!({
+            "tools": {},
+            "resources": {},
+            "extensions": {"io.modelcontextprotocol/skills": {"directoryRead": true}}
+        })
+    );
+
+    // tools/list: the 12 tools, with their titles, hints and input schemas.
+    let tools = replies[&1]["result"]["tools"].as_array().unwrap();
+    let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "verdict_balance",
+            "verdict_bench",
+            "verdict_cancel",
+            "verdict_checkout",
+            "verdict_logs",
+            "verdict_plans",
+            "verdict_results",
+            "verdict_runs",
+            "verdict_share",
+            "verdict_share_revoke",
+            "verdict_status",
+            "verdict_subscription",
+        ]
+    );
+    let bench = tools.iter().find(|t| t["name"] == "verdict_bench").unwrap();
+    assert_eq!(bench["title"], "Run Bare-Metal Benchmark");
+    assert_eq!(
+        bench["annotations"],
+        json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
+    );
+    let schema = &bench["inputSchema"];
+    assert_eq!(
+        schema["required"],
+        json!(["repo_path", "base", "candidates"])
+    );
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["wait"]["default"], false);
+    assert_eq!(schema["properties"]["build_cache"]["default"], true);
+    assert_eq!(
+        schema["properties"]["profile"]["enum"],
+        json!(["runtime", "symbols", "runtime,symbols"])
+    );
+    let plans_tool = tools.iter().find(|t| t["name"] == "verdict_plans").unwrap();
+    assert_eq!(
+        plans_tool["inputSchema"],
+        json!({"type": "object", "properties": {}})
+    );
+    assert_eq!(plans_tool["annotations"]["readOnlyHint"], true);
+
+    // tools/call: the text content is the JSON of the structured content, and no `isError`.
+    let plans = &replies[&2]["result"];
+    assert!(plans.get("isError").is_none(), "{plans}");
+    assert_eq!(plans["structuredContent"]["plans"][1]["id"], "pro");
+    let text: Value = serde_json::from_str(plans["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(text, plans["structuredContent"]);
+
+    // A bad argument is a tool error with the message of the tool.
+    let bad = &replies[&3]["result"];
+    assert_eq!(bad["isError"], true);
+    assert_eq!(
+        bad["content"][0]["text"],
+        "`limit` must be an integer between 1 and 100."
+    );
+
+    // An unknown tool, arguments that are not an object and an unknown method are protocol errors.
+    assert_eq!(replies[&4]["error"]["code"], -32602);
+    assert_eq!(
+        replies[&4]["error"]["message"],
+        "unknown tool: verdict_nope"
+    );
+    assert_eq!(replies[&5]["error"]["code"], -32602);
+    assert_eq!(replies[&6]["error"]["code"], -32601);
+    assert_eq!(
+        replies[&6]["error"]["message"],
+        "method not found: bogus/method"
+    );
+}
+
+/// The requests that the mock APIs received with `token`, in the order they arrived.
+fn requests_with_token(token: &str) -> Vec<LoggedRequest> {
+    let mut log = REQUEST_LOG.lock().unwrap();
+    let (mine, others): (Vec<_>, Vec<_>) = log.drain(..).partition(|r| r.token == token);
+    *log = others;
+    mine
+}
+
+#[test]
+fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
+    const TOKEN_CLI: &str = "vrd_test_headers_cli";
+    const TOKEN_MCP: &str = "vrd_test_headers_mcp";
+    const TOKEN_BENCH: &str = "vrd_test_headers_bench";
+    let user_agent = concat!("verdict-cli/", env!("CARGO_PKG_VERSION"));
+    let allowed = [
+        "user-agent",
+        "verdict-client",
+        "verdict-mcp-client",
+        "verdict-mcp-session",
+        "verdict-mcp-tool",
+    ];
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-headers-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("headerrepo");
+    init_bench_repo(&repo);
+    let (api, _, _) = spawn_mock_api();
+
+    // The CLI: `Verdict-Client: cli` and no MCP headers.
+    let out = run_verdict(api, TOKEN_CLI, &repo, &["balance"]);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let cli = requests_with_token(TOKEN_CLI);
+    assert!(!cli.is_empty());
+    for r in &cli {
+        assert_eq!(r.header("user-agent"), Some(user_agent));
+        assert_eq!(r.header("verdict-client"), Some("cli"), "{}", r.path);
+        assert!(
+            r.headers
+                .iter()
+                .all(|(k, _)| !k.starts_with("verdict-mcp-")),
+            "{}",
+            r.path
+        );
+    }
+
+    // The MCP server: the client of `initialize` without spaces and control characters,
+    // one session for the process, and the tool name on the first request of each call.
+    let replies = mcp_exchange_as(
+        api,
+        TOKEN_MCP,
+        json!({"name": "Agent X\u{7}", "version": "2.0 beta"}),
+        &[
+            (
+                1,
+                "tools/call",
+                json!({"name": "verdict_balance", "arguments": {}}),
+            ),
+            (
+                2,
+                "tools/call",
+                json!({"name": "verdict_plans", "arguments": {}}),
+            ),
+            (
+                3,
+                "tools/call",
+                json!({"name": "verdict_results", "arguments": {"run_id": "job_mock_01"}}),
+            ),
+        ],
+    );
+    assert!(replies[&1]["result"].get("isError").is_none());
+    let mcp = requests_with_token(TOKEN_MCP);
+    let session = mcp[0].header("verdict-mcp-session").unwrap().to_string();
+    let uuid = session.strip_prefix("ses_").unwrap();
+    assert_eq!(uuid.len(), 36, "{session}");
+    assert_eq!(&uuid[14..15], "7", "a UUIDv7: {session}");
+    for r in &mcp {
+        assert_eq!(r.header("user-agent"), Some(user_agent));
+        assert_eq!(r.header("verdict-client"), Some("mcp"), "{}", r.path);
+        assert_eq!(
+            r.header("verdict-mcp-client"),
+            Some("AgentX/2.0beta"),
+            "{}",
+            r.path
+        );
+        assert_eq!(r.header("verdict-mcp-session"), Some(session.as_str()));
+        assert!(
+            r.headers.iter().all(|(k, _)| allowed.contains(&k.as_str())),
+            "{:?}",
+            r.headers
+        );
+    }
+    let mut tools: Vec<&str> = mcp
+        .iter()
+        .filter_map(|r| r.header("verdict-mcp-tool"))
+        .collect();
+    tools.sort_unstable();
+    assert_eq!(
+        tools,
+        ["verdict_balance", "verdict_plans", "verdict_results"]
+    );
+    // `verdict_results` reads the run and then the result: only the first request counts.
+    let results: Vec<&LoggedRequest> = mcp
+        .iter()
+        .filter(|r| r.path.ends_with("job_mock_01"))
+        .collect();
+    assert!(
+        results.len() >= 2,
+        "{:?}",
+        results.iter().map(|r| &r.path).collect::<Vec<_>>()
+    );
+    assert_eq!(results[0].path, "/v1/jobs/job_mock_01");
+    assert_eq!(
+        results[0].header("verdict-mcp-tool"),
+        Some("verdict_results")
+    );
+    assert!(
+        results[1..]
+            .iter()
+            .all(|r| r.header("verdict-mcp-tool").is_none())
+    );
+
+    // `verdict_bench` starts a `verdict bench` process: it sends the MCP metadata, a new
+    // session (a new `verdict mcp` process) and the tool name on its first request only.
+    let replies = mcp_exchange(
+        api,
+        TOKEN_BENCH,
+        &[(
+            1,
+            "tools/call",
+            json!({"name": "verdict_bench", "arguments": {
+                "repo_path": repo.to_str().unwrap(),
+                "base": "main",
+                "candidates": ["opt"]
+            }}),
+        )],
+    );
+    assert!(
+        replies[&1]["result"].get("isError").is_none(),
+        "{}",
+        replies[&1]
+    );
+    let bench = requests_with_token(TOKEN_BENCH);
+    assert!(
+        bench.len() > 1,
+        "{:?}",
+        bench.iter().map(|r| &r.path).collect::<Vec<_>>()
+    );
+    let bench_session = bench[0].header("verdict-mcp-session").unwrap();
+    assert!(bench_session.starts_with("ses_") && bench_session != session);
+    assert_eq!(bench[0].header("verdict-mcp-tool"), Some("verdict_bench"));
+    for r in &bench {
+        assert_eq!(r.header("verdict-client"), Some("mcp"), "{}", r.path);
+        assert_eq!(r.header("verdict-mcp-client"), Some("verdict-tests/1.0.0"));
+        assert_eq!(r.header("verdict-mcp-session"), Some(bench_session));
+        assert!(
+            r.headers.iter().all(|(k, _)| allowed.contains(&k.as_str())),
+            "{:?}",
+            r.headers
+        );
+        assert!(
+            r.headers.iter().all(|(_, v)| !v.contains("headerrepo")),
+            "{:?}",
+            r.headers
+        );
+    }
+    assert!(
+        bench[1..]
+            .iter()
+            .all(|r| r.header("verdict-mcp-tool").is_none())
+    );
+    let _ = fs::remove_dir_all(&tmp);
 }
