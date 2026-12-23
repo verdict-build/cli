@@ -55,8 +55,9 @@ Follow these strictly — violating them silently invalidates measurements or wa
 Check `status` first (`"succeeded"` vs `"failed"` / `"cancelled"` / `stopped_early: true`):
 - **If `status != "succeeded"`:** Never keep a crashing candidate. Inspect `status_reason` and call `verdict logs <run_id>` / `verdict_logs` before retrying.
 - **JSON shape:**
-  - Single candidate: top-level `{ run_id, status, cost_usd, baseline, candidate, comparison, profiling, report_url }`.
-  - Multiple candidates (`2+`): top-level `{ baseline: "<ref>", results: [ { candidate_label, run_id, status, status_reason?, cost_usd, baseline, candidate, comparison, report_url } ] }`.
+  - Single candidate: top-level `{ run_id, status, cost_usd, baseline, candidate, comparison, profiling, checks, report_url }`.
+  - Multiple candidates (`2+`): top-level `{ baseline: "<ref>", results: [ { candidate_label, run_id, status, status_reason?, cost_usd, baseline, candidate, comparison, checks, report_url } ] }`.
+- **Check `checks` before the verdict.** Each entry is `{ id, criterion, title, detail, fix }`: a problem that Verdict found in the run data, such as a cold first round, one round that sets the interval, or a profile that cannot see the work. When `checks` is not empty, the benchmark is weak and the result can be wrong. Do not report the verdict as reliable. Tell the user each problem in plain words, fix the benchmark first with the `verdict-benchmark-quality` skill (`criterion` is the row of its Criteria table), then run the comparison again. The human output starts with the same warning.
 - **Field signs:** `comparison.delta_pct < 0` and `comparison.speedup_ratio > 1.0` mean the candidate is **faster** than baseline (`delta_pct > 0` means slower).
 - **Verdict rules:**
   - **`comparison.confidence_99 == null` (`comparison.verdict == null`, `< 8` completed rounds):** Directional signal only; re-run with `--rounds 10` before concluding.
