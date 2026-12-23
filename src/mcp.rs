@@ -259,6 +259,10 @@ fn format_clean_receipt_json(r: &Value) -> Value {
             "verdict": verdict_field,
         },
         "profiling": profiling,
+        // Problems that make the benchmark weak. Empty when the server found none.
+        "checks": r["checks"]
+            .as_array()
+            .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["slug"].as_str().map(|s| format!("https://verdict.build/r/{s}")),
         "sha256_seal": r["sha256_seal"],
     })
@@ -854,7 +858,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_results",
             "Read Benchmark Result",
-            "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, and optional profiling) for a completed run.",
+            "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, optional profiling, and `checks`: problems that make the benchmark weak) for a completed run. When `checks` is not empty, do not trust the result: fix the benchmark first.",
             READ_ONLY,
             run_id("Run identifier (e.g. `run_9f0d39a5c5`)."),
         ),
@@ -1396,6 +1400,7 @@ fn dispatch_tool(
                 summary["comparison"] = clean["comparison"].clone();
                 summary["baseline_median_ms"] = clean["baseline"]["median_ms"].clone();
                 summary["candidate_median_ms"] = clean["candidate"]["median_ms"].clone();
+                summary["checks"] = clean["checks"].clone();
             }
             Ok(summary)
         }

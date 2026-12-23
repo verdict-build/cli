@@ -17,6 +17,7 @@ A strong benchmark serves maintainers (one local command, a readable result for 
 - The rounds alternate the order of the sides. Each side keeps its directory for all its rounds.
 - A verdict needs at least 8 rounds. Use 10.
 - `--profile runtime` splits user CPU, system CPU and waiting. `--profile symbols` runs `bench` once more under `perf` and lists the functions with the most CPU time. Interpreter time goes to the Python function that runs it.
+- Verdict checks the data of each run for signs of a weak benchmark. `verdict results <run_id> --json` lists them in `checks`; each has a `criterion` (a row of the table below), the measurements (`detail`) and a `fix`. Start from these checks when a report says that a benchmark is weak, and confirm each cause in the benchmark code before you change it.
 - Facts that can change are not in this skill. Get them at run time: plans, limits and prices with `verdict plans --json` and `verdict balance`; the hardware with `verdict results <run_id> --json`; toolchain versions by printing them at the start of `build` and reading `verdict logs <run_id>`.
 
 ## Criteria

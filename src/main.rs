@@ -4048,8 +4048,56 @@ fn format_clean_result_json(r: &Value) -> Value {
             "verdict": verdict_field,
         },
         "profiling": profiling,
+        "checks": bench_checks(r),
         "sha256_seal": r["sha256_seal"],
     })
+}
+
+/// The weak-benchmark checks of a receipt. An empty list when the server found none.
+fn bench_checks(r: &Value) -> Value {
+    match r["checks"].as_array() {
+        Some(list) => Value::Array(list.clone()),
+        None => json!([]),
+    }
+}
+
+/// The warning lines for a receipt with weak-benchmark checks. Empty when there are none.
+fn weak_benchmark_lines(r: &Value) -> Vec<String> {
+    let checks = r["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().trim().to_string();
+    let found: Vec<&Value> = checks
+        .iter()
+        .filter(|c| !text(c, "title").is_empty())
+        .collect();
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let count = if found.len() == 1 {
+        "one problem".to_string()
+    } else {
+        format!("{} problems", found.len())
+    };
+    let mut lines = vec![
+        "⚠ Fix this benchmark before you trust the result.".to_string(),
+        format!("  Verdict found {count} in this run. The result below can be wrong."),
+    ];
+    for c in found {
+        let detail = text(c, "detail");
+        lines.push(format!("  • {} {detail}", text(c, "title")).trim_end().to_string());
+        let fix = text(c, "fix");
+        if !fix.is_empty() {
+            let criterion = c["criterion"]
+                .as_u64()
+                .map(|n| format!(" (criterion {n})"))
+                .unwrap_or_default();
+            lines.push(format!("    Fix: {fix}{criterion}"));
+        }
+    }
+    lines.push(
+        "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks"
+            .to_string(),
+    );
+    lines
 }
 
 fn fmt_cores(n: u32) -> String {
@@ -4828,6 +4876,13 @@ fn print_human_run_summary(
     let col_w = base_row.chars().count().max(cand_row.chars().count()).max(11) + 3;
     let mut footnote: Option<String> = None;
     if let Some(r) = receipt {
+        let weak = weak_benchmark_lines(r);
+        for line in &weak {
+            safe_println(line);
+        }
+        if !weak.is_empty() {
+            safe_println("");
+        }
         let v = &r["verdict"];
         let label = v["verdict_label"].as_str().unwrap_or("Done");
         let ratio = v["speedup_ratio"].as_f64().unwrap_or(1.0);
@@ -4848,6 +4903,8 @@ fn print_human_run_summary(
                     .into(),
             ),
             Some("user_cancelled" | "cancelled") => None,
+            // More rounds do not fix a weak benchmark: the warning above says what does.
+            _ if !weak.is_empty() => None,
             _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
         };
         let mark = if footnote.is_some() { "*" } else { "" };
@@ -5055,6 +5112,55 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+    }
+}
+
+#[cfg(test)]
+mod weak_benchmark_tests {
+    use super::{bench_checks, format_clean_result_json, weak_benchmark_lines};
+    use serde_json::json;
+
+    #[test]
+    fn checks_become_a_warning_and_a_json_field() {
+        let receipt = json!({
+            "slug": "run_0123456789",
+            "verdict": {"completed_rounds": 10, "total_rounds": 10},
+            "hardware": {},
+            "checks": [
+                {"id": "cold_start", "criterion": 4, "title": "Round 1 is a cold start.",
+                 "detail": "Round 1 of abc took 84.5 s.", "fix": "Move one-time work into the build command."},
+                {"id": "future_check", "title": "Something new.", "detail": "", "fix": ""}
+            ]
+        });
+        let lines = weak_benchmark_lines(&receipt);
+        assert_eq!(lines[0], "⚠ Fix this benchmark before you trust the result.");
+        assert_eq!(
+            lines[1],
+            "  Verdict found 2 problems in this run. The result below can be wrong."
+        );
+        assert_eq!(lines[2], "  • Round 1 is a cold start. Round 1 of abc took 84.5 s.");
+        assert_eq!(
+            lines[3],
+            "    Fix: Move one-time work into the build command. (criterion 4)"
+        );
+        assert_eq!(lines[4], "  • Something new.");
+        assert!(lines[5].contains("Copy as prompt"));
+        assert_eq!(
+            format_clean_result_json(&receipt)["checks"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn no_checks_means_no_warning_and_an_empty_list() {
+        let old_server = json!({"verdict": {}, "hardware": {}});
+        assert!(weak_benchmark_lines(&old_server).is_empty());
+        assert_eq!(bench_checks(&old_server), json!([]));
+        assert!(weak_benchmark_lines(&json!({"checks": []})).is_empty());
+        assert!(weak_benchmark_lines(&json!({"checks": [{"title": " "}]})).is_empty());
     }
 }
 
