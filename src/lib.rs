@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod config;
 pub mod local_run;
 pub mod mcp;
+pub mod skills;
 pub mod update;
 
 use serde_json::{Value, json};

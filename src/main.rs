@@ -385,6 +385,12 @@ enum SkillCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Sync already-installed agent skill folders with this CLI's latest skills (auto-updates unmodified files; prompts on local edits).
+    Sync {
+        /// Overwrite skill files that have local modifications without prompting.
+        #[arg(long)]
+        force: bool,
+    },
     /// Print an embedded skill file to stdout.
     Print {
         /// Skill name: `verdict-benchmark` (default) or `verdict-benchmark-quality`.
@@ -4300,15 +4306,49 @@ jobs:
             target_version,
             from_source,
             repo,
-        } => update::run_update(UpdateOptions {
-            check_only: *check,
-            force: *force,
-            target_version: target_version.clone(),
-            from_source: from_source.clone(),
-            repo_override: repo.clone(),
-            as_json: cli.json,
-        }),
+        } => {
+            let in_git = Command::new("git")
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .current_dir(&cwd)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            update::run_update(UpdateOptions {
+                check_only: *check,
+                force: *force,
+                target_version: target_version.clone(),
+                from_source: from_source.clone(),
+                repo_override: repo.clone(),
+                as_json: cli.json,
+                repo_root: in_git.then(|| repo_root.clone()),
+                interactive: io::stdin().is_terminal() && io::stderr().is_terminal(),
+            })
+        }
         Cmd::Skill { action } => match action {
+            SkillCmd::Sync { force } => {
+                let in_git = Command::new("git")
+                    .args(["rev-parse", "--is-inside-work-tree"])
+                    .current_dir(&cwd)
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                let report = verdict_cli::skills::sync_installed_skills(
+                    &verdict_cli::skills::SyncOptions {
+                        repo_root: in_git.then(|| repo_root.clone()),
+                        force: *force,
+                        interactive: io::stdin().is_terminal() && io::stderr().is_terminal(),
+                        as_json: cli.json,
+                    },
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else if report.updated.is_empty() && report.skipped_modified.is_empty() {
+                    if report.up_to_date.is_empty() {
+                        println!("No installed Verdict skill folders found. Run `verdict skill install` to install them.");
+                    } else {
+                        println!("All installed Verdict agent skills are already up to date.");
+                    }
+                }
+                Ok(())
+            }
             SkillCmd::Print { name, file } => {
                 let names: Vec<&str> = mcp::SKILLS.iter().map(|s| s.name).collect();
                 let skill = mcp::skill(name).ok_or_else(|| {
@@ -4370,43 +4410,14 @@ jobs:
                         ));
                     }
                 };
-                // Check every destination first, so that a refused install writes nothing.
-                if !*force {
-                    for rel in &dirs {
-                        for skill in mcp::SKILLS {
-                            for file in skill.files {
-                                let dest = root.join(rel).join(skill.name).join(file.path);
-                                if let Ok(existing) = fs::read_to_string(&dest)
-                                    && existing != file.text
-                                {
-                                    return Err(format!(
-                                        "Skill file at {} has local modifications. Pass `--force` to overwrite it.",
-                                        dest.display()
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                let mut installed: Vec<String> = Vec::new();
-                for rel in dirs {
-                    for skill in mcp::SKILLS {
-                        let dir = root.join(rel).join(skill.name);
-                        for file in skill.files {
-                            let dest = dir.join(file.path);
-                            if let Some(p) = dest.parent() {
-                                fs::create_dir_all(p)
-                                    .map_err(|e| format!("mkdir {}: {e}", p.display()))?;
-                            }
-                            fs::write(&dest, file.text)
-                                .map_err(|e| format!("write {}: {e}", dest.display()))?;
-                        }
-                        installed.push(dir.display().to_string());
-                        if !cli.json {
-                            println!("Installed skill to {}", dir.display());
-                        }
-                    }
-                }
+                let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
+                let installed = verdict_cli::skills::install_skills(
+                    &root,
+                    &dirs,
+                    *force,
+                    interactive,
+                    cli.json,
+                )?;
                 if cli.json {
                     println!(
                         "{}",

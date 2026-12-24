@@ -6,6 +6,7 @@
 //! - Source channel (`--from-source [DIR]`): builds a local checkout in release mode,
 //!   smoke-tests `--version`, and atomically replaces the installed binary.
 
+use crate::skills::{self, SyncOptions, SyncReport};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -213,6 +214,40 @@ pub struct UpdateOptions {
     pub from_source: Option<Option<PathBuf>>,
     pub repo_override: Option<String>,
     pub as_json: bool,
+    pub repo_root: Option<PathBuf>,
+    pub interactive: bool,
+}
+
+/// Invokes the newly installed binary (`<new_exe> skill sync`) so the new release's embedded
+/// skills are synced into every previously installed skill folder (auto-updating unmodified
+/// files and prompting interactively if the user made local edits).
+fn sync_skills_with_new_binary(
+    new_exe: &Path,
+    repo_root: Option<&Path>,
+    force: bool,
+    as_json: bool,
+) -> Option<SyncReport> {
+    let mut cmd = Command::new(new_exe);
+    if let Some(root) = repo_root {
+        cmd.arg("-C").arg(root);
+    }
+    if as_json {
+        cmd.arg("--json");
+    }
+    cmd.arg("skill").arg("sync");
+    if force {
+        cmd.arg("--force");
+    }
+    if as_json {
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&out.stdout).ok()
+    } else {
+        let _ = cmd.status();
+        None
+    }
 }
 
 fn format_update_network_err(err: ureq::Error) -> String {
@@ -256,13 +291,20 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     let homebrew = opts.from_source.is_none() && is_homebrew_managed(&current_exe);
     if homebrew && !opts.check_only {
         return Err(
-            "verdict is managed by Homebrew. Run `brew upgrade verdict-build/tap/verdict` to update."
+            "verdict is managed by Homebrew. Run `brew upgrade verdict-build/tap/verdict && verdict skill sync` to update."
                 .into(),
         );
     }
 
     if let Some(maybe_dir) = opts.from_source {
-        return update_from_source(&current_exe, maybe_dir, opts.check_only, opts.as_json);
+        return update_from_source(
+            &current_exe,
+            maybe_dir,
+            opts.check_only,
+            opts.force,
+            opts.as_json,
+            opts.repo_root.as_deref(),
+        );
     }
 
     let meta = InstallMeta::load();
@@ -340,15 +382,26 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     }
 
     if !newer && !opts.force && opts.target_version.is_none() {
+        // Even when the CLI binary is already up to date, sync any outdated local skill folders.
+        let skill_report = skills::sync_installed_skills(&SyncOptions {
+            repo_root: opts.repo_root.clone(),
+            force: opts.force,
+            interactive: opts.interactive,
+            as_json: opts.as_json,
+        })
+        .unwrap_or_default();
         if opts.as_json {
             let payload = serde_json::json!({
                 "current_version": CURRENT_VERSION,
                 "latest_version": latest_tag.trim_start_matches('v'),
                 "updated": false,
+                "skills": skill_report,
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
-        } else {
+        } else if skill_report.updated.is_empty() && skill_report.skipped_modified.is_empty() {
             println!("Already up to date (verdict v{CURRENT_VERSION}).");
+        } else {
+            println!("CLI is already up to date (verdict v{CURRENT_VERSION}).");
         }
         return Ok(());
     }
@@ -376,16 +429,32 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
         ));
     }
 
+    // Record hashes of any currently-unmodified installed skill directories before replacing the binary.
+    skills::snapshot_current_installed_skills(opts.repo_root.as_deref());
+
     let ver_line = atomic_replace_binary(&current_exe, &bin_bytes)?;
     if opts.as_json {
+        let skill_report = sync_skills_with_new_binary(
+            &current_exe,
+            opts.repo_root.as_deref(),
+            opts.force,
+            true,
+        );
         let payload = serde_json::json!({
             "updated": true,
             "version": ver_line,
             "path": current_exe.display().to_string(),
+            "skills": skill_report,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
         println!("Updated {ver_line} at {}", current_exe.display());
+        let _ = sync_skills_with_new_binary(
+            &current_exe,
+            opts.repo_root.as_deref(),
+            opts.force,
+            false,
+        );
     }
     Ok(())
 }
@@ -409,7 +478,9 @@ fn update_from_source(
     current_exe: &Path,
     maybe_dir: Option<PathBuf>,
     check_only: bool,
+    force: bool,
     as_json: bool,
+    repo_root: Option<&Path>,
 ) -> Result<(), String> {
     let mut meta = InstallMeta::load();
     let repo_dir = maybe_dir
@@ -468,19 +539,23 @@ fn update_from_source(
     let built_bin = target_dir.join("release/verdict");
     let bytes = fs::read(&built_bin)
         .map_err(|e| format!("read built binary {}: {e}", built_bin.display()))?;
+    skills::snapshot_current_installed_skills(repo_root);
     let ver_line = atomic_replace_binary(current_exe, &bytes)?;
 
     meta.source_dir = Some(repo_dir.display().to_string());
     let _ = meta.save();
     if as_json {
+        let skill_report = sync_skills_with_new_binary(current_exe, repo_root, force, true);
         let payload = serde_json::json!({
             "updated": true,
             "version": ver_line,
             "path": current_exe.display().to_string(),
+            "skills": skill_report,
         });
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
         println!("Updated {ver_line} at {}", current_exe.display());
+        let _ = sync_skills_with_new_binary(current_exe, repo_root, force, false);
     }
     Ok(())
 }
