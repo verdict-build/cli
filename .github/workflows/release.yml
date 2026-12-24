@@ -10,6 +10,9 @@ permissions:
 
 jobs:
   # One macOS job builds the two macOS targets: the Apple Silicon runner cross-compiles x86_64.
+  # One x86_64 Linux job builds the two Linux targets: the arm64 runner needs two times as long for
+  # the same build. The linker of the arm64 target is the GNU cross compiler, but the binary is
+  # static and contains the musl libc of the Rust toolchain.
   # Releases build from scratch: no build cache.
   build:
     strategy:
@@ -20,23 +23,26 @@ jobs:
             name: darwin
             targets: aarch64-apple-darwin,x86_64-apple-darwin
           - os: blacksmith-4vcpu-ubuntu-2604
-            name: linux-x86_64
-            targets: x86_64-unknown-linux-musl
-          - os: blacksmith-4vcpu-ubuntu-2404-arm
-            name: linux-arm64
-            targets: aarch64-unknown-linux-musl
+            name: linux
+            targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install musl toolchain on Linux
+      - name: Install the C compilers and the arm64 emulator on Linux
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.targets }}
       - name: Build release CLI
         env:
           TARGETS: ${{ matrix.targets }}
+          CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
+          # The default hardening of the Ubuntu compiler calls glibc functions that musl does not have.
+          CFLAGS_aarch64_unknown_linux_musl: -U_FORTIFY_SOURCE
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
         run: |
           IFS=, read -r -a targets <<<"$TARGETS"
           target_args=()
@@ -62,6 +68,17 @@ jobs:
             cp "$target_dir/$target/dist/verdict" "dist/$asset"
           done
           ls -l dist
+      - name: Start each Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          for file in dist/verdict-linux-*; do
+            if readelf -l "$file" | grep -q INTERP; then
+              echo "::error::$file is not a static binary"
+              exit 1
+            fi
+          done
+          dist/verdict-linux-x86_64 --version
+          qemu-aarch64 dist/verdict-linux-arm64 --version
       - uses: actions/upload-artifact@v4
         with:
           name: verdict-${{ matrix.name }}
