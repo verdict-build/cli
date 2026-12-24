@@ -287,6 +287,18 @@ pub struct SyncOptions {
     pub as_json: bool,
 }
 
+fn format_dir_list(dirs: &[String]) -> String {
+    match dirs {
+        [] => String::new(),
+        [a] => a.clone(),
+        [a, b] => format!("{a} and {b}"),
+        many => {
+            let (init, last) = many.split_at(many.len() - 1);
+            format!("{}, and {}", init.join(", "), last[0])
+        }
+    }
+}
+
 /// Synchronize all already-installed Verdict skill directories with the current binary's
 /// embedded skills:
 /// - Already matching: untouched (no noise).
@@ -296,6 +308,7 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
     let mut manifest = SkillManifest::load();
     let dirs = discover_installed_skill_dirs(opts.repo_root.as_deref(), &manifest);
     let mut report = SyncReport::default();
+    let mut updated_by_skill: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
     let mut manifest_changed = false;
 
     for (dir, skill) in dirs {
@@ -313,12 +326,10 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                 manifest.record_install(&dir, skill);
                 manifest_changed = true;
                 let dir_s = dir.display().to_string();
-                if !opts.as_json {
-                    println!(
-                        "Updated agent skill `{}` to v{CURRENT_VERSION} in {dir_s}",
-                        skill.name
-                    );
-                }
+                updated_by_skill
+                    .entry(skill.name)
+                    .or_default()
+                    .push(dir_s.clone());
                 report.updated.push(dir_s);
             }
             SkillDirStatus::LocallyModified { modified_files } => {
@@ -345,12 +356,10 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                     manifest.record_install(&dir, skill);
                     manifest_changed = true;
                     let dir_s = dir.display().to_string();
-                    if !opts.as_json {
-                        println!(
-                            "Updated agent skill `{}` to v{CURRENT_VERSION} in {dir_s}",
-                            skill.name
-                        );
-                    }
+                    updated_by_skill
+                        .entry(skill.name)
+                        .or_default()
+                        .push(dir_s.clone());
                     report.updated.push(dir_s);
                 } else {
                     let dir_s = dir.display().to_string();
@@ -366,6 +375,20 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                     }
                     report.skipped_modified.push(dir_s);
                 }
+            }
+        }
+    }
+
+    if !opts.as_json {
+        for skill in mcp::SKILLS {
+            if let Some(paths) = updated_by_skill.get(skill.name)
+                && !paths.is_empty()
+            {
+                println!(
+                    "Updated agent skill `{}` to v{CURRENT_VERSION} in {}",
+                    skill.name,
+                    format_dir_list(paths)
+                );
             }
         }
     }
@@ -539,5 +562,18 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_dir_list_joins_paths_naturally() {
+        assert_eq!(format_dir_list(&["/a".into()]), "/a");
+        assert_eq!(
+            format_dir_list(&["/a".into(), "/b".into()]),
+            "/a and /b"
+        );
+        assert_eq!(
+            format_dir_list(&["/a".into(), "/b".into(), "/c".into()]),
+            "/a, /b, and /c"
+        );
     }
 }
