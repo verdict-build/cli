@@ -201,6 +201,10 @@ fn microusd_to_usd(micro: i64) -> f64 {
 }
 
 fn format_clean_receipt_json(r: &Value) -> Value {
+    format_clean_receipt_json_opts(r, false)
+}
+
+fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool) -> Value {
     let v = &r["verdict"];
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
@@ -222,14 +226,12 @@ fn format_clean_receipt_json(r: &Value) -> Value {
     } else {
         Value::Null
     };
-    let profiling = if r["categories"].is_null() && r["symbols"].is_null() {
-        Value::Null
-    } else {
-        json!({
-            "runtime": r["categories"],
-            "symbols": r["symbols"],
-        })
-    };
+    let profiling = crate::format_profiling_json(
+        &r["categories"],
+        &r["symbols"],
+        r["slug"].as_str(),
+        all_symbols,
+    );
     json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
@@ -842,6 +844,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
                     "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "When true (with `wait: true`), return every profiled symbol instead of the default high-signal subset."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
                     "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
@@ -868,7 +871,14 @@ fn tool_definitions() -> Vec<Tool> {
             "Read Benchmark Result",
             "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, optional profiling, and `checks`: problems that make the benchmark weak) for a completed run. When `checks` is not empty, do not trust the result: fix the benchmark first.",
             READ_ONLY,
-            run_id("Run identifier (e.g. `run_9f0d39a5c5`)."),
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "When true, return every profiled symbol instead of the default high-signal subset (top 25 by |delta|, top 15 hottest, top 15 kernel [k])."}
+                },
+                "required": ["run_id"]
+            }),
         ),
         tool_def(
             "verdict_status",
@@ -1223,6 +1233,14 @@ fn dispatch_tool(
             if want_fail_on_reg {
                 cmd.arg("--fail-on-regression");
             }
+            if let Some(v) = args.get("all_symbols") {
+                let Some(b) = v.as_bool() else {
+                    return Err(ToolDispatchErr::ToolError("`all_symbols` must be a boolean.".into()));
+                };
+                if b {
+                    cmd.arg("--all-symbols");
+                }
+            }
             if let Some(ref s) = share_arg {
                 cmd.arg("--share").arg(s);
             }
@@ -1356,10 +1374,16 @@ fn dispatch_tool(
         }
         "verdict_results" => {
             let id = run_id_arg()?;
+            let all_symbols = match args.get("all_symbols") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`all_symbols` must be a boolean.".into())
+                })?,
+            };
             let job_res = api.get_json::<Value>(&format!("/v1/jobs/{id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{id}")) {
                 Ok(raw) => {
-                    let mut clean = format_clean_receipt_json(&raw);
+                    let mut clean = format_clean_receipt_json_opts(&raw, all_symbols);
                     if let Ok(job) = job_res {
                         clean["status"] = job["status"].clone();
                         clean["cost_usd"] =

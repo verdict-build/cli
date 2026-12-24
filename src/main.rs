@@ -131,6 +131,9 @@ enum Cmd {
         /// Exit with non-zero status if any candidate is verified slower (99% confidence). Useful for CI PR gates.
         #[arg(long)]
         fail_on_regression: bool,
+        /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
+        #[arg(long)]
+        all_symbols: bool,
     },
     /// Initialize Verdict configuration for the current repository.
     Init {
@@ -172,6 +175,9 @@ enum Cmd {
     Results {
         /// Run ID (e.g. `run_9f0d39a5c5`).
         run_id: String,
+        /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
+        #[arg(long)]
+        all_symbols: bool,
     },
     /// Inspect live status, queue position, progress, and cost for a run (symmetric with MCP `verdict_status`).
     Status {
@@ -1546,6 +1552,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             if any_failed {
+                if cli.json {
+                    return Err(SILENT_JSON_FAIL.into());
+                }
                 return Err("One or more diagnostic checks failed.".into());
             }
             Ok(())
@@ -1915,6 +1924,7 @@ fn run(cli: Cli) -> Result<(), String> {
             no_build_cache,
             follow,
             fail_on_regression,
+            all_symbols,
         } => {
             let as_json = &cli.json;
             let build_resolved: Option<String> = match (build, build_file) {
@@ -3164,7 +3174,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let mut clean = item
                         .receipt
                         .as_ref()
-                        .map(format_clean_result_json)
+                        .map(|r| format_clean_result_json_opts(r, *all_symbols))
                         .unwrap_or_else(|| json!({}));
                     clean["run_id"] = item.job["id"].clone();
                     clean["status"] = item.job["status"].clone();
@@ -3308,7 +3318,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut row = f
                             .receipt
                             .as_ref()
-                            .map(format_clean_result_json)
+                            .map(|r| format_clean_result_json_opts(r, *all_symbols))
                             .unwrap_or_else(|| json!({}));
                         row["candidate_label"] = Value::String(f.label.clone());
                         row["run_id"] = f.job["id"].clone();
@@ -3413,7 +3423,10 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Results { run_id } => {
+        Cmd::Results {
+            run_id,
+            all_symbols,
+        } => {
             if !run_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -3426,7 +3439,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(raw) => {
                     let job_opt = job_res.ok();
                     if cli.json {
-                        let mut clean = format_clean_result_json(&raw);
+                        let mut clean = format_clean_result_json_opts(&raw, *all_symbols);
                         if let Some(ref job) = job_opt {
                             clean["status"] = job["status"].clone();
                             let charged = job["charged_microusd"].as_i64().unwrap_or(0);
@@ -4450,7 +4463,12 @@ fn parse_log_retention(raw: &str) -> Result<i64, String> {
 
 /// Transform a server receipt into a clean, modern customer-facing JSON result object
 /// with zero internal plumbing (`resctrl`, `refs/verdict/*`, `locked_harness`, or `repo` leaks).
+#[cfg(test)]
 fn format_clean_result_json(r: &Value) -> Value {
+    format_clean_result_json_opts(r, false)
+}
+
+fn format_clean_result_json_opts(r: &Value, all_symbols: bool) -> Value {
     let v = &r["verdict"];
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
@@ -4474,14 +4492,12 @@ fn format_clean_result_json(r: &Value) -> Value {
     } else {
         Value::Null
     };
-    let profiling = if r["categories"].is_null() && r["symbols"].is_null() {
-        Value::Null
-    } else {
-        json!({
-            "runtime": r["categories"],
-            "symbols": r["symbols"],
-        })
-    };
+    let profiling = verdict_cli::format_profiling_json(
+        &r["categories"],
+        &r["symbols"],
+        r["slug"].as_str(),
+        all_symbols,
+    );
     json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
@@ -5574,11 +5590,17 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
     }
 }
 
+/// Sentinel error returned when `--json` already printed a complete structured error/status
+/// JSON object to stdout (such as `verdict doctor --json` with `"ok": false`) and only needs
+/// exit code 1 without emitting a second JSON object on stderr.
+const SILENT_JSON_FAIL: &str = "__VERDICT_SILENT_JSON_FAIL__";
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let as_json = cli.json;
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e == SILENT_JSON_FAIL => ExitCode::from(1),
         Err(e) => {
             let (code, kind) = classify_cli_error(&e);
             let notice = e.strip_prefix(WAITLISTED);
