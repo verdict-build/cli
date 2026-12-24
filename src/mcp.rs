@@ -383,6 +383,9 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
     });
+    if let Some(profile) = crate::profile_label(&job["profile_level"]) {
+        obj["profile"] = json!(profile);
+    }
     if let Some(reason) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_mcp_stop_reason(reason));
     }
