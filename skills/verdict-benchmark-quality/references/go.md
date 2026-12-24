@@ -80,6 +80,9 @@ func BenchmarkCountFields(b *testing.B) {
 
 For Verdict: `-test.bench='^BenchmarkCountFields$/^rows=10000$'`. `math/rand/v2` top-level functions use a random seed: always use `rand.New` with a fixed source. Name sub-benchmarks `key=value` for benchstat.
 
+- **Fixed-work-per-iteration suites:** If each `b.N=1` pass is already a full fixed-work workload (for example a database suite that opens a store, runs a fixed batch, and validates inside `b.StopTimer()`), scale round duration into the 1–5 s sweet spot with `-test.benchtime=1x -test.count=K` rather than `-test.benchtime=Nx -test.count=1`.
+- **External harness via `--mount`:** When mounting an external Go benchmark module into a subdirectory (e.g. `--mount ../ext-bench:_bench`), point its `go.mod` at the parent repository with `go mod edit -replace <your-module>=..` during `--build`, and check `verdict logs <run_id> --phase build` to confirm there is no `go: downloading <your-module>` line (which would benchmark an upstream release against itself instead of `..`).
+
 ## Pitfalls
 
 | Pitfall | Sign | Fix |

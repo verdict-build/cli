@@ -200,11 +200,21 @@ fn microusd_to_usd(micro: i64) -> f64 {
     (micro as f64) / 1_000_000.0
 }
 
-fn format_clean_receipt_json(r: &Value) -> Value {
-    format_clean_receipt_json_opts(r, false)
+fn apply_mcp_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
+    let (display, meta) = crate::format_command_field(cmd, full_commands);
+    target[field] = Value::String(display);
+    if let Some((bytes, sha)) = meta {
+        target[format!("{field}_bytes")] = json!(bytes);
+        target[format!("{field}_sha256")] = Value::String(sha);
+        target[format!("{field}_truncated")] = json!(true);
+    }
 }
 
-fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool) -> Value {
+fn format_clean_receipt_json(r: &Value) -> Value {
+    format_clean_receipt_json_opts(r, false, false)
+}
+
+fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: bool) -> Value {
     let v = &r["verdict"];
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
@@ -232,7 +242,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool) -> Value {
         r["slug"].as_str(),
         all_symbols,
     );
-    json!({
+    let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
         "bench_cmd": r["bench_cmd"],
@@ -267,7 +277,11 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool) -> Value {
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["slug"].as_str().map(|s| format!("https://verdict.build/r/{s}")),
         "sha256_seal": r["sha256_seal"],
-    })
+    });
+    if let Some(bc) = r["bench_cmd"].as_str() {
+        apply_mcp_command_field(&mut out, "bench_cmd", bc, full_commands);
+    }
+    out
 }
 
 /// An agent must not raise the spend limit of its human. Billing is read-only here.
@@ -875,7 +889,8 @@ fn tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                    "all_symbols": {"type": "boolean", "default": false, "description": "When true, return every profiled symbol instead of the default high-signal subset (top 25 by |delta|, top 15 hottest, top 15 kernel [k])."}
+                    "all_symbols": {"type": "boolean", "default": false, "description": "When true, return every profiled symbol instead of the default high-signal subset (top 20 by |delta|, top 15 shared, top 10 hottest, top 10 kernel [k])."},
+                    "full_commands": {"type": "boolean", "default": false, "description": "When true, include full `build_cmd` and `bench_cmd` scripts even when > 1000 bytes."}
                 },
                 "required": ["run_id"]
             }),
@@ -1380,16 +1395,22 @@ fn dispatch_tool(
                     ToolDispatchErr::ToolError("`all_symbols` must be a boolean.".into())
                 })?,
             };
+            let full_commands = match args.get("full_commands") {
+                None => false,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`full_commands` must be a boolean.".into())
+                })?,
+            };
             let job_res = api.get_json::<Value>(&format!("/v1/jobs/{id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{id}")) {
                 Ok(raw) => {
-                    let mut clean = format_clean_receipt_json_opts(&raw, all_symbols);
+                    let mut clean = format_clean_receipt_json_opts(&raw, all_symbols, full_commands);
                     if let Ok(job) = job_res {
                         clean["status"] = job["status"].clone();
                         clean["cost_usd"] =
                             json!(microusd_to_usd(job["charged_microusd"].as_i64().unwrap_or(0)));
                         if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
-                            clean["build_cmd"] = Value::String(bc.to_string());
+                            apply_mcp_command_field(&mut clean, "build_cmd", bc, full_commands);
                         }
                         if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
                             && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)

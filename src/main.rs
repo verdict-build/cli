@@ -134,6 +134,9 @@ enum Cmd {
         /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
         #[arg(long)]
         all_symbols: bool,
+        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 1000 bytes.
+        #[arg(long)]
+        full_commands: bool,
     },
     /// Initialize Verdict configuration for the current repository.
     Init {
@@ -178,11 +181,29 @@ enum Cmd {
         /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
         #[arg(long)]
         all_symbols: bool,
+        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 1000 bytes.
+        #[arg(long)]
+        full_commands: bool,
     },
     /// Inspect live status, queue position, progress, and cost for a run (symmetric with MCP `verdict_status`).
     Status {
         /// Run ID (e.g. `run_9f0d39a5c5`).
         run_id: String,
+    },
+    /// Wait for one or more detached runs to complete and print their results.
+    Wait {
+        /// One or more run IDs (e.g. `run_9f0d39a5c5`).
+        #[arg(required = true)]
+        run_ids: Vec<String>,
+        /// Maximum seconds to wait before returning a timeout error.
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Return every profiled symbol in `--json` output.
+        #[arg(long)]
+        all_symbols: bool,
+        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 1000 bytes.
+        #[arg(long)]
+        full_commands: bool,
     },
     /// View raw build & benchmark stdout/stderr logs for a run (or follow live if active).
     Logs {
@@ -194,6 +215,27 @@ enum Cmd {
         /// Show terse phase timeline milestones instead of raw stdout/stderr logs.
         #[arg(long)]
         events: bool,
+        /// Filter to one phase section (`build`, `bench`, `profile`, `unpack`).
+        #[arg(long, visible_alias = "step")]
+        phase: Option<String>,
+        /// Filter to one side (`baseline` or `candidate`).
+        #[arg(long)]
+        side: Option<String>,
+        /// Filter to one measurement round number (e.g. `--round 1`).
+        #[arg(long)]
+        round: Option<u32>,
+        /// Show only the last N matching lines.
+        #[arg(long, value_name = "LINES")]
+        tail: Option<usize>,
+        /// Fetch only the last N bytes of the raw log directly from the server.
+        #[arg(long, value_name = "BYTES")]
+        tail_bytes: Option<u64>,
+        /// Start reading at this byte offset in the raw log.
+        #[arg(long, value_name = "BYTES")]
+        offset: Option<u64>,
+        /// Maximum bytes to fetch when using `--offset`.
+        #[arg(long, value_name = "BYTES")]
+        max_bytes: Option<u64>,
         /// Omit the TLDR result summary at the end of logs.
         #[arg(long)]
         no_summary: bool,
@@ -1489,14 +1531,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
             }
-            let (skill_ok, skill_detail) = if stale_skills.is_empty() {
-                (true, "up to date".into())
+            let (skill_ok, skill_status, skill_detail) = if stale_skills.is_empty() {
+                (true, "ok", "up to date".into())
             } else {
-                any_failed = true;
+                // Stale local skill files are a non-fatal warning so preflight checks do not abort.
                 (
-                    false,
+                    true,
+                    "warn",
                     format!(
-                        "out of date ({}); run `verdict skill install`",
+                        "out of date ({}); run `verdict skill sync`",
                         stale_skills.join(", ")
                     ),
                 )
@@ -1512,9 +1555,13 @@ fn run(cli: Cli) -> Result<(), String> {
                         "checks": {
                             "api": {"ok": api_ok, "detail": api_detail},
                             "auth": {"ok": auth_ok, "detail": auth_detail},
-                            "git_repo": {"ok": is_git, "root": if is_git { Some(repo_root.display().to_string()) } else { None }},
+                            "git_repo": {
+                                "ok": is_git,
+                                "root": if is_git { Some(repo_root.display().to_string()) } else { None },
+                                "detail": if is_git { None } else { Some("Not inside a git repository (pass `-C <dir>` to target a repository).") },
+                            },
                             "config": {"ok": cfg_ok, "detail": cfg_detail},
-                            "skill": {"ok": skill_ok, "detail": skill_detail},
+                            "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
                         }
                     }))
                     .unwrap()
@@ -1551,10 +1598,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     );
                 } else {
-                    println!("Git repo      not inside a git repository");
+                    println!("Git repo      not inside a git repository (pass `-C <dir>` to target one)");
                 }
-                if !skill_ok {
-                    println!("Agent Skill   FAIL ({skill_detail})");
+                if skill_status == "warn" {
+                    println!("Agent Skill   WARN ({skill_detail})");
                 }
             }
             if any_failed {
@@ -1931,6 +1978,7 @@ fn run(cli: Cli) -> Result<(), String> {
             follow,
             fail_on_regression,
             all_symbols,
+            full_commands,
         } => {
             let as_json = &cli.json;
             let build_resolved: Option<String> = match (build, build_file) {
@@ -2401,6 +2449,19 @@ fn run(cli: Cli) -> Result<(), String> {
                         &format!("{idx}"),
                         |snap| {
                             if !interactive {
+                                // In `--local --json` (unless `--quiet`), emit concise line-buffered
+                                // milestone progress on stderr so long local runs never look hung.
+                                if *as_json && !cli.quiet && snap.phase != "output" {
+                                    let key = format!("{}:{}", snap.phase, snap.message);
+                                    if key != last_non_tty_line {
+                                        let el = fmt_elapsed(snap.elapsed);
+                                        safe_eprintln(&format!(
+                                            "local: {} ({el})",
+                                            snap.message
+                                        ));
+                                        last_non_tty_line = key;
+                                    }
+                                }
                                 return;
                             }
                             let keys = key_guard.poll_keys();
@@ -3180,14 +3241,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     let mut clean = item
                         .receipt
                         .as_ref()
-                        .map(|r| format_clean_result_json_opts(r, *all_symbols))
+                        .map(|r| format_clean_result_json_opts(r, *all_symbols, *full_commands))
                         .unwrap_or_else(|| json!({}));
                     clean["run_id"] = item.job["id"].clone();
                     clean["status"] = item.job["status"].clone();
-                    if let Some(bc) = item.job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
-                        clean["build_cmd"] = Value::String(bc.to_string());
-                    } else if !cfg.build.trim().is_empty() {
-                        clean["build_cmd"] = Value::String(cfg.build.clone());
+                    let effective_build_cmd = item.job["build_cmd"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| (!cfg.build.trim().is_empty()).then_some(cfg.build.as_str()));
+                    if let Some(bc) = effective_build_cmd {
+                        apply_command_field(&mut clean, "build_cmd", bc, *full_commands);
                     }
                     if item.job["build_base_ms"].is_number()
                         || item.job["build_head_ms"].is_number()
@@ -3324,7 +3387,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut row = f
                             .receipt
                             .as_ref()
-                            .map(|r| format_clean_result_json_opts(r, *all_symbols))
+                            .map(|r| format_clean_result_json_opts(r, *all_symbols, *full_commands))
                             .unwrap_or_else(|| json!({}));
                         row["candidate_label"] = Value::String(f.label.clone());
                         row["run_id"] = f.job["id"].clone();
@@ -3432,6 +3495,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Results {
             run_id,
             all_symbols,
+            full_commands,
         } => {
             if !run_id
                 .chars()
@@ -3445,57 +3509,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 Ok(raw) => {
                     let job_opt = job_res.ok();
                     if cli.json {
-                        let mut clean = format_clean_result_json_opts(&raw, *all_symbols);
-                        if let Some(ref job) = job_opt {
-                            clean["status"] = job["status"].clone();
-                            let charged = job["charged_microusd"].as_i64().unwrap_or(0);
-                            clean["cost_usd"] = json!(microusd_to_json_usd(charged));
-                            if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
-                                clean["build_cmd"] = Value::String(bc.to_string());
-                            }
-                            if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
-                                && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)
-                            {
-                                obj.insert("commit".into(), Value::String(sha.to_string()));
-                            }
-                            if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
-                                && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
-                            {
-                                obj.insert("commit".into(), Value::String(sha.to_string()));
-                            }
-                            if job["build_base_ms"].is_number()
-                                || job["build_head_ms"].is_number()
-                                || job["build_cache_hit"].is_boolean()
-                            {
-                                clean["build"] = json!({
-                                    "base_ms": job["build_base_ms"],
-                                    "head_ms": job["build_head_ms"],
-                                    "cache_hit": job["build_cache_hit"],
-                                });
-                            }
-                            clean["logs_truncated"] =
-                                json!(job["logs_truncated"].as_bool().unwrap_or(false));
-                            if let Some(slug) = job["receipt_slug"].as_str() {
-                                clean["report_url"] =
-                                    json!(format!("https://verdict.build/r/{slug}"));
-                            }
-                            if let Some(c_at) = job["created_at"].as_i64() {
-                                clean["created_at"] = json!(c_at);
-                            }
-                            if let Some(r) =
-                                job["status_reason"].as_str().filter(|s| !s.is_empty())
-                            {
-                                clean["status_reason"] = Value::String(friendly_stop_reason(r));
-                            }
-                            if job["status"].as_str() != Some("succeeded") {
-                                clean["stopped_early"] = json!(true);
-                                if let Some(comp) =
-                                    clean.get_mut("comparison").and_then(Value::as_object_mut)
-                                {
-                                    comp.insert("verdict".into(), Value::Null);
-                                }
-                            }
-                        }
+                        let clean = build_enriched_result_json(
+                            &raw,
+                            job_opt.as_ref(),
+                            *all_symbols,
+                            *full_commands,
+                        );
                         safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                     } else {
                         let (base_lbl, head_lbl) = resolve_summary_labels(job_opt.as_ref(), &raw);
@@ -3725,10 +3744,153 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Cmd::Wait {
+            run_ids,
+            timeout,
+            all_symbols,
+            full_commands,
+        } => {
+            for rid in run_ids {
+                if !is_valid_run_id(rid) {
+                    return Err(format!("Invalid run ID `{rid}`."));
+                }
+            }
+            let (api, _) = resolve_client(&cli)?;
+            let started = Instant::now();
+            let deadline = timeout.map(|s| started + Duration::from_secs(s));
+            let mut last_state: Vec<String> = vec![String::new(); run_ids.len()];
+            let mut final_jobs: Vec<Option<Value>> = vec![None; run_ids.len()];
+
+            loop {
+                let mut all_done = true;
+                for (i, rid) in run_ids.iter().enumerate() {
+                    if final_jobs[i].is_some() {
+                        continue;
+                    }
+                    let job: Value = api.get_json_with_retry(&format!("/v1/jobs/{rid}"), 10)?;
+                    let st = job["status"].as_str().unwrap_or("unknown").to_string();
+                    let phase_msg = job["progress"]["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string();
+                    let state_key = format!("{st}:{phase_msg}");
+                    if state_key != last_state[i] && !cli.quiet {
+                        let el = fmt_elapsed(started.elapsed());
+                        if phase_msg.is_empty() {
+                            safe_eprintln(&format!("▸ {rid}  {st} ({el})"));
+                        } else {
+                            let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
+                            safe_eprintln(&format!("▸ {rid}  {pct}% · {phase_msg} ({el})"));
+                        }
+                        last_state[i] = state_key;
+                    }
+                    if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                        final_jobs[i] = Some(job);
+                    } else {
+                        all_done = false;
+                    }
+                }
+                if all_done {
+                    break;
+                }
+                if let Some(dl) = deadline
+                    && Instant::now() >= dl
+                {
+                    let pending: Vec<&str> = run_ids
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| final_jobs[*i].is_none())
+                        .map(|(_, r)| r.as_str())
+                        .collect();
+                    return Err(format!(
+                        "Timed out waiting for run(s): {}. They are still running; check with `verdict status <run_id>`.",
+                        pending.join(", ")
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+
+            let mut results_json: Vec<Value> = Vec::with_capacity(run_ids.len());
+            let mut any_failed = false;
+            for (i, rid) in run_ids.iter().enumerate() {
+                let job = final_jobs[i].as_ref().unwrap();
+                let st = job["status"].as_str().unwrap_or("unknown");
+                if st != "succeeded" {
+                    any_failed = true;
+                }
+                let receipt = api.get_json::<Value>(&format!("/v1/receipts/{rid}")).ok();
+                if cli.json {
+                    let entry = match receipt {
+                        Some(ref r) => build_enriched_result_json(
+                            r,
+                            Some(job),
+                            *all_symbols,
+                            *full_commands,
+                        ),
+                        None => {
+                            let mut out = sanitize_run_json(job);
+                            out["logs_truncated"] =
+                                json!(job["logs_truncated"].as_bool().unwrap_or(false));
+                            out
+                        }
+                    };
+                    results_json.push(entry);
+                } else {
+                    if run_ids.len() > 1 {
+                        safe_println(&format!("\n=== {rid} ({st}) ==="));
+                    }
+                    if let Some(ref r) = receipt {
+                        let (base_lbl, head_lbl) = resolve_summary_labels(Some(job), r);
+                        let report_url = job["receipt_slug"]
+                            .as_str()
+                            .or_else(|| r["slug"].as_str())
+                            .map(|s| format!("https://verdict.build/r/{s}"));
+                        print_human_run_summary(
+                            Some(r),
+                            Some(job),
+                            &base_lbl,
+                            &head_lbl,
+                            report_url.as_deref(),
+                            None,
+                            true,
+                            true,
+                        );
+                    } else {
+                        let reason = friendly_stop_reason(
+                            job["status_reason"].as_str().unwrap_or(st),
+                        );
+                        safe_println(&format!("Run {rid} ended with status `{st}`: {reason}"));
+                    }
+                }
+            }
+            if cli.json {
+                if results_json.len() == 1 {
+                    safe_println(&serde_json::to_string_pretty(&results_json[0]).unwrap());
+                } else {
+                    safe_println(
+                        &serde_json::to_string_pretty(&json!({"results": results_json})).unwrap(),
+                    );
+                }
+            }
+            if any_failed {
+                if cli.json {
+                    return Err(SILENT_JSON_FAIL.into());
+                }
+                return Err("One or more runs did not succeed.".into());
+            }
+            Ok(())
+        }
         Cmd::Logs {
             run_id,
             follow,
             events,
+            phase,
+            side,
+            round,
+            tail,
+            tail_bytes,
+            offset,
+            max_bytes,
             no_summary,
         } => {
             if !is_valid_run_id(run_id) {
@@ -3987,7 +4149,43 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
+            let has_section_or_line_filter =
+                phase.is_some() || side.is_some() || round.is_some() || tail.is_some();
+            let has_byte_range =
+                tail_bytes.is_some() || offset.is_some() || max_bytes.is_some();
+
             if !*follow && !*events {
+                // Direct byte-range query when `--tail-bytes` or `--offset`/`--max-bytes` is used without section filters.
+                if has_byte_range && !has_section_or_line_filter {
+                    let query = if let Some(tb) = tail_bytes {
+                        format!("/v1/jobs/{run_id}/raw-logs?tail={tb}")
+                    } else {
+                        let off = offset.unwrap_or(0);
+                        match max_bytes {
+                            Some(mb) => format!("/v1/jobs/{run_id}/raw-logs?offset={off}&limit={mb}"),
+                            None => format!("/v1/jobs/{run_id}/raw-logs?offset={off}"),
+                        }
+                    };
+                    let res: Value = api.get_json(&query)?;
+                    let clean = strip_terminal_escapes(res["raw_log"].as_str().unwrap_or(""));
+                    if cli.json {
+                        let mut out = res.clone();
+                        out["raw_log"] = Value::String(clean);
+                        safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                    } else {
+                        let mut out = io::stdout().lock();
+                        let _ = write!(out, "{clean}");
+                        if !clean.is_empty() && !clean.ends_with('\n') {
+                            let _ = writeln!(out);
+                        }
+                        let _ = out.flush();
+                        if let Some(notice) = res["notice"].as_str() {
+                            safe_eprintln(&format!("\n{notice}"));
+                        }
+                    }
+                    return Ok(());
+                }
+
                 // Default: stream the ENTIRE log (up to 2 GiB) without paging or 10 MiB caps!
                 if let Ok(resp) = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream")) {
                     use std::io::Read;
@@ -3997,22 +4195,43 @@ fn run(cli: Cli) -> Result<(), String> {
                     let log_limit_reached = resp
                         .header("x-verdict-log-limit-reached")
                         .is_some_and(|s| s == "true");
-                    if cli.json {
+                    if cli.json || has_section_or_line_filter {
                         let mut raw_bytes = Vec::new();
                         resp.into_reader()
                             .read_to_end(&mut raw_bytes)
                             .map_err(|e| format!("Failed while reading log stream: {e}"))?;
-                        let clean = strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
-                                "run_id": run_id,
-                                "raw_log": clean,
-                                "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
-                                "truncated": log_limit_reached,
-                                "log_limit_reached": log_limit_reached,
-                            }))
-                            .unwrap(),
-                        );
+                        let clean_full = strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
+                        let filtered = if has_section_or_line_filter {
+                            verdict_cli::filter_log_sections(
+                                &clean_full,
+                                phase.as_deref(),
+                                side.as_deref(),
+                                *round,
+                                *tail,
+                            )
+                        } else {
+                            clean_full
+                        };
+                        if cli.json {
+                            safe_println(
+                                &serde_json::to_string_pretty(&json!({
+                                    "run_id": run_id,
+                                    "raw_log": filtered,
+                                    "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
+                                    "filtered": has_section_or_line_filter,
+                                    "truncated": log_limit_reached,
+                                    "log_limit_reached": log_limit_reached,
+                                }))
+                                .unwrap(),
+                            );
+                        } else {
+                            let mut out = io::stdout().lock();
+                            let _ = write!(out, "{filtered}");
+                            if !filtered.is_empty() && !filtered.ends_with('\n') {
+                                let _ = writeln!(out);
+                            }
+                            let _ = out.flush();
+                        }
                     } else {
                         let mut reader = resp.into_reader();
                         let mut buf = [0u8; 65_536];
@@ -4472,14 +4691,82 @@ fn parse_log_retention(raw: &str) -> Result<i64, String> {
     verdict_cli::config::parse_log_retention_spec(raw)
 }
 
+/// Set `field` (`build_cmd` or `bench_cmd`) on `target`, summarizing scripts > 1,000 bytes
+/// with `*_bytes`, `*_sha256`, and `*_truncated` unless `full_commands` is true.
+fn apply_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
+    let (display, meta) = verdict_cli::format_command_field(cmd, full_commands);
+    target[field] = Value::String(display);
+    if let Some((bytes, sha)) = meta {
+        target[format!("{field}_bytes")] = json!(bytes);
+        target[format!("{field}_sha256")] = Value::String(sha);
+        target[format!("{field}_truncated")] = json!(true);
+    }
+}
+
+/// Enrich a cleaned receipt JSON with job metadata (`status`, `cost_usd`, `build_cmd`,
+/// `baseline.commit`, `candidate.commit`, `build`, `logs_truncated`, `report_url`).
+fn build_enriched_result_json(
+    raw_receipt: &Value,
+    job_opt: Option<&Value>,
+    all_symbols: bool,
+    full_commands: bool,
+) -> Value {
+    let mut clean = format_clean_result_json_opts(raw_receipt, all_symbols, full_commands);
+    if let Some(job) = job_opt {
+        clean["status"] = job["status"].clone();
+        let charged = job["charged_microusd"].as_i64().unwrap_or(0);
+        clean["cost_usd"] = json!(microusd_to_json_usd(charged));
+        if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
+            apply_command_field(&mut clean, "build_cmd", bc, full_commands);
+        }
+        if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
+            && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)
+        {
+            obj.insert("commit".into(), Value::String(sha.to_string()));
+        }
+        if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
+            && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
+        {
+            obj.insert("commit".into(), Value::String(sha.to_string()));
+        }
+        if job["build_base_ms"].is_number()
+            || job["build_head_ms"].is_number()
+            || job["build_cache_hit"].is_boolean()
+        {
+            clean["build"] = json!({
+                "base_ms": job["build_base_ms"],
+                "head_ms": job["build_head_ms"],
+                "cache_hit": job["build_cache_hit"],
+            });
+        }
+        clean["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
+        if let Some(slug) = job["receipt_slug"].as_str() {
+            clean["report_url"] = json!(format!("https://verdict.build/r/{slug}"));
+        }
+        if let Some(c_at) = job["created_at"].as_i64() {
+            clean["created_at"] = json!(c_at);
+        }
+        if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
+            clean["status_reason"] = Value::String(friendly_stop_reason(r));
+        }
+        if job["status"].as_str() != Some("succeeded") {
+            clean["stopped_early"] = json!(true);
+            if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
+                comp.insert("verdict".into(), Value::Null);
+            }
+        }
+    }
+    clean
+}
+
 /// Transform a server receipt into a clean, modern customer-facing JSON result object
 /// with zero internal plumbing (`resctrl`, `refs/verdict/*`, `locked_harness`, or `repo` leaks).
 #[cfg(test)]
 fn format_clean_result_json(r: &Value) -> Value {
-    format_clean_result_json_opts(r, false)
+    format_clean_result_json_opts(r, false, false)
 }
 
-fn format_clean_result_json_opts(r: &Value, all_symbols: bool) -> Value {
+fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bool) -> Value {
     let v = &r["verdict"];
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
@@ -4509,7 +4796,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool) -> Value {
         r["slug"].as_str(),
         all_symbols,
     );
-    json!({
+    let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
         "bench_cmd": r["bench_cmd"],
@@ -4540,7 +4827,11 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool) -> Value {
         "profiling": profiling,
         "checks": bench_checks(r),
         "sha256_seal": r["sha256_seal"],
-    })
+    });
+    if let Some(bc) = r["bench_cmd"].as_str() {
+        apply_command_field(&mut out, "bench_cmd", bc, full_commands);
+    }
+    out
 }
 
 /// The weak-benchmark checks of a receipt. An empty list when the server found none.
@@ -5439,6 +5730,50 @@ fn print_human_run_summary(
             fmt_duration_ms(base_ms)
         ));
         safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+
+        if let Some(cats) = r["categories"].as_array().filter(|a| !a.is_empty()) {
+            let mut parts: Vec<String> = Vec::new();
+            for c in cats {
+                let name = c["category"].as_str().unwrap_or("");
+                let b = c["base_ms"].as_f64().unwrap_or(0.0);
+                let h = c["head_ms"].as_f64().unwrap_or(0.0);
+                let d = c["delta_pct"].as_f64().unwrap_or(0.0);
+                let label = match name {
+                    "user_compute" => "user",
+                    "kernel_io" => "kernel",
+                    "wait_idle" => "wait",
+                    other => other,
+                };
+                parts.push(format!(
+                    "{label} {} -> {} ({d:+.1}%)",
+                    fmt_duration_ms(b),
+                    fmt_duration_ms(h)
+                ));
+            }
+            safe_println(&format!("{:<col_w$}{}", "Runtime", parts.join(" · ")));
+        }
+
+        if let Some(syms) = r["symbols"].as_array().filter(|a| !a.is_empty()) {
+            let shown = syms.len().min(6);
+            safe_println(&format!(
+                "{:<col_w$}top {shown} of {} symbols:",
+                "Symbols",
+                syms.len()
+            ));
+            for s in syms.iter().take(shown) {
+                let sym = s["symbol"].as_str().unwrap_or("unknown");
+                let b = s["base_ms"].as_f64().unwrap_or(0.0);
+                let h = s["head_ms"].as_f64().unwrap_or(0.0);
+                let d = s["delta_pct"].as_f64().unwrap_or(0.0);
+                safe_println(&format!(
+                    "{:<col_w$}  {:<38} {} -> {} ({d:+.1}%)",
+                    "",
+                    truncate_display_label(sym, 38),
+                    fmt_duration_ms(b),
+                    fmt_duration_ms(h)
+                ));
+            }
+        }
     }
     if let Some(j) = job {
         let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
