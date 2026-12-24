@@ -181,6 +181,7 @@ pub struct BundleArtifact {
     pub included_files: usize,
     pub skipped_denied: usize,
     pub excluded_samples: Vec<String>,
+    pub skipped_submodules: Vec<String>,
     pub base_commit_sha: String,
     pub head_commit_sha: String,
     pub base_dirty: bool,
@@ -220,6 +221,187 @@ fn make_orphan_commit(repo: &Path, tree_sha: &str, msg: &str) -> Result<String, 
     .map(|s| s.trim().to_string())
 }
 
+/// An external local file or directory mounted identically into both baseline and candidate
+/// trees at `dest_subdir` inside the bundle (supports split library + private harness repos
+/// and uncommitted edits in the external harness).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountSpec {
+    pub source: PathBuf,
+    pub dest_subdir: String,
+}
+
+/// Parse `--mount <local-path>:<subdir>` into a validated `MountSpec`.
+pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
+    let trimmed = raw.trim();
+    let Some((src_raw, dst_raw)) = trimmed.rsplit_once(':') else {
+        return Err(format!(
+            "Invalid `--mount {raw}`: expected `<local-path>:<subdir>` (e.g. `../kvbench:_kvbench`)."
+        ));
+    };
+    let src_s = src_raw.trim();
+    let dst_s = dst_raw.trim().replace('\\', "/");
+    let dst_clean = dst_s.trim_matches('/');
+    if src_s.is_empty() || dst_clean.is_empty() {
+        return Err(format!(
+            "Invalid `--mount {raw}`: both `<local-path>` and `<subdir>` must be non-empty."
+        ));
+    }
+    if dst_raw.trim().starts_with('/')
+        || dst_clean
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
+    {
+        return Err(format!(
+            "Invalid `--mount` destination `{dst_raw}`: must be a clean relative path inside the repository (no leading `/`, `..`, or `.git`)."
+        ));
+    }
+    let src_path = if Path::new(src_s).is_absolute() {
+        PathBuf::from(src_s)
+    } else {
+        cwd.join(src_s)
+    };
+    if !src_path.exists() {
+        return Err(format!(
+            "`--mount` source path `{src_s}` does not exist."
+        ));
+    }
+    let canon = fs::canonicalize(&src_path).unwrap_or(src_path);
+    Ok(MountSpec {
+        source: canon,
+        dest_subdir: dst_clean.to_string(),
+    })
+}
+
+fn collect_plain_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
+    for entry in fs::read_dir(cur).map_err(|e| format!("read {}: {e}", cur.display()))? {
+        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+        let name = entry.file_name();
+        if name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+        if meta.file_type().is_dir() {
+            collect_plain_files(root, &path, out)?;
+        } else if (meta.file_type().is_file() || meta.file_type().is_symlink())
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    Ok(())
+}
+
+fn file_git_mode(path: &Path) -> &'static str {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return "100644";
+    };
+    if meta.file_type().is_symlink() {
+        return "120000";
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return "100755";
+        }
+    }
+    "100644"
+}
+
+/// Stage external `--mount` files directly into `repo_root`'s object store and the isolated
+/// temporary `GIT_INDEX_FILE` without mutating either repository's working tree or index.
+fn stage_mounts_into_index(
+    repo_root: &Path,
+    idx_str: &str,
+    mounts: &[MountSpec],
+    exclude_patterns: &[String],
+    excluded_set: &mut BTreeSet<String>,
+) -> Result<usize, String> {
+    let mut added = 0usize;
+    for m in mounts {
+        let meta = fs::symlink_metadata(&m.source)
+            .map_err(|e| format!("stat mount `{}`: {e}", m.source.display()))?;
+        let pairs: Vec<(PathBuf, String)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            vec![(m.source.clone(), m.dest_subdir.clone())]
+        } else {
+            let rels: Vec<String> = if m.source.join(".git").exists() {
+                git_out(
+                    &m.source,
+                    &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                    &[],
+                )?
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+            } else {
+                let mut v = Vec::new();
+                collect_plain_files(&m.source, &m.source, &mut v)?;
+                v.sort();
+                v
+            };
+            rels.into_iter()
+                .filter_map(|rel| {
+                    let abs = m.source.join(&rel);
+                    let keep = fs::symlink_metadata(&abs)
+                        .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
+                        .unwrap_or(false);
+                    keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir)))
+                })
+                .collect()
+        };
+
+        for (abs_path, dest_rel) in pairs {
+            if is_excluded_path(&dest_rel, exclude_patterns) {
+                excluded_set.insert(dest_rel);
+                continue;
+            }
+            let mode = file_git_mode(&abs_path);
+            let blob_sha = if mode == "120000" {
+                let target = fs::read_link(&abs_path)
+                    .map_err(|e| format!("readlink {}: {e}", abs_path.display()))?;
+                let mut cmd = Command::new("git");
+                cmd.args(["hash-object", "-w", "--stdin"])
+                    .current_dir(repo_root)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = cmd.spawn().map_err(|e| format!("spawn git hash-object: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(target.to_string_lossy().as_bytes());
+                }
+                let out = child
+                    .wait_with_output()
+                    .map_err(|e| format!("wait git hash-object: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!(
+                        "git hash-object failed for symlink {}: {}",
+                        abs_path.display(),
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ));
+                }
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            } else {
+                let abs_s = abs_path.to_string_lossy().to_string();
+                git_out(repo_root, &["hash-object", "-w", "--", &abs_s], &[])?
+                    .trim()
+                    .to_string()
+            };
+            let cacheinfo = format!("{mode},{blob_sha},{dest_rel}");
+            git_out(
+                repo_root,
+                &["update-index", "--add", "--cacheinfo", &cacheinfo],
+                &[("GIT_INDEX_FILE", idx_str)],
+            )?;
+            added += 1;
+        }
+    }
+    Ok(added)
+}
+
 /// Snapshot a working tree / git worktree directory into an orphan root commit (zero parent history!)
 /// without modifying the directory's real git index or HEAD. Preserves tracked symlinks and strictly
 /// strips `exclude_patterns`. Returns `(orphan_commit_sha, source_head_sha, included_files, skipped_denied, samples)`.
@@ -227,6 +409,7 @@ fn snapshot_worktree(
     wt_dir: &Path,
     nonce: &str,
     exclude_patterns: &[String],
+    mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     let raw_files = git_out(
         wt_dir,
@@ -271,6 +454,7 @@ fn snapshot_worktree(
         }
     }
 
+    let mounted_count = stage_mounts_into_index(wt_dir, &idx_str, mounts, exclude_patterns, &mut excluded_set)?;
     let tree_res = git_out(wt_dir, &["write-tree"], &[("GIT_INDEX_FILE", &idx_str)]);
     let _ = fs::remove_file(&tmp_idx);
     let tree = tree_res?.trim().to_string();
@@ -284,7 +468,7 @@ fn snapshot_worktree(
     // Orphan root commit: zero parent history leaves the user's machine!
     let snap_commit = make_orphan_commit(wt_dir, &tree, "verdict working tree snapshot")?;
 
-    Ok((snap_commit, source_head, is_dirty, keep.len(), excluded_set))
+    Ok((snap_commit, source_head, is_dirty, keep.len() + mounted_count, excluded_set))
 }
 
 /// Snapshot a committed git ref into a filtered orphan root commit (zero parent history,
@@ -294,6 +478,7 @@ fn snapshot_git_ref(
     ref_spec: &str,
     nonce: &str,
     exclude_patterns: &[String],
+    mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     if git_out(repo_root, &["rev-parse", "--is-inside-work-tree"], &[]).is_err() {
         return Err(
@@ -368,13 +553,14 @@ fn snapshot_git_ref(
         }
     }
 
+    let mounted_count = stage_mounts_into_index(repo_root, &idx_str, mounts, exclude_patterns, &mut excluded_set)?;
     let tree_res = git_out(repo_root, &["write-tree"], &[("GIT_INDEX_FILE", &idx_str)]);
     let _ = fs::remove_file(&tmp_idx);
     let tree = tree_res?.trim().to_string();
 
     // Orphan root commit: strips ALL git history (works cleanly on shallow clones and never leaks deleted secrets).
     let orphan_sha = make_orphan_commit(repo_root, &tree, "verdict ref snapshot")?;
-    Ok((orphan_sha, real_sha, false, included, excluded_set))
+    Ok((orphan_sha, real_sha, false, included + mounted_count, excluded_set))
 }
 
 /// Resolve a `DiffTarget` to an orphan filtered commit SHA present in `repo_root`'s object database.
@@ -383,12 +569,13 @@ fn resolve_target_commit(
     target: &DiffTarget,
     nonce: &str,
     exclude_patterns: &[String],
+    mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     match target {
-        DiffTarget::GitRef(r) => snapshot_git_ref(repo_root, r, nonce, exclude_patterns),
+        DiffTarget::GitRef(r) => snapshot_git_ref(repo_root, r, nonce, exclude_patterns, mounts),
         DiffTarget::Worktree { dir, .. } => {
             let (orphan_sha, real_sha, is_dirty, included, excluded_set) =
-                snapshot_worktree(dir, nonce, exclude_patterns)?;
+                snapshot_worktree(dir, nonce, exclude_patterns, mounts)?;
             // If `dir` is an independent clone, fetch the orphan commit object into `repo_root`.
             if git_out(
                 repo_root,
@@ -430,6 +617,26 @@ pub fn create_clean_bundle_targets(
     exclude_patterns: &[String],
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
+    create_clean_bundle_targets_with_mounts(
+        repo_root,
+        base_target,
+        head_target,
+        exclude_patterns,
+        &[],
+        out_bundle,
+    )
+}
+
+/// Package `(base_target, head_target)` plus optional `--mount <local-path>:<subdir>` overlays
+/// staged identically into both baseline and candidate trees.
+pub fn create_clean_bundle_targets_with_mounts(
+    repo_root: &Path,
+    base_target: &DiffTarget,
+    head_target: &DiffTarget,
+    exclude_patterns: &[String],
+    mounts: &[MountSpec],
+    out_bundle: &Path,
+) -> Result<BundleArtifact, String> {
     let nonce = unique_run_nonce();
     let (base_orphan, base_real_sha, base_dirty, _, mut excluded_set) =
         resolve_target_commit(
@@ -437,6 +644,7 @@ pub fn create_clean_bundle_targets(
             base_target,
             &format!("{nonce}-base"),
             exclude_patterns,
+            mounts,
         )?;
     let (head_orphan, head_real_sha, head_dirty, head_included, head_excluded) =
         resolve_target_commit(
@@ -444,10 +652,25 @@ pub fn create_clean_bundle_targets(
             head_target,
             &format!("{nonce}-head"),
             exclude_patterns,
+            mounts,
         )?;
     excluded_set.extend(head_excluded);
     let skipped_denied = excluded_set.len();
-    let excluded_samples: Vec<String> = excluded_set.into_iter().take(20).collect();
+    // Preserve the complete list of excluded files — never silently truncate to 20.
+    let excluded_samples: Vec<String> = excluded_set.into_iter().collect();
+    // Detect git submodules (gitlink mode 160000) so the user knows they are not bundled.
+    let skipped_submodules: Vec<String> = git_out(repo_root, &["ls-files", "--stage"], &[])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            if meta.starts_with("160000 ") {
+                Some(path.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
 
     // Per-run unique snapshot refs eliminate concurrent `verdict bench` races in the same repo!
     let base_ref = format!("refs/verdict/snap-{nonce}-base");
@@ -486,6 +709,7 @@ pub fn create_clean_bundle_targets(
         included_files: head_included,
         skipped_denied,
         excluded_samples,
+        skipped_submodules,
         base_commit_sha: base_real_sha,
         head_commit_sha: head_real_sha,
         base_dirty,
@@ -516,7 +740,8 @@ pub fn create_clean_bundle(
 
 #[cfg(test)]
 mod tests {
-    use super::is_excluded_path;
+    use super::{is_excluded_path, parse_mount_spec};
+    use std::fs;
 
     #[test]
     fn allow_patterns_upload_only_the_named_paths() {
@@ -531,5 +756,19 @@ mod tests {
         assert!(is_excluded_path("certs/server.pem", &pats));
         pats.push("!.git".into());
         assert!(is_excluded_path(".git/config", &pats));
+    }
+
+    #[test]
+    fn parse_mount_spec_validates_source_and_dest() {
+        let root = std::env::temp_dir().join(format!("verdict-mount-test-{}", std::process::id()));
+        let ext = root.join("kvbench");
+        fs::create_dir_all(&ext).unwrap();
+        let spec = parse_mount_spec(&root, "kvbench:_kvbench").unwrap();
+        assert_eq!(spec.dest_subdir, "_kvbench");
+        assert!(spec.source.ends_with("kvbench"));
+        assert!(parse_mount_spec(&root, "kvbench:../escape").is_err());
+        assert!(parse_mount_spec(&root, "kvbench:/abs").is_err());
+        assert!(parse_mount_spec(&root, "missing:_kvbench").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -87,7 +87,7 @@ For Verdict: `-test.bench='^BenchmarkCountFields$/^rows=10000$'`. `math/rand/v2`
 | `b.N` loop that discards the result of a small inlined function | About 0.26 ns/op: an empty counting loop. | Use `b.Loop`, or add `s += f(in[i%len(in)])` and `sink = s` (package variable) after the loop. |
 | `b.Loop` that calls a pure function with the same argument each iteration | Time does not grow with the input. The call is computed once. | Feed inputs from a slice or file read at run time. Check the result with `b.Fatalf`. |
 | Any result below about 1 ns/op | The call is gone. | `go test -c -o /tmp/x.test ./pkg && go tool objdump -s 'BenchmarkSum$' /tmp/x.test` |
-| `b.StopTimer()`/`b.StartTimer()` in each iteration | Each call stops the world. Verdict's wall time includes it. `b.Loop()` fails if the timer is stopped. | Prepare inputs before the loop. Call `b.StartTimer()` before the next `b.Loop()`. |
+| `b.StopTimer()`/`b.StartTimer()` in each iteration | Each call stops the world. Verdict's wall time includes the stopped intervals. Entering `b.Loop()` while the timer is stopped fails. | Prepare inputs before the loop. Keep `b.StartTimer()` active before entering `b.Loop()`. |
 | Old `go` line | `b.Loop` does not compile. | Use `b.N` with `b.ResetTimer()`. Do not raise the `go` line without the user's agreement: it changes the language version of the module. |
 | Map iteration in measured code or input generation | Work differs between rounds. | Sort the keys, or use a slice. |
 | `default.pgo` in a main package | `go build` uses it (`-pgo=auto`). `go test -c` does not use it for the package under test. | To match a PGO release, pass `-pgo=<path>` to `go test -c`. If the candidate changes the profile, tell the user it is part of the change. |

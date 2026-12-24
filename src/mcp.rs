@@ -825,7 +825,14 @@ fn tool_definitions() -> Vec<Tool> {
                         "description": "One or more candidate targets to compare against `base`."
                     },
                     "build": {"type": "string", "description": "Optional build command override (runs once per target, not timed)."},
+                    "build_file": {"type": "string", "description": "Optional path to a local script/file whose contents are used as the build command (mutually exclusive with `build`)."},
                     "bench": {"type": "string", "description": "Optional benchmark command override (fixed-work command)."},
+                    "bench_file": {"type": "string", "description": "Optional path to a local script/file whose contents are used as the benchmark command (mutually exclusive with `bench`)."},
+                    "mounts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional external local paths to mount identically into both baseline & candidate trees (`<local-path>:<subdir>`, e.g. `../kvbench:_kvbench`)."
+                    },
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
@@ -846,12 +853,13 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent benchmark runs, their status, targets, cost, and report URLs.",
+            "List recent benchmark runs, their status, targets, cost, and report URLs. Returns `total`, `has_more`, and `next_cursor` when more runs exist.",
             READ_ONLY,
             json!({
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum number of recent runs to return (default 20)."}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of recent runs to return per page (default 20, max 500)."},
+                    "cursor": {"type": "integer", "minimum": 1, "description": "Optional `next_cursor` from a previous `verdict_runs` response to load older runs."}
                 }
             }),
         ),
@@ -872,14 +880,16 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Fetch raw build and benchmark logs (or phase events) for a run.",
+            "Fetch raw build and benchmark logs (up to 2 GiB per run, stored incrementally in Cloudflare R2) or phase events. Returns the full log when it fits in `max_bytes`; otherwise returns an explicit byte range with `truncated: true`, `total_bytes`, `next_offset`, and exact instructions to fetch remaining chunks (or run `verdict logs <run_id>` for unpaginated streaming).",
             READ_ONLY,
             json!({
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                    "after": {"type": "integer", "minimum": 0, "description": "Optional event cursor when streaming phase events."},
-                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 262144, "description": "Maximum log bytes to return from the tail (default 32768)."}
+                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset to start reading from (default 0). Pass `next_offset` from a previous response to read the next chunk."},
+                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Maximum log bytes to return in this chunk (default 65536, max 2097152)."},
+                    "tail_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Optional: read the last N bytes of the log instead of reading forward from `offset`."},
+                    "after": {"type": "integer", "minimum": 0, "description": "Optional event ID cursor when reading phase events instead of raw logs."}
                 },
                 "required": ["run_id"]
             }),
@@ -1073,11 +1083,38 @@ fn dispatch_tool(
                 };
                 cmd.arg("--build").arg(b);
             }
+            if let Some(v) = args.get("build_file") {
+                let Some(p) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`build_file` must be a string path.".into()));
+                };
+                cmd.arg("--build-file").arg(p);
+            }
             if let Some(v) = args.get("bench") {
                 let Some(b) = v.as_str() else {
                     return Err(ToolDispatchErr::ToolError("`bench` must be a string.".into()));
                 };
                 cmd.arg("--bench").arg(b);
+            }
+            if let Some(v) = args.get("bench_file") {
+                let Some(p) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError("`bench_file` must be a string path.".into()));
+                };
+                cmd.arg("--bench-file").arg(p);
+            }
+            if let Some(v) = args.get("mounts") {
+                let Some(arr) = v.as_array() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`mounts` must be an array of `<local-path>:<subdir>` strings.".into(),
+                    ));
+                };
+                for item in arr {
+                    let Some(m) = item.as_str() else {
+                        return Err(ToolDispatchErr::ToolError(
+                            "each item in `mounts` must be a `<local-path>:<subdir>` string.".into(),
+                        ));
+                    };
+                    cmd.arg("--mount").arg(m);
+                }
             }
             if let Some(v) = args.get("rounds") {
                 let Some(r) = v.as_u64().filter(|&n| (1..=500).contains(&n)) else {
@@ -1270,21 +1307,52 @@ fn dispatch_tool(
                 None => 20,
                 Some(v) => v
                     .as_u64()
-                    .filter(|&n| (1..=100).contains(&n))
+                    .filter(|&n| (1..=500).contains(&n))
                     .ok_or_else(|| {
                         ToolDispatchErr::ToolError(
-                            "`limit` must be an integer between 1 and 100.".into(),
+                            "`limit` must be an integer between 1 and 500.".into(),
                         )
                     })?,
             };
+            let cursor = match args.get("cursor") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|&n| n >= 1)
+                        .ok_or_else(|| {
+                            ToolDispatchErr::ToolError(
+                                "`cursor` must be a positive integer from `next_cursor`.".into(),
+                            )
+                        })?,
+                ),
+            };
+            let path = match cursor {
+                Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}"),
+                None => format!("/v1/jobs?limit={limit}"),
+            };
             let raw: Value = api
-                .get_json(&format!("/v1/jobs?limit={limit}"))
+                .get_json(&path)
                 .map_err(ToolDispatchErr::ToolError)?;
             let runs: Vec<Value> = raw["jobs"]
                 .as_array()
                 .map(|arr| arr.iter().map(sanitize_job_summary).collect())
                 .unwrap_or_default();
-            Ok(json!({"runs": runs}))
+            let total = raw["total"].as_u64().unwrap_or(runs.len() as u64);
+            let has_more = raw["has_more"].as_bool().unwrap_or(false);
+            let next_cursor = raw["next_cursor"].as_u64();
+            let mut out = json!({
+                "runs": runs,
+                "total": total,
+                "has_more": has_more,
+                "next_cursor": next_cursor,
+            });
+            if has_more && let Some(c) = next_cursor {
+                out["how_to_read_more"] = Value::String(format!(
+                    "Showing {} of {total} runs. Call `verdict_runs(limit={limit}, cursor={c})` to load older runs.",
+                    out["runs"].as_array().map_or(0, Vec::len)
+                ));
+            }
+            Ok(out)
         }
         "verdict_results" => {
             let id = run_id_arg()?;
@@ -1296,6 +1364,31 @@ fn dispatch_tool(
                         clean["status"] = job["status"].clone();
                         clean["cost_usd"] =
                             json!(microusd_to_usd(job["charged_microusd"].as_i64().unwrap_or(0)));
+                        if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
+                            clean["build_cmd"] = Value::String(bc.to_string());
+                        }
+                        if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
+                            && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)
+                        {
+                            obj.insert("commit".into(), Value::String(sha.to_string()));
+                        }
+                        if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
+                            && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
+                        {
+                            obj.insert("commit".into(), Value::String(sha.to_string()));
+                        }
+                        if job["build_base_ms"].is_number()
+                            || job["build_head_ms"].is_number()
+                            || job["build_cache_hit"].is_boolean()
+                        {
+                            clean["build"] = json!({
+                                "base_ms": job["build_base_ms"],
+                                "head_ms": job["build_head_ms"],
+                                "cache_hit": job["build_cache_hit"],
+                            });
+                        }
+                        clean["logs_truncated"] =
+                            json!(job["logs_truncated"].as_bool().unwrap_or(false));
                         if let Some(c_at) = job["created_at"].as_i64() {
                             clean["created_at"] = json!(c_at);
                         }
@@ -1393,6 +1486,17 @@ fn dispatch_tool(
                 .get_json(&format!("/v1/jobs/{id}"))
                 .map_err(ToolDispatchErr::ToolError)?;
             let mut summary = sanitize_job_summary(&job);
+            if job["build_base_ms"].is_number()
+                || job["build_head_ms"].is_number()
+                || job["build_cache_hit"].is_boolean()
+            {
+                summary["build"] = json!({
+                    "base_ms": job["build_base_ms"],
+                    "head_ms": job["build_head_ms"],
+                    "cache_hit": job["build_cache_hit"],
+                });
+            }
+            summary["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
             if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty())
                 && let Ok(receipt) = api.get_json::<Value>(&format!("/v1/receipts/{slug}"))
             {
@@ -1461,36 +1565,113 @@ fn dispatch_tool(
         }
         "verdict_logs" => {
             let id = run_id_arg()?;
-            let after = args.get("after").and_then(Value::as_i64).unwrap_or(0).max(0);
-            let max_bytes = args
-                .get("max_bytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(32_768)
-                .clamp(1_024, 262_144) as usize;
-            if after == 0
-                && let Ok(raw) = api.get_json::<Value>(&format!("/v1/jobs/{id}/raw-logs"))
-                && let Some(text) = raw["raw_log"].as_str()
-            {
-                let clean = strip_ansi_mcp(text);
-                let (bounded, truncated) = if clean.len() > max_bytes {
-                    let mut start = clean.len() - max_bytes;
-                    while start < clean.len() && !clean.is_char_boundary(start) {
-                        start += 1;
-                    }
-                    (
-                        format!("... [showing last {max_bytes} of {} bytes] ...\n{}", clean.len(), &clean[start..]),
-                        true,
-                    )
+            let after_arg = args.get("after").and_then(Value::as_i64);
+            let offset = match args.get("offset") {
+                None => 0u64,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`offset` must be a non-negative integer.".into())
+                })?,
+            };
+            let max_bytes = match args.get("max_bytes") {
+                None => 65_536u64,
+                Some(v) => v
+                    .as_u64()
+                    .filter(|&n| (1_024..=2_097_152).contains(&n))
+                    .ok_or_else(|| {
+                        ToolDispatchErr::ToolError(
+                            "`max_bytes` must be an integer between 1024 and 2097152.".into(),
+                        )
+                    })?,
+            };
+            let tail_bytes = match args.get("tail_bytes") {
+                None => None,
+                Some(v) => Some(
+                    v.as_u64()
+                        .filter(|&n| (1_024..=2_097_152).contains(&n))
+                        .ok_or_else(|| {
+                            ToolDispatchErr::ToolError(
+                                "`tail_bytes` must be an integer between 1024 and 2097152.".into(),
+                            )
+                        })?,
+                ),
+            };
+            if after_arg.is_none() {
+                let query = if let Some(tail) = tail_bytes {
+                    format!("/v1/jobs/{id}/raw-logs?tail={tail}")
                 } else {
-                    (clean, false)
+                    format!("/v1/jobs/{id}/raw-logs?offset={offset}&limit={max_bytes}")
                 };
-                return Ok(json!({
-                    "run_id": id,
-                    "raw_log": bounded,
-                    "truncated": truncated,
-                    "expires_at": raw["expires_at"],
-                }));
+                if let Ok(raw) = api.get_json::<Value>(&query)
+                    && let Some(text) = raw["raw_log"].as_str()
+                {
+                    let clean = strip_ansi_mcp(text);
+                    let returned_offset = raw["offset"].as_u64().unwrap_or(offset);
+                    let returned_bytes = raw["returned_bytes"].as_u64().unwrap_or(clean.len() as u64);
+                    let total_bytes = raw["total_bytes"].as_u64().unwrap_or(clean.len() as u64);
+                    let has_more = raw["has_more"].as_bool().unwrap_or(false);
+                    let next_offset = raw["next_offset"].as_u64();
+                    let log_limit_reached = raw["log_limit_reached"].as_bool().unwrap_or(false);
+                    let end_byte = returned_offset.saturating_add(returned_bytes);
+                    let remaining_bytes = total_bytes.saturating_sub(end_byte);
+                    let is_subset = returned_bytes < total_bytes || returned_offset > 0 || has_more;
+                    let truncated = is_subset || log_limit_reached;
+
+                    let how_to_read_more = if is_subset {
+                        let mut hints = Vec::new();
+                        if returned_offset > 0 {
+                            hints.push(format!(
+                                "Read from the beginning: `verdict_logs(run_id=\"{id}\", offset=0, max_bytes={max_bytes})`"
+                            ));
+                        }
+                        if let Some(next) = next_offset {
+                            hints.push(format!(
+                                "Read the next chunk ({remaining_bytes} bytes remaining): `verdict_logs(run_id=\"{id}\", offset={next}, max_bytes={max_bytes})`"
+                            ));
+                        }
+                        hints.push(format!(
+                            "Jump to the end of the log: `verdict_logs(run_id=\"{id}\", tail_bytes={max_bytes})`"
+                        ));
+                        hints.push(format!(
+                            "Stream the entire log without paging in the CLI: `verdict logs {id}`"
+                        ));
+                        Some(format!(
+                            "PARTIAL LOG — ONLY A SUBSET WAS RETURNED (bytes {returned_offset}..{end_byte} of {total_bytes} total bytes; {remaining_bytes} bytes follow). {}",
+                            hints.join(" | ")
+                        ))
+                    } else if log_limit_reached {
+                        Some(
+                            "This run hit the 2 GiB (2,147,483,648 bytes) maximum log limit per benchmark run; output beyond 2 GiB was omitted."
+                                .into(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    let display_log = if let Some(ref banner) = how_to_read_more {
+                        format!(
+                            "=== {banner} ===\n{clean}\n=== {banner} ==="
+                        )
+                    } else {
+                        clean
+                    };
+
+                    return Ok(json!({
+                        "run_id": id,
+                        "raw_log": display_log,
+                        "offset": returned_offset,
+                        "returned_bytes": returned_bytes,
+                        "total_bytes": total_bytes,
+                        "remaining_bytes": remaining_bytes,
+                        "has_more": has_more,
+                        "next_offset": next_offset,
+                        "truncated": truncated,
+                        "log_limit_reached": log_limit_reached,
+                        "how_to_read_more": how_to_read_more,
+                        "expires_at": raw["expires_at"],
+                    }));
+                }
             }
+            let after = after_arg.unwrap_or(0).max(0);
             let mut evs: Value = api
                 .get_json(&format!("/v1/jobs/{id}/logs?after={after}"))
                 .map_err(ToolDispatchErr::ToolError)?;
@@ -1500,6 +1681,13 @@ fn dispatch_tool(
                         ev["message"] = Value::String(m);
                     }
                 }
+            }
+            if evs["has_more"].as_bool().unwrap_or(false)
+                && let Some(next_after) = evs["next_after"].as_i64()
+            {
+                evs["how_to_read_more"] = Value::String(format!(
+                    "PARTIAL EVENTS — more events exist. Call `verdict_logs(run_id=\"{id}\", after={next_after})` to fetch the next page."
+                ));
             }
             Ok(evs)
         }

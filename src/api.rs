@@ -268,13 +268,33 @@ impl ApiClient {
     }
 
     fn parse_json_response<Resp: DeserializeOwned>(resp: ureq::Response) -> Result<Resp, String> {
-        let text = resp
-            .into_string()
+        use std::io::Read;
+        // Read via `into_reader()` rather than `into_string()` so large responses (> 10 MiB,
+        // e.g. full symbol profiles or unpaginated JSON logs) are never truncated or rejected
+        // by ureq's built-in 10 MiB `into_string()` ceiling.
+        let mut buf = Vec::new();
+        resp.into_reader()
+            .read_to_end(&mut buf)
             .map_err(|_| "Incomplete response from Verdict server.".to_string())?;
-        serde_json::from_str(&text).map_err(|_| {
+        serde_json::from_slice(&buf).map_err(|_| {
             "Unexpected non-JSON response from Verdict server (transient proxy or gateway error)."
                 .to_string()
         })
+    }
+
+    /// Streams a raw response body (for example `GET /v1/jobs/:id/raw-logs/stream` up to 2 GiB)
+    /// without buffering the entire body in memory or hitting ureq's 10 MiB `into_string()` cap.
+    pub fn get_stream(&self, path: &str) -> Result<ureq::Response, String> {
+        self.validate_token()?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(600))
+            .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
+            .build();
+        self.build_request(&agent, "GET", path)
+            .set("Accept", "text/plain")
+            .call()
+            .map_err(|e| self.handle_error(e))
     }
 
     pub fn get_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {

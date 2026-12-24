@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
-use verdict_cli::bundle::{create_clean_bundle_targets, parse_diff_target};
+use verdict_cli::bundle::{
+    MountSpec, create_clean_bundle_targets_with_mounts, parse_diff_target, parse_mount_spec,
+};
 use verdict_cli::config::{
     Credentials, RepoConfig, default_exclude_patterns, resolve_config_path, resolve_repo_root,
 };
@@ -38,6 +40,9 @@ struct Cli {
     /// Override the direct bundle upload endpoint.
     #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
     worker_upload_url: Option<String>,
+    /// Run as if started in `<DIR>` (symmetric with MCP `repo_path`).
+    #[arg(short = 'C', long = "repo-path", value_name = "DIR", global = true)]
+    repo_path: Option<PathBuf>,
     /// API token (defaults to saved login from `verdict login`).
     #[arg(long, env = "VERDICT_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
@@ -56,6 +61,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Cmd {
     /// Run a bare-metal A/B benchmark (`verdict bench <BASE> <CANDIDATE...>`).
     #[command(
@@ -71,9 +77,18 @@ enum Cmd {
         /// Build command (runs once per target before timing, not timed).
         #[arg(long)]
         build: Option<String>,
+        /// Read the build command/script from a local file (avoids shell quote escaping).
+        #[arg(long, value_name = "PATH", conflicts_with = "build")]
+        build_file: Option<PathBuf>,
         /// Benchmark command to time on each target (use a fixed-work command).
         #[arg(long)]
         bench: Option<String>,
+        /// Read the benchmark command/script from a local file (avoids shell quote escaping).
+        #[arg(long, value_name = "PATH", conflicts_with = "bench")]
+        bench_file: Option<PathBuf>,
+        /// Mount an external local path into both baseline & candidate trees (`<local-path>:<subdir>`, repeatable).
+        #[arg(long = "mount", value_name = "LOCAL_PATH:SUBDIR")]
+        mounts: Vec<String>,
         /// Display name for this repository in run history (defaults to directory name).
         #[arg(long)]
         repo: Option<String>,
@@ -146,12 +161,20 @@ enum Cmd {
     /// List recent benchmark runs and their Report links.
     #[command(visible_alias = "ls", visible_alias = "history")]
     Runs {
-        /// Maximum number of recent runs to show.
+        /// Maximum number of recent runs to show (paginates automatically; no 100-run cap).
         #[arg(long, default_value_t = 20)]
         limit: u32,
+        /// Fetch and list every benchmark run in your account history.
+        #[arg(long)]
+        all: bool,
     },
     /// Show summary results for a completed run (pass `--json` for structured JSON).
     Results {
+        /// Run ID (e.g. `run_9f0d39a5c5`).
+        run_id: String,
+    },
+    /// Inspect live status, queue position, progress, and cost for a run (symmetric with MCP `verdict_status`).
+    Status {
         /// Run ID (e.g. `run_9f0d39a5c5`).
         run_id: String,
     },
@@ -852,6 +875,16 @@ fn sanitize_run_json(j: &Value) -> Value {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Some(ref dir) = cli.repo_path {
+        if !dir.is_dir() {
+            return Err(format!(
+                "`-C` / `--repo-path` `{}` is not an existing directory.",
+                dir.display()
+            ));
+        }
+        std::env::set_current_dir(dir)
+            .map_err(|e| format!("Failed to change directory to `{}`: {e}", dir.display()))?;
+    }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let repo_root = resolve_repo_root(&cwd);
     match &cli.cmd {
@@ -1148,15 +1181,55 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Runs { limit } => {
+        Cmd::Runs { limit, all } => {
             let as_json = cli.json;
             let (api, _) = resolve_client(&cli)?;
-            let cap = (*limit).clamp(1, 100);
-            let res: Value = api.get_json(&format!("/v1/jobs?limit={cap}"))?;
-            let jobs = res["jobs"].as_array().cloned().unwrap_or_default();
+            if !*all && *limit == 0 {
+                return Err("Invalid `--limit 0`: must be at least 1 (or pass `--all`).".into());
+            }
+            let target = if *all { usize::MAX } else { *limit as usize };
+            let mut jobs: Vec<Value> = Vec::new();
+            let mut cursor: Option<u64> = None;
+            let mut total: Option<u64> = None;
+            let mut has_more = false;
+            loop {
+                let remaining = target.saturating_sub(jobs.len());
+                if remaining == 0 {
+                    break;
+                }
+                let page_limit = remaining.min(500);
+                let path = match cursor {
+                    Some(c) => format!("/v1/jobs?limit={page_limit}&cursor={c}"),
+                    None => format!("/v1/jobs?limit={page_limit}"),
+                };
+                let res: Value = api.get_json(&path)?;
+                if let Some(t) = res["total"].as_u64() {
+                    total = Some(t);
+                }
+                let page_jobs = res["jobs"].as_array().cloned().unwrap_or_default();
+                let count = page_jobs.len();
+                jobs.extend(page_jobs);
+                has_more = res["has_more"].as_bool().unwrap_or(false);
+                cursor = res["next_cursor"].as_u64();
+                if !has_more || cursor.is_none() || count == 0 {
+                    break;
+                }
+            }
+            let has_more_remaining =
+                has_more || total.is_some_and(|t| (jobs.len() as u64) < t);
             if as_json {
                 let clean: Vec<Value> = jobs.iter().map(sanitize_run_json).collect();
-                safe_println(&serde_json::to_string_pretty(&json!({"runs": clean})).unwrap());
+                let mut payload = json!({
+                    "runs": clean,
+                    "has_more": has_more_remaining,
+                });
+                if let Some(t) = total {
+                    payload["total"] = json!(t);
+                }
+                if has_more_remaining && let Some(c) = cursor {
+                    payload["next_cursor"] = json!(c);
+                }
+                safe_println(&serde_json::to_string_pretty(&payload).unwrap());
                 return Ok(());
             }
             if jobs.is_empty() {
@@ -1167,7 +1240,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 "{:<28} {:<11} {:<6} {:<10} REPORT",
                 "RUN ID", "STATUS", "CORES", "COST"
             );
-            for j in jobs {
+            for j in &jobs {
                 let id = j["id"].as_str().unwrap_or("-");
                 let status = j["status"].as_str().unwrap_or("-");
                 let cores = j["cores"].as_u64().unwrap_or(1);
@@ -1177,6 +1250,19 @@ fn run(cli: Cli) -> Result<(), String> {
                     .map(|s| format!("https://verdict.build/r/{s}"))
                     .unwrap_or_else(|| "-".into());
                 println!("{id:<28} {status:<11} {cores:<6} {cost:<10} {report}");
+            }
+            if has_more_remaining {
+                if let Some(t) = total {
+                    println!(
+                        "\nShowing {} of {t} runs. Pass `--limit {t}` or `--all` to list all runs.",
+                        jobs.len()
+                    );
+                } else {
+                    println!(
+                        "\nShowing {} runs (more exist). Pass `--all` to list all runs.",
+                        jobs.len()
+                    );
+                }
             }
             Ok(())
         }
@@ -1811,7 +1897,10 @@ fn run(cli: Cli) -> Result<(), String> {
             base,
             candidates,
             build,
+            build_file,
             bench,
+            bench_file,
+            mounts,
             repo,
             cores,
             timeout,
@@ -1828,13 +1917,43 @@ fn run(cli: Cli) -> Result<(), String> {
             fail_on_regression,
         } => {
             let as_json = &cli.json;
+            let build_resolved: Option<String> = match (build, build_file) {
+                (Some(s), _) => Some(s.clone()),
+                (None, Some(path)) => {
+                    let raw = fs::read_to_string(path).map_err(|e| {
+                        format!("Failed to read `--build-file` `{}`: {e}", path.display())
+                    })?;
+                    Some(raw.trim_end().to_string())
+                }
+                (None, None) => None,
+            };
+            let bench_resolved: Option<String> = match (bench, bench_file) {
+                (Some(s), _) => Some(s.clone()),
+                (None, Some(path)) => {
+                    let raw = fs::read_to_string(path).map_err(|e| {
+                        format!("Failed to read `--bench-file` `{}`: {e}", path.display())
+                    })?;
+                    if raw.trim().is_empty() {
+                        return Err(format!(
+                            "`--bench-file` `{}` is empty.",
+                            path.display()
+                        ));
+                    }
+                    Some(raw.trim_end().to_string())
+                }
+                (None, None) => None,
+            };
+            let parsed_mounts: Vec<MountSpec> = mounts
+                .iter()
+                .map(|m| parse_mount_spec(&cwd, m))
+                .collect::<Result<_, _>>()?;
             let api_and_upload = if *local {
                 None
             } else {
                 Some(resolve_client(&cli)?)
             };
             let existing = RepoConfig::load(&repo_root)?;
-            let cfg = match (existing, build, bench) {
+            let cfg = match (existing, build_resolved.as_ref(), bench_resolved.as_ref()) {
                 (Some(mut c), b, bn) => {
                     c.base = base.clone();
                     if let Some(v) = b {
@@ -1856,7 +1975,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 (None, b, Some(bn)) => RepoConfig {
                     base: base.clone(),
-                    build: b.clone().unwrap_or_default(),
+                    build: b.cloned().unwrap_or_default(),
                     bench: bn.clone(),
                     cores: cores.unwrap_or(1),
                     rounds: rounds.unwrap_or(1),
@@ -2158,11 +2277,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     "verdict-upload-{}-{idx}.bundle",
                     std::process::id()
                 ));
-                let art = create_clean_bundle_targets(
+                let art = create_clean_bundle_targets_with_mounts(
                     &repo_root,
                     &base_target,
                     target,
                     &effective_excludes,
+                    &parsed_mounts,
                     &tmp_bundle,
                 )
                     .inspect_err(|_| {
@@ -2288,9 +2408,8 @@ fn run(cli: Cli) -> Result<(), String> {
                                 log_view.scroll_to_bottom();
                             }
                             if snap.phase == "output" {
-                                log_view.push_log_chunk(snap.message);
-                                if !tty && follow_active.load(Ordering::Relaxed) {
-                                    safe_eprint(snap.message);
+                                if tty || follow_active.load(Ordering::Relaxed) {
+                                    log_view.push_log_chunk(snap.message);
                                 }
                                 return;
                             }
@@ -2336,6 +2455,11 @@ fn run(cli: Cli) -> Result<(), String> {
                             "receipt_slug": Value::Null,
                             "local": true,
                             "worker_cpu_model": outcome.cpu_model,
+                            "build_cmd": cfg.build,
+                            "build_base_ms": outcome.build_base_ms,
+                            "build_head_ms": outcome.build_head_ms,
+                            "build_cache_hit": Value::Null,
+                            "logs_truncated": false,
                         }),
                         receipt: Some(outcome.receipt),
                         share: None,
@@ -2354,15 +2478,21 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
 
-                // Pre-check 16 MiB bundle limit BEFORE creating any server job (prevents orphan runs).
-                const MAX_BUNDLE_BYTES: usize = 16 * 1024 * 1024;
+                // Pre-check 64 MiB bundle limit BEFORE creating any server job (prevents orphan runs).
+                const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
                 for prep in &prepared {
                     if prep.bundle_bytes.len() > MAX_BUNDLE_BYTES {
                         let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
                         return Err(format!(
-                            "Packaged bundle for `{}` is {mb:.1} MiB, which exceeds the 16 MiB upload limit. Exclude large build artifacts or datasets in `verdict.toml`.",
+                            "Packaged bundle for `{}` is {mb:.1} MiB, which exceeds the 64 MiB upload limit. Exclude large build artifacts or datasets in `verdict.toml`.",
                             prep.label
                         ));
+                    }
+                    if !*as_json && !prep.art.skipped_submodules.is_empty() {
+                        eprintln!(
+                            "▸ Note        Git submodules are not bundled: {}",
+                            prep.art.skipped_submodules.join(", ")
+                        );
                     }
                 }
 
@@ -2413,6 +2543,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "repo": repo_name,
                                 "base_ref": prep.art.base_ref_in_bundle,
                                 "base_commit_sha": prep.art.base_commit_sha,
+                                "head_commit_sha": prep.art.head_commit_sha,
                                 "base_dirty": prep.art.base_dirty,
                                 "base_label": base_target.label(),
                                 "head_ref": prep.art.head_ref_in_bundle,
@@ -2580,7 +2711,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     let state_bg = Arc::clone(&poll_state);
                     let stop_bg = Arc::clone(&stop_poller);
                     std::thread::spawn(move || {
+                        let mut last_log_offset: Vec<u64> = vec![0; job_ids.len()];
                         let mut last_event_id: Vec<i64> = vec![0; job_ids.len()];
+                        let mut stream_supported: Vec<bool> = vec![true; job_ids.len()];
                         let mut done_flags: Vec<bool> = vec![false; job_ids.len()];
                         while !stop_bg.load(Ordering::Relaxed) {
                             let mut any_pending = false;
@@ -2595,22 +2728,51 @@ fn run(cli: Cli) -> Result<(), String> {
                                     Ok(cur) => {
                                         let st = cur["status"].as_str().unwrap_or("").to_string();
                                         let mut new_chunks = Vec::new();
-                                        if follow_bg.load(Ordering::Relaxed) && interactive
-                                            && let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
-                                                "/v1/jobs/{job_id}/logs?after={}",
-                                                last_event_id[i]
-                                            ))
-                                            && let Some(evs) = ev_resp["events"].as_array()
-                                        {
-                                            for ev in evs {
-                                                let eid = ev["id"].as_i64().unwrap_or(last_event_id[i]);
-                                                if eid > last_event_id[i] {
-                                                    last_event_id[i] = eid;
+                                        if follow_bg.load(Ordering::Relaxed) && interactive {
+                                            if stream_supported[i] {
+                                                match api_bg.get_stream(&format!(
+                                                    "/v1/jobs/{job_id}/raw-logs/stream?offset={}",
+                                                    last_log_offset[i]
+                                                )) {
+                                                    Ok(resp) => {
+                                                        use std::io::Read;
+                                                        let mut buf = Vec::new();
+                                                        if resp.into_reader().read_to_end(&mut buf).is_ok()
+                                                            && !buf.is_empty()
+                                                        {
+                                                            last_log_offset[i] += buf.len() as u64;
+                                                            new_chunks.push(
+                                                                String::from_utf8_lossy(&buf).into_owned(),
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(_) => {
+                                                        stream_supported[i] = false;
+                                                    }
                                                 }
-                                                if ev["phase"].as_str() == Some("output")
-                                                    && let Some(chunk) = ev["message"].as_str()
-                                                {
-                                                    new_chunks.push(chunk.to_string());
+                                            }
+                                            if !stream_supported[i] {
+                                                while let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
+                                                    "/v1/jobs/{job_id}/logs?after={}",
+                                                    last_event_id[i]
+                                                )) {
+                                                    let Some(evs) = ev_resp["events"].as_array() else {
+                                                        break;
+                                                    };
+                                                    for ev in evs {
+                                                        let eid = ev["id"].as_i64().unwrap_or(last_event_id[i]);
+                                                        if eid > last_event_id[i] {
+                                                            last_event_id[i] = eid;
+                                                        }
+                                                        if ev["phase"].as_str() == Some("output")
+                                                            && let Some(chunk) = ev["message"].as_str()
+                                                        {
+                                                            new_chunks.push(chunk.to_string());
+                                                        }
+                                                    }
+                                                    if !ev_resp["has_more"].as_bool().unwrap_or(false) {
+                                                        break;
+                                                    }
                                                 }
                                             }
                                         }
@@ -2799,9 +2961,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
 
                     for chunk in &drained_chunks {
-                        log_view.push_log_chunk(chunk);
-                        if !tty {
-                            safe_eprint(chunk);
+                        if tty || follow_active.load(Ordering::Relaxed) {
+                            log_view.push_log_chunk(chunk);
                         }
                     }
 
@@ -3007,6 +3168,23 @@ fn run(cli: Cli) -> Result<(), String> {
                         .unwrap_or_else(|| json!({}));
                     clean["run_id"] = item.job["id"].clone();
                     clean["status"] = item.job["status"].clone();
+                    if let Some(bc) = item.job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
+                        clean["build_cmd"] = Value::String(bc.to_string());
+                    } else if !cfg.build.trim().is_empty() {
+                        clean["build_cmd"] = Value::String(cfg.build.clone());
+                    }
+                    if item.job["build_base_ms"].is_number()
+                        || item.job["build_head_ms"].is_number()
+                        || item.job["build_cache_hit"].is_boolean()
+                    {
+                        clean["build"] = json!({
+                            "base_ms": item.job["build_base_ms"],
+                            "head_ms": item.job["build_head_ms"],
+                            "cache_hit": item.job["build_cache_hit"],
+                        });
+                    }
+                    clean["logs_truncated"] =
+                        json!(item.job["logs_truncated"].as_bool().unwrap_or(false));
                     if let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut) {
                         obj.insert("commit".into(), Value::String(item.art.base_commit_sha.clone()));
                         if item.art.base_dirty {
@@ -3028,12 +3206,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     clean["local"] = json!(item.job["local"].as_bool().unwrap_or(false));
                     clean["cost_usd"] = json!(microusd_to_json_usd(charged));
                     clean["report_url"] = json!(item.report_url);
-                    clean["bundle"] = json!({
+                    let mut bundle_json = json!({
                         "bytes": item.art.bytes,
                         "included_files": item.art.included_files,
                         "skipped_denied": item.art.skipped_denied,
                         "excluded_files": item.art.excluded_samples,
                     });
+                    if !item.art.skipped_submodules.is_empty() {
+                        bundle_json["skipped_submodules"] = json!(item.art.skipped_submodules);
+                    }
+                    clean["bundle"] = bundle_json;
                     if let Some(ref sh) = item.share {
                         clean["share"] = json!({
                             "token": sh["token"],
@@ -3249,6 +3431,31 @@ fn run(cli: Cli) -> Result<(), String> {
                             clean["status"] = job["status"].clone();
                             let charged = job["charged_microusd"].as_i64().unwrap_or(0);
                             clean["cost_usd"] = json!(microusd_to_json_usd(charged));
+                            if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
+                                clean["build_cmd"] = Value::String(bc.to_string());
+                            }
+                            if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
+                                && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)
+                            {
+                                obj.insert("commit".into(), Value::String(sha.to_string()));
+                            }
+                            if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
+                                && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
+                            {
+                                obj.insert("commit".into(), Value::String(sha.to_string()));
+                            }
+                            if job["build_base_ms"].is_number()
+                                || job["build_head_ms"].is_number()
+                                || job["build_cache_hit"].is_boolean()
+                            {
+                                clean["build"] = json!({
+                                    "base_ms": job["build_base_ms"],
+                                    "head_ms": job["build_head_ms"],
+                                    "cache_hit": job["build_cache_hit"],
+                                });
+                            }
+                            clean["logs_truncated"] =
+                                json!(job["logs_truncated"].as_bool().unwrap_or(false));
                             if let Some(slug) = job["receipt_slug"].as_str() {
                                 clean["report_url"] =
                                     json!(format!("https://verdict.build/r/{slug}"));
@@ -3443,6 +3650,62 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Cmd::Status { run_id } => {
+            if !run_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                return Err("Invalid run ID.".into());
+            }
+            let (api, _) = resolve_client(&cli)?;
+            let job: Value = api.get_json(&format!("/v1/jobs/{run_id}"))?;
+            if cli.json {
+                let mut out = sanitize_run_json(&job);
+                if let Some(pos) = job["queue_position"].as_u64() {
+                    out["queue_position"] = json!(pos);
+                }
+                if !job["progress"].is_null() {
+                    out["progress"] = job["progress"].clone();
+                }
+                if let Some(cpu) = job["worker_cpu_model"].as_str() {
+                    out["cpu"] = Value::String(cpu.to_string());
+                }
+                if job["build_base_ms"].is_number()
+                    || job["build_head_ms"].is_number()
+                    || job["build_cache_hit"].is_boolean()
+                {
+                    out["build"] = json!({
+                        "base_ms": job["build_base_ms"],
+                        "head_ms": job["build_head_ms"],
+                        "cache_hit": job["build_cache_hit"],
+                    });
+                }
+                out["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
+                safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                return Ok(());
+            }
+            let st = job["status"].as_str().unwrap_or("unknown");
+            let cost = fmt_usd(job["charged_microusd"].as_i64().unwrap_or(0));
+            let cores = job["cores"].as_u64().unwrap_or(1);
+            println!("Run:    {run_id}");
+            println!("Status: {st}");
+            if let Some(pos) = job["queue_position"].as_u64() {
+                println!("Queue:  #{pos}");
+            }
+            if let Some(msg) = job["progress"]["message"].as_str().filter(|s| !s.is_empty()) {
+                let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
+                println!("Phase:  {pct}% · {msg}");
+            }
+            println!("Cores:  {cores}");
+            println!("Cost:   {cost}");
+            if let Some(reason) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
+                println!("Reason: {}", friendly_stop_reason(reason));
+            }
+            if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
+                println!("Report: https://verdict.build/r/{slug}");
+            }
+            Ok(())
+        }
         Cmd::Logs {
             run_id,
             follow,
@@ -3496,31 +3759,69 @@ fn run(cli: Cli) -> Result<(), String> {
                         let shared_bg = Arc::clone(&shared);
                         let stop_flag = Arc::clone(&stop_bg);
                         std::thread::spawn(move || {
+                            let mut log_offset = 0u64;
                             let mut after = 0i64;
-                            while !stop_flag.load(Ordering::Relaxed) {
-                                let mut new_chunks = Vec::new();
-                                if let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
-                                    "/v1/jobs/{rid}/logs?after={after}"
-                                )) && let Some(evs) = ev_resp["events"].as_array()
-                                {
+                            let mut stream_supported = true;
+                            let drain_logs = |log_offset: &mut u64, after: &mut i64, stream_supported: &mut bool| -> Vec<String> {
+                                let mut chunks = Vec::new();
+                                if *stream_supported {
+                                    match api_bg.get_stream(&format!(
+                                        "/v1/jobs/{rid}/raw-logs/stream?offset={}",
+                                        *log_offset
+                                    )) {
+                                        Ok(resp) => {
+                                            use std::io::Read;
+                                            let mut buf = Vec::new();
+                                            if resp.into_reader().read_to_end(&mut buf).is_ok()
+                                                && !buf.is_empty()
+                                            {
+                                                *log_offset += buf.len() as u64;
+                                                chunks.push(String::from_utf8_lossy(&buf).into_owned());
+                                            }
+                                            return chunks;
+                                        }
+                                        Err(_) => {
+                                            *stream_supported = false;
+                                        }
+                                    }
+                                }
+                                while let Ok(ev_resp) = api_bg.get_json::<Value>(&format!(
+                                    "/v1/jobs/{rid}/logs?after={}",
+                                    *after
+                                )) {
+                                    let Some(evs) = ev_resp["events"].as_array() else {
+                                        break;
+                                    };
                                     for ev in evs {
-                                        let eid = ev["id"].as_i64().unwrap_or(after);
-                                        if eid > after {
-                                            after = eid;
+                                        let eid = ev["id"].as_i64().unwrap_or(*after);
+                                        if eid > *after {
+                                            *after = eid;
                                         }
                                         if ev["phase"].as_str() == Some("output")
                                             && let Some(chunk) = ev["message"].as_str()
                                         {
-                                            new_chunks.push(chunk.to_string());
+                                            chunks.push(chunk.to_string());
                                         }
                                     }
+                                    if !ev_resp["has_more"].as_bool().unwrap_or(false) {
+                                        break;
+                                    }
                                 }
+                                chunks
+                            };
+                            while !stop_flag.load(Ordering::Relaxed) {
+                                let mut new_chunks = drain_logs(&mut log_offset, &mut after, &mut stream_supported);
                                 match api_bg.get_json_with_retry::<Value>(
                                     &format!("/v1/jobs/{rid}"),
                                     10,
                                 ) {
                                     Ok(cur) => {
                                         let st = cur["status"].as_str().unwrap_or("").to_string();
+                                        let is_done = matches!(st.as_str(), "succeeded" | "failed" | "cancelled");
+                                        if is_done {
+                                            // Drain any final chunks flushed right as the job completed.
+                                            new_chunks.extend(drain_logs(&mut log_offset, &mut after, &mut stream_supported));
+                                        }
                                         if let Ok(mut s) = shared_bg.lock() {
                                             if !new_chunks.is_empty() {
                                                 s.chunks.extend(new_chunks);
@@ -3528,7 +3829,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                             s.job = cur;
                                             s.dirty = true;
                                         }
-                                        if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                                        if is_done {
                                             return;
                                         }
                                     }
@@ -3667,61 +3968,173 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            if !*follow
-                && !*events
-                && let Ok(res) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}/raw-logs"))
-                && let Some(text) = res["raw_log"].as_str()
-            {
-                let clean = strip_terminal_escapes(text);
-                if cli.json {
-                    safe_println(
-                        &serde_json::to_string_pretty(&json!({
-                            "run_id": run_id,
-                            "raw_log": clean,
-                        }))
-                        .unwrap(),
-                    );
-                } else {
-                    {
+            if !*follow && !*events {
+                // Default: stream the ENTIRE log (up to 2 GiB) without paging or 10 MiB caps!
+                if let Ok(resp) = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream")) {
+                    use std::io::Read;
+                    let total_bytes = resp
+                        .header("x-verdict-log-total-bytes")
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let log_limit_reached = resp
+                        .header("x-verdict-log-limit-reached")
+                        .is_some_and(|s| s == "true");
+                    if cli.json {
+                        let mut raw_bytes = Vec::new();
+                        resp.into_reader()
+                            .read_to_end(&mut raw_bytes)
+                            .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+                        let clean = strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
+                        safe_println(
+                            &serde_json::to_string_pretty(&json!({
+                                "run_id": run_id,
+                                "raw_log": clean,
+                                "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
+                                "truncated": log_limit_reached,
+                                "log_limit_reached": log_limit_reached,
+                            }))
+                            .unwrap(),
+                        );
+                    } else {
+                        let mut reader = resp.into_reader();
+                        let mut buf = [0u8; 65_536];
+                        let mut carry: Vec<u8> = Vec::new();
+                        let mut last_byte: Option<u8> = None;
                         let mut out = io::stdout().lock();
-                        let _ = write!(out, "{clean}");
-                        if !clean.ends_with('\n') {
+                        loop {
+                            let n = reader
+                                .read(&mut buf)
+                                .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+                            if n == 0 {
+                                break;
+                            }
+                            last_byte = Some(buf[n - 1]);
+                            carry.extend_from_slice(&buf[..n]);
+                            let valid_end = match std::str::from_utf8(&carry) {
+                                Ok(valid) => {
+                                    let clean = strip_terminal_escapes(valid);
+                                    let _ = out.write_all(clean.as_bytes());
+                                    carry.clear();
+                                    continue;
+                                }
+                                Err(e) => {
+                                    let up_to = e.valid_up_to();
+                                    if up_to > 0 {
+                                        let clean = strip_terminal_escapes(
+                                            &String::from_utf8_lossy(&carry[..up_to]),
+                                        );
+                                        let _ = out.write_all(clean.as_bytes());
+                                    }
+                                    if let Some(bad) = e.error_len() {
+                                        let _ = out.write_all("\u{FFFD}".as_bytes());
+                                        up_to + bad
+                                    } else {
+                                        up_to
+                                    }
+                                }
+                            };
+                            carry.drain(..valid_end);
+                        }
+                        if !carry.is_empty() {
+                            let clean = strip_terminal_escapes(&String::from_utf8_lossy(&carry));
+                            let _ = out.write_all(clean.as_bytes());
+                        }
+                        if last_byte.is_some_and(|b| b != b'\n') {
                             let _ = writeln!(out);
                         }
+                        let _ = out.flush();
+                        drop(out);
+                        if tty && !*no_summary {
+                            println!();
+                            print_fetched_run_summary(&api, run_id, None, false);
+                        }
                     }
-                    if tty && !*no_summary {
-                        println!();
-                        print_fetched_run_summary(&api, run_id, None, false);
-                    }
+                    return Ok(());
                 }
-                return Ok(());
+                if let Ok(res) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}/raw-logs"))
+                    && let Some(text) = res["raw_log"].as_str()
+                {
+                    let clean = strip_terminal_escapes(text);
+                    if cli.json {
+                        safe_println(
+                            &serde_json::to_string_pretty(&json!({
+                                "run_id": run_id,
+                                "raw_log": clean,
+                            }))
+                            .unwrap(),
+                        );
+                    } else {
+                        {
+                            let mut out = io::stdout().lock();
+                            let _ = write!(out, "{clean}");
+                            if !clean.ends_with('\n') {
+                                let _ = writeln!(out);
+                            }
+                        }
+                        if tty && !*no_summary {
+                            println!();
+                            print_fetched_run_summary(&api, run_id, None, false);
+                        }
+                    }
+                    return Ok(());
+                }
             }
             let mut after = 0i64;
+            let mut log_offset = 0u64;
+            let mut stream_supported = !*events && !cli.json;
             let mut collected_events: Vec<Value> = Vec::new();
             loop {
-                let res: Value = api.get_json(&format!("/v1/jobs/{run_id}/logs?after={after}"))?;
-                if let Some(arr) = res["events"].as_array() {
-                    for ev in arr {
-                        let id = ev["id"].as_i64().unwrap_or(after);
-                        if id > after {
-                            after = id;
-                        }
-                        if cli.json {
-                            collected_events.push(ev.clone());
-                            continue;
-                        }
-                        let phase = ev["phase"].as_str().unwrap_or("info");
-                        let msg = strip_terminal_escapes(ev["message"].as_str().unwrap_or(""));
-                        if *events {
-                            if phase != "output" {
-                                safe_println(&format!("[{phase:<7}] {msg}"));
+                if stream_supported {
+                    match api.get_stream(&format!(
+                        "/v1/jobs/{run_id}/raw-logs/stream?offset={log_offset}"
+                    )) {
+                        Ok(resp) => {
+                            use std::io::Read;
+                            let mut buf = Vec::new();
+                            if resp.into_reader().read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                log_offset += buf.len() as u64;
+                                let clean = strip_terminal_escapes(&String::from_utf8_lossy(&buf));
+                                let mut out = io::stdout().lock();
+                                let _ = write!(out, "{clean}");
+                                let _ = out.flush();
                             }
-                        } else if phase == "output" {
-                            let mut out = io::stdout().lock();
-                            let _ = write!(out, "{msg}");
-                            let _ = out.flush();
-                        } else {
-                            safe_println(&format!("[{phase:<7}] {msg}"));
+                        }
+                        Err(_) => {
+                            stream_supported = false;
+                        }
+                    }
+                }
+                if !stream_supported {
+                    loop {
+                        let res: Value =
+                            api.get_json(&format!("/v1/jobs/{run_id}/logs?after={after}"))?;
+                        if let Some(arr) = res["events"].as_array() {
+                            for ev in arr {
+                                let id = ev["id"].as_i64().unwrap_or(after);
+                                if id > after {
+                                    after = id;
+                                }
+                                if cli.json {
+                                    collected_events.push(ev.clone());
+                                    continue;
+                                }
+                                let phase = ev["phase"].as_str().unwrap_or("info");
+                                let msg =
+                                    strip_terminal_escapes(ev["message"].as_str().unwrap_or(""));
+                                if *events {
+                                    if phase != "output" {
+                                        safe_println(&format!("[{phase:<7}] {msg}"));
+                                    }
+                                } else if phase == "output" {
+                                    let mut out = io::stdout().lock();
+                                    let _ = write!(out, "{msg}");
+                                    let _ = out.flush();
+                                } else {
+                                    safe_println(&format!("[{phase:<7}] {msg}"));
+                                }
+                            }
+                        }
+                        if !res["has_more"].as_bool().unwrap_or(false) {
+                            break;
                         }
                     }
                 }
@@ -3731,6 +4144,56 @@ fn run(cli: Cli) -> Result<(), String> {
                 let job: Value = api.get_json_with_retry(&format!("/v1/jobs/{run_id}"), 5)?;
                 let st = job["status"].as_str().unwrap_or("");
                 if matches!(st, "succeeded" | "failed" | "cancelled") {
+                    // Drain any final bytes/events written right as the job finished.
+                    if stream_supported {
+                        if let Ok(resp) = api.get_stream(&format!(
+                            "/v1/jobs/{run_id}/raw-logs/stream?offset={log_offset}"
+                        )) {
+                            use std::io::Read;
+                            let mut buf = Vec::new();
+                            if resp.into_reader().read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                                let clean = strip_terminal_escapes(&String::from_utf8_lossy(&buf));
+                                let mut out = io::stdout().lock();
+                                let _ = write!(out, "{clean}");
+                                let _ = out.flush();
+                            }
+                        }
+                    } else {
+                        while let Ok(res) = api.get_json::<Value>(&format!(
+                            "/v1/jobs/{run_id}/logs?after={after}"
+                        )) {
+                            if let Some(arr) = res["events"].as_array() {
+                                for ev in arr {
+                                    let id = ev["id"].as_i64().unwrap_or(after);
+                                    if id > after {
+                                        after = id;
+                                    }
+                                    if cli.json {
+                                        collected_events.push(ev.clone());
+                                    } else {
+                                        let phase = ev["phase"].as_str().unwrap_or("info");
+                                        let msg = strip_terminal_escapes(
+                                            ev["message"].as_str().unwrap_or(""),
+                                        );
+                                        if *events {
+                                            if phase != "output" {
+                                                safe_println(&format!("[{phase:<7}] {msg}"));
+                                            }
+                                        } else if phase == "output" {
+                                            let mut out = io::stdout().lock();
+                                            let _ = write!(out, "{msg}");
+                                            let _ = out.flush();
+                                        } else {
+                                            safe_println(&format!("[{phase:<7}] {msg}"));
+                                        }
+                                    }
+                                }
+                            }
+                            if !res["has_more"].as_bool().unwrap_or(false) {
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(500));
@@ -4517,10 +4980,31 @@ fn clip_single_row(s: &str, max_cols: usize) -> String {
     out
 }
 
+fn wrap_line_rows(s: &str, max_cols: usize) -> Vec<String> {
+    let width = max_cols.saturating_sub(1).max(1);
+    if s.is_empty() {
+        return vec![String::new()];
+    }
+    let mut rows = Vec::new();
+    let mut cur = String::new();
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if count >= width {
+            rows.push(std::mem::take(&mut cur));
+            count = 0;
+        }
+        cur.push(ch);
+        count += 1;
+    }
+    if !cur.is_empty() || rows.is_empty() {
+        rows.push(cur);
+    }
+    rows
+}
+
 /// Alternate-screen live log viewer with DECSET Alternate Scroll (`\x1b[?1007h`) so mouse wheel /
-/// two-finger trackpad scrolling smoothly scrolls up to 10,000 buffered log lines while keeping
-/// native click-and-drag text selection intact and leaving zero dead whitespace on the main screen
-/// when closed with `f` (or `q`).
+/// two-finger trackpad scrolling scrolls the full captured log buffer without dropping older
+/// lines or clipping long lines at terminal width.
 struct InlineLogView {
     tty: bool,
     visible: bool,
@@ -4539,8 +5023,6 @@ struct InlineLogView {
 }
 
 impl InlineLogView {
-    const MAX_STORED_LINES: usize = 10_000;
-
     fn new(tty: bool, initially_visible: bool, raw_follow: bool) -> Self {
         let (cols, rows) = if tty { terminal_size() } else { (80, 24) };
         let mut view = Self {
@@ -4672,10 +5154,6 @@ impl InlineLogView {
                 '\n' => {
                     let line = std::mem::take(&mut self.partial).replace('\t', "    ");
                     self.lines.push(line);
-                    if self.lines.len() > Self::MAX_STORED_LINES {
-                        let drop_n = self.lines.len() - Self::MAX_STORED_LINES;
-                        self.lines.drain(..drop_n);
-                    }
                 }
                 '\r' => {
                     self.partial.clear();
@@ -4784,19 +5262,24 @@ impl InlineLogView {
         let mut frame = String::with_capacity(4096);
         frame.push_str("\x1b[?2026h\x1b[H");
 
-        // Rows 1 ..= vp_rows: raw clean log lines from column 0 (zero chrome/bars)
+        // Rows 1 ..= vp_rows: wrapped clean log lines from column 0 (never silently clipped)
         let mut rendered = 0usize;
         if total == 0 {
             frame.push_str("\x1b[2mWaiting for output...\x1b[0m\x1b[K\n");
             rendered = 1;
         } else {
+            let mut visual: Vec<String> = Vec::new();
             for idx in start..end {
                 let txt = if idx < self.lines.len() {
                     self.lines[idx].as_str()
                 } else {
                     self.partial.as_str()
                 };
-                frame.push_str(&clip_single_row(txt, self.cols));
+                visual.extend(wrap_line_rows(txt, self.cols));
+            }
+            let skip = visual.len().saturating_sub(vp_rows);
+            for row in visual.into_iter().skip(skip) {
+                frame.push_str(&row);
                 frame.push_str("\x1b[K\n");
                 rendered += 1;
             }

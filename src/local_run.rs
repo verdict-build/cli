@@ -27,6 +27,8 @@ pub struct LocalRunOutcome {
     pub receipt: Value,
     pub elapsed: Duration,
     pub cpu_model: String,
+    pub build_base_ms: Option<f64>,
+    pub build_head_ms: Option<f64>,
 }
 
 struct TempWorkspace {
@@ -177,24 +179,37 @@ where
     let child_pid = child.id();
 
     let live_out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    const MAX_LOCAL_LOG_BYTES: usize = 2 * 1024 * 1024 * 1024;
+    const LOG_LIMIT_MARKER: &str =
+        "\n... [run log limit reached: 2 GiB (2,147,483,648 bytes) per benchmark run; further output omitted] ...\n";
 
     let live_stdout = std::sync::Arc::clone(&live_out);
     let stdout_handle = child.stdout.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
+            let mut truncated = false;
+            let mut chunk = [0u8; 32_768];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut g) = live_stdout.lock()
-                    && g.len() < 131_072
-                {
+                if let Ok(mut g) = live_stdout.lock() {
                     g.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 }
-                if buf.len() < 65_536 {
-                    let take = (65_536 - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
+                if !truncated {
+                    if buf.len().saturating_add(n) <= MAX_LOCAL_LOG_BYTES {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        let marker = LOG_LIMIT_MARKER.as_bytes();
+                        let room = MAX_LOCAL_LOG_BYTES
+                            .saturating_sub(buf.len())
+                            .saturating_sub(marker.len());
+                        if room > 0 {
+                            buf.extend_from_slice(&chunk[..room.min(n)]);
+                        }
+                        buf.extend_from_slice(marker);
+                        truncated = true;
+                    }
                 }
             }
             String::from_utf8_lossy(&buf).trim().to_string()
@@ -205,19 +220,29 @@ where
     let stderr_handle = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
+            let mut truncated = false;
+            let mut chunk = [0u8; 32_768];
             while let Ok(n) = pipe.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                if let Ok(mut g) = live_stderr.lock()
-                    && g.len() < 131_072
-                {
+                if let Ok(mut g) = live_stderr.lock() {
                     g.push_str(&String::from_utf8_lossy(&chunk[..n]));
                 }
-                if buf.len() < 65_536 {
-                    let take = (65_536 - buf.len()).min(n);
-                    buf.extend_from_slice(&chunk[..take]);
+                if !truncated {
+                    if buf.len().saturating_add(n) <= MAX_LOCAL_LOG_BYTES {
+                        buf.extend_from_slice(&chunk[..n]);
+                    } else {
+                        let marker = LOG_LIMIT_MARKER.as_bytes();
+                        let room = MAX_LOCAL_LOG_BYTES
+                            .saturating_sub(buf.len())
+                            .saturating_sub(marker.len());
+                        if room > 0 {
+                            buf.extend_from_slice(&chunk[..room.min(n)]);
+                        }
+                        buf.extend_from_slice(marker);
+                        truncated = true;
+                    }
                 }
             }
             String::from_utf8_lossy(&buf).trim().to_string()
@@ -325,16 +350,10 @@ where
         return Ok(elapsed);
     }
     let primary = if !stderr.is_empty() { &stderr } else { &out_txt };
-    let snippet = primary
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .take(6)
-        .collect::<Vec<_>>()
-        .join(" | ");
-    if snippet.is_empty() {
+    if primary.trim().is_empty() {
         return Err(format!("{log_title} failed: command `{cmd_str}` exited with {status}"));
     }
-    Err(format!("{log_title} failed: command `{cmd_str}` failed ({status}): {snippet}"))
+    Err(format!("{log_title} failed: command `{cmd_str}` failed ({status}):\n{primary}"))
 }
 
 fn median(values: &[f64]) -> f64 {
@@ -426,7 +445,7 @@ where
     unpack_ref(&bundle_file, &art.base_ref_in_bundle, &base_dir)?;
     unpack_ref(&bundle_file, &art.head_ref_in_bundle, &cand_dir)?;
 
-    run_shell_cmd_with_progress(
+    let base_build_dur = run_shell_cmd_with_progress(
         &base_dir,
         build_cmd,
         12,
@@ -439,7 +458,7 @@ where
         &mut tick,
         &mut on_progress,
     )?;
-    run_shell_cmd_with_progress(
+    let head_build_dur = run_shell_cmd_with_progress(
         &cand_dir,
         build_cmd,
         18,
@@ -452,6 +471,14 @@ where
         &mut tick,
         &mut on_progress,
     )?;
+    let (build_base_ms, build_head_ms) = if build_cmd.trim().is_empty() {
+        (None, None)
+    } else {
+        (
+            Some((base_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
+            Some((head_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
+        )
+    };
 
     let pairs = rounds.clamp(1, 500);
     let mut base_ms = Vec::with_capacity(pairs);
@@ -554,14 +581,14 @@ where
 
     let base_med = median(&base_ms);
     let cand_med = median(&cand_ms);
-    let mut log_ratios = Vec::with_capacity(pairs);
+    let mut pair_deltas: Vec<f64> = Vec::with_capacity(pairs);
     let mut faster = 0usize;
     let mut slower = 0usize;
     for i in 0..pairs {
         let b = base_ms[i];
         let c = cand_ms[i];
         if b > 0.0 && c > 0.0 {
-            log_ratios.push((c / b).ln());
+            pair_deltas.push((((c - b) / b) * 100.0).max(-99.99));
         }
         if c < b {
             faster += 1;
@@ -569,59 +596,54 @@ where
             slower += 1;
         }
     }
-    let sign_p = sign_test_two_sided_p(faster + slower, faster);
-    let t_crit_99 = |df: usize| -> f64 {
-        const TABLE: [f64; 30] = [
-            63.657, 9.925, 5.841, 4.604, 4.032, 3.707, 3.499, 3.355, 3.250, 3.169,
-            3.106, 3.055, 3.012, 2.977, 2.947, 2.921, 2.898, 2.878, 2.861, 2.845,
-            2.831, 2.819, 2.807, 2.797, 2.787, 2.779, 2.771, 2.763, 2.756, 2.750,
-        ];
-        if df == 0 {
-            TABLE[0]
-        } else if df <= TABLE.len() {
-            TABLE[df - 1]
-        } else {
-            let z = 2.575829_f64;
-            let d = df as f64;
-            z + (z.powi(3) + z) / (4.0 * d)
-                + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * d * d)
+    // Exact two-sided binomial sign-test p-value (never artificially clamped or fudged),
+    // matching `runner/worker/src/stats.rs` verbatim.
+    let p_value = sign_test_two_sided_p(faster + slower, faster);
+    let binomial_ci99_index = |n: usize| -> Option<usize> {
+        if n < 8 {
+            return None;
         }
+        let ln2 = std::f64::consts::LN_2;
+        let mut log_term = -(n as f64) * ln2;
+        let mut cum = log_term.exp();
+        let mut best: Option<usize> = if 2.0 * cum <= 0.01 { Some(0) } else { None };
+        let half = n / 2;
+        for i in 1..half {
+            log_term += ((n - i + 1) as f64).ln() - (i as f64).ln();
+            cum += log_term.exp();
+            if 2.0 * cum <= 0.01 {
+                best = Some(i);
+            } else {
+                break;
+            }
+        }
+        best
     };
     let norm0 = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
-    let (delta_pct, speedup, ci_lo, ci_hi, p_value) = if log_ratios.len() >= 2 {
-        let n = log_ratios.len();
-        let nf = n as f64;
-        let mean = log_ratios.iter().sum::<f64>() / nf;
-        let var = log_ratios.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (nf - 1.0);
-        let half = t_crit_99(n - 1) * (var / nf).sqrt();
-        let d = norm0(((mean.exp() - 1.0) * 100.0).max(-99.99));
-        let sp = (-mean).exp();
-        let lo = norm0((((mean - half).exp() - 1.0) * 100.0).max(-99.99));
-        let hi = norm0((((mean + half).exp() - 1.0) * 100.0).max(-99.99));
-        let pe = if lo > 0.0 || hi < 0.0 {
-            sign_p.min(0.009)
-        } else {
-            sign_p.max(0.02)
-        };
-        (d, sp, lo, hi, pe)
+    let delta_pct = if base_med > 0.0 {
+        norm0((((cand_med - base_med) / base_med) * 100.0).max(-99.99))
     } else {
-        let d = if base_med > 0.0 {
-            norm0((((cand_med - base_med) / base_med) * 100.0).max(-99.99))
-        } else {
-            0.0
-        };
-        let sp = if cand_med > 0.0 && base_med > 0.0 {
-            base_med / cand_med
-        } else {
-            1.0
-        };
-        (d, sp, d, d, sign_p)
+        0.0
+    };
+    let speedup = if cand_med > 0.0 && base_med > 0.0 {
+        base_med / cand_med
+    } else {
+        1.0
+    };
+    let (ci_lo, ci_hi) = if let Some(k) = binomial_ci99_index(pair_deltas.len()) {
+        pair_deltas.sort_by(|a, b| a.total_cmp(b));
+        (
+            norm0(pair_deltas[k]),
+            norm0(pair_deltas[pair_deltas.len() - 1 - k]),
+        )
+    } else {
+        (0.0, 0.0)
     };
     let verdict_label = if pairs < 8 {
         "Inconclusive"
-    } else if ci_hi < 0.0 {
+    } else if ci_hi < 0.0 && delta_pct < 0.0 {
         "Faster"
-    } else if ci_lo > 0.0 {
+    } else if ci_lo > 0.0 && delta_pct > 0.0 {
         "Slower"
     } else {
         "Inconclusive"
@@ -671,5 +693,7 @@ where
         receipt,
         elapsed: exec_start.elapsed(),
         cpu_model,
+        build_base_ms,
+        build_head_ms,
     })
 }
