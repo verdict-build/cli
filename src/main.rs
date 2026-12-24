@@ -2884,6 +2884,8 @@ fn run(cli: Cli) -> Result<(), String> {
                                 return;
                             }
                             let poll_ticks = match job_ids.len() {
+                                // No person watches a progress line: one read each second is enough.
+                                0..=5 if !tty => 40,
                                 0 | 1 => 14,   // ~350ms
                                 2..=5 => 32,   // ~800ms
                                 _ => 72,       // ~1800ms (keeps 25-candidate Max batches well under rate limit)
