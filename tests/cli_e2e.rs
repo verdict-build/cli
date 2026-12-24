@@ -1216,7 +1216,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
     assert_eq!(bad["isError"], true);
     assert_eq!(
         bad["content"][0]["text"],
-        "`limit` must be an integer between 1 and 100."
+        "`limit` must be an integer between 1 and 500."
     );
 
     // An unknown tool, arguments that are not an object and an unknown method are protocol errors.
