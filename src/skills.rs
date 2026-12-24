@@ -36,6 +36,7 @@ const KNOWN_HISTORICAL_SKILL_HASHES: &[&str] = &[
     "c9d8eea0a936c92920c395e275f050516010710fd3de987b6f99cb9b0b272305",
     "44dca094186efdeb862b9cd1b6352aff5ac97be030604b2ad8ed4994828f9b99",
     "0a3df6dc4eed3797dd0004ebdb6bf66f2dfc8326e3032303ee826d5458daf859",
+    "23936a84fbc3786460d515793df6e883ed2f1dc53beef716e12e8b0538826863",
     // verdict-benchmark/SKILL.md
     "176ad080855c4d7bc8bb670483e42d3eb7baf9b616734e3566341f0b04d50e92",
     "1a707900ebd32e825e342f7d9897a8590e6712a1dab50744f1ef2477fd8dec90",
@@ -47,6 +48,7 @@ const KNOWN_HISTORICAL_SKILL_HASHES: &[&str] = &[
     "b91e0419855a18c04c82e4304f67657d4083bcfe5b15b1c2311a87d1acccc11c",
     "be747d9e41f31ac0c08e947300ff2bccebe224c7b238b411b66f32c35fa0af7f",
     "ca0e686d2377a1c16d3e58337d01c7ac2d449289b7e46de0fb1ab02fa47fa93",
+    "a7eff2b82759268cca74202e213fec9f10e3b0bf24b1e49540a55562d3481b4a",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

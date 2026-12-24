@@ -9,7 +9,7 @@
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::{Command, Stdio};
 use std::path::Path;
@@ -312,6 +312,38 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 )
             }
         }
+        ("GET", "/v1/jobs/run_cases") => (
+            200,
+            json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_cases", "created_at": 0}),
+        ),
+        ("GET", "/v1/receipts/run_cases") => (
+            200,
+            json!({
+                "slug": "run_cases", "base_ref": "a", "head_ref": "b", "bench_cmd": "./kv.test", "hardware": {},
+                "verdict": {"verdict_label": "Inconclusive", "completed_rounds": 10, "total_rounds": 10,
+                    "ci99_low_pct": -1.0, "ci99_high_pct": 0.7, "delta_pct": 0.1, "speedup_ratio": 1.0},
+                "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}]
+            }),
+        ),
+        ("GET", "/v1/jobs/run_cases/raw-logs/stream") => {
+            let mut log = String::from("=== build (baseline) ===\ngo version go1.27.5\n");
+            for round in 1..=10 {
+                for (side, read) in [("baseline", 200), ("candidate", 100)] {
+                    log.push_str(&format!(
+                        "=== round {round}/10 ({side}) ===\nBenchmarkRead  1  {read} ns/op\nBenchmarkWrite  1  50 ns/op\nPASS\n"
+                    ));
+                }
+            }
+            let _ = stream.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{log}", log.len())
+                    .as_bytes(),
+            );
+            return;
+        }
+        ("GET", p) if p.starts_with("/v1/jobs?") => {
+            (200, json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}))
+        }
+        ("GET", p) if p.starts_with("/v1/jobs/run_missing") => (404, json!({"error": "job not found"})),
         _ => (404, json!({"error": "not found"})),
     };
 
@@ -599,9 +631,8 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         true
     );
 
-    let bal_resp = &replies[&2];
     assert_eq!(
-        bal_resp["result"]["structuredContent"]["available_usd"].as_f64(),
+        tool_json(&replies[&2])["available_usd"].as_f64(),
         Some(0.04875)
     );
 
@@ -749,8 +780,8 @@ fn mcp_exchange_as(
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut stdin = mcp.stdin.take().unwrap();
     {
-        let stdin = mcp.stdin.as_mut().unwrap();
         let initialize = json!({
             "protocolVersion": MCP_PROTOCOL,
             "capabilities": {},
@@ -777,22 +808,29 @@ fn mcp_exchange_as(
             .unwrap();
         }
     }
-    let out = mcp.wait_with_output().unwrap();
-    assert!(out.status.success(), "{}", stderr_of(&out));
-    let replies: HashMap<u64, Value> = std::str::from_utf8(&out.stdout)
-        .unwrap()
+    // Keep the connection open until each reply is here: the server stops the open calls soon
+    // after its input ends, and a slow machine needs more time than that.
+    let replies: HashMap<u64, Value> = BufReader::new(mcp.stdout.take().unwrap())
         .lines()
+        .take(requests.len() + 1)
         .map(|line| {
-            let reply: Value = serde_json::from_str(line).unwrap();
+            let reply: Value = serde_json::from_str(&line.unwrap()).unwrap();
             (reply["id"].as_u64().unwrap(), reply)
         })
         .collect();
+    drop(stdin);
+    assert!(mcp.wait().unwrap().success());
     assert_eq!(
         replies.len(),
         requests.len() + 1,
         "one reply for each request: {replies:?}"
     );
     replies
+}
+
+/// The JSON of a successful tool result.
+fn tool_json(reply: &Value) -> Value {
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
 }
 
 fn stdout_of(out: &std::process::Output) -> String {
@@ -1006,7 +1044,7 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
 
     // The balance has the new buckets and the additional usage state in dollars.
-    let bal = &replies[&3]["result"]["structuredContent"];
+    let bal = tool_json(&replies[&3]);
     assert_eq!(bal["plan"], "pro");
     assert_eq!(bal["buckets_usd"]["plan_monthly"].as_f64(), Some(0.04875));
     assert_eq!(bal["buckets_usd"]["free_monthly"].as_f64(), Some(0.0));
@@ -1200,16 +1238,16 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
     let plans_tool = tools.iter().find(|t| t["name"] == "verdict_plans").unwrap();
     assert_eq!(
         plans_tool["inputSchema"],
-        json!({"type": "object", "properties": {}})
+        json!({"type": "object", "properties": {}, "additionalProperties": false})
     );
     assert_eq!(plans_tool["annotations"]["readOnlyHint"], true);
 
-    // tools/call: the text content is the JSON of the structured content, and no `isError`.
+    // tools/call: one copy of the JSON, as text, and no `isError`.
     let plans = &replies[&2]["result"];
     assert!(plans.get("isError").is_none(), "{plans}");
-    assert_eq!(plans["structuredContent"]["plans"][1]["id"], "pro");
-    let text: Value = serde_json::from_str(plans["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text, plans["structuredContent"]);
+    assert!(plans.get("structuredContent").is_none(), "{plans}");
+    assert_eq!(plans["content"].as_array().unwrap().len(), 1);
+    assert_eq!(tool_json(&replies[&2])["plans"][1]["id"], "pro");
 
     // A bad argument is a tool error with the message of the tool.
     let bad = &replies[&3]["result"];
@@ -1403,4 +1441,67 @@ fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
             .all(|r| r.header("verdict-mcp-tool").is_none())
     );
     let _ = fs::remove_dir_all(&tmp);
+}
+
+/// Log filters, case results, run filters and error texts, through the MCP server and the CLI.
+#[test]
+fn mcp_filters_logs_and_reads_cases_like_the_cli() {
+    const TOKEN: &str = "vrd_test_cases";
+    let (api, _, _) = spawn_mock_api();
+    let call = |name: &str, args: Value| json!({"name": name, "arguments": args});
+    let calls = [
+        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bench", "side": "candidate", "round": 2})),
+        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bench", "max_bytes": 1024})),
+        call("verdict_logs", json!({"run_id": "run_cases", "pahse": "bench"})),
+        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bnech"})),
+        call("verdict_results", json!({"run_id": "run_cases", "cases": true, "all_symbols": null})),
+        call("verdict_status", json!({"run_id": "run_missing"})),
+        call("verdict_runs", json!({"repo": "my repo", "status": "running"})),
+        call("verdict_bench", json!({"repo_path": "/", "base": "a", "candidates": ["b"], "mounts": "x:y"})),
+    ];
+    let requests: Vec<(u64, &str, Value)> = (1..)
+        .zip(calls)
+        .map(|(id, params)| (id, "tools/call", params))
+        .collect();
+    let replies = mcp_exchange(api, TOKEN, &requests);
+    let error = |id: u64| {
+        assert_eq!(replies[&id]["result"]["isError"], true, "{}", replies[&id]);
+        replies[&id]["result"]["content"][0]["text"].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(
+        tool_json(&replies[&1])["raw_log"],
+        "=== round 2/10 (candidate) ===\nBenchmarkRead  1  100 ns/op\nBenchmarkWrite  1  50 ns/op\nPASS\n"
+    );
+    let page = tool_json(&replies[&2]);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["returned_bytes"], 1024);
+    assert!(page["raw_log"].as_str().unwrap().starts_with("=== round 1/10"));
+    let hint = page["how_to_read_more"].as_str().unwrap();
+    assert!(hint.contains("phase=\"bench\", offset=1024"), "{hint}");
+    assert!(error(3).starts_with("Unknown argument `pahse` for `verdict_logs`."));
+    assert!(error(4).contains("Invalid `phase`"));
+
+    let result = tool_json(&replies[&5]);
+    assert_eq!(result["comparison"]["verdict"], "No difference");
+    assert_eq!(result["profiling"]["runtime"][0]["change"], "new");
+    assert_eq!(result["created_at_iso"], "1970-01-01T00:00:00Z");
+    assert_eq!(result["cases"][0]["name"], "BenchmarkRead");
+    assert_eq!(result["cases"][0]["speedup_ratio"], 2.0);
+    assert_eq!(result["cases"][0]["verdict"], "Faster");
+    assert_eq!(result["cases"][1]["verdict"], "No difference");
+    assert_eq!(error(6), "No run found with ID `run_missing`.");
+    assert!(
+        requests_with_token(TOKEN)
+            .iter()
+            .any(|r| r.path == "/v1/jobs?limit=20&repo=my%20repo&status=running")
+    );
+    assert_eq!(error(8), "`mounts` must be an array.");
+
+    let out = run_verdict(api, TOKEN, Path::new("/"), &["results", "run_cases", "--cases"]);
+    let text = stdout_of(&out);
+    assert!(text.contains("Cases (2, from the benchmark output)"), "{text}{}", stderr_of(&out));
+    assert!(text.contains("200.0 ns -> 100.0 ns  50.0% faster (2.00x"), "{text}");
+    let out = run_verdict(api, TOKEN, Path::new("/"), &["logs", "run_cases", "--grep", "go version"]);
+    assert_eq!(stdout_of(&out), "=== build (baseline) ===\ngo version go1.27.5\n");
 }

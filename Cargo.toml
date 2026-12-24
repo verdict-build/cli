@@ -1,6 +1,6 @@
 [package]
 name = "verdict-cli"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 description = "Bare-metal benchmarks for humans and agents"
@@ -20,7 +20,7 @@ rmcp = { version = "=3.17.0", default-features = false, features = ["server", "t
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 sha2 = "=0.10.9"
-tokio = { version = "=1.55.0", default-features = false, features = ["rt", "macros"] }
+tokio = { version = "=1.55.0", default-features = false, features = ["rt", "macros", "time"] }
 toml = "=0.8.23"
 ureq = { version = "2", default-features = false, features = ["tls", "json"] }
 uuid = { version = "=1.29.3", default-features = false, features = ["std", "v7"] }

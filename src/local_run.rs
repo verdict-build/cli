@@ -356,7 +356,7 @@ where
     Err(format!("{log_title} failed: command `{cmd_str}` failed ({status}):\n{primary}"))
 }
 
-fn median(values: &[f64]) -> f64 {
+pub(crate) fn median(values: &[f64]) -> f64 {
     let mut s = values.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
     let n = s.len();
@@ -396,6 +396,96 @@ fn sign_test_two_sided_p(n: usize, k: usize) -> f64 {
         sum += log_term.exp();
     }
     (2.0 * sum).clamp(0.0, 1.0)
+}
+
+/// The paired comparison of two sides, with a 99% interval from 8 rounds.
+pub struct PairedStats {
+    pub speedup_ratio: f64,
+    pub delta_pct: f64,
+    pub ci99_low_pct: f64,
+    pub ci99_high_pct: f64,
+    pub p_value: f64,
+    pub label: &'static str,
+}
+
+/// The order-statistic index of the 99% interval. `None` below 8 pairs.
+fn binomial_ci99_index(n: usize) -> Option<usize> {
+    if n < 8 {
+        return None;
+    }
+    let ln2 = std::f64::consts::LN_2;
+    let mut log_term = -(n as f64) * ln2;
+    let mut cum = log_term.exp();
+    let mut best: Option<usize> = if 2.0 * cum <= 0.01 { Some(0) } else { None };
+    let half = n / 2;
+    for i in 1..half {
+        log_term += ((n - i + 1) as f64).ln() - (i as f64).ln();
+        cum += log_term.exp();
+        if 2.0 * cum <= 0.01 {
+            best = Some(i);
+        } else {
+            break;
+        }
+    }
+    best
+}
+
+/// Compare matched rounds. This is the same calculation as `runner/worker/src/stats.rs`: an
+/// exact two-sided sign test and an order-statistic interval of the change in each round.
+pub fn compare_paired(base: &[f64], cand: &[f64]) -> PairedStats {
+    let pairs = base.len().min(cand.len());
+    let base_med = median(base);
+    let cand_med = median(cand);
+    let mut pair_deltas: Vec<f64> = Vec::with_capacity(pairs);
+    let mut faster = 0usize;
+    let mut slower = 0usize;
+    for (&b, &c) in base.iter().zip(cand) {
+        if b > 0.0 && c > 0.0 {
+            pair_deltas.push((((c - b) / b) * 100.0).max(-99.99));
+        }
+        if c < b {
+            faster += 1;
+        } else if c > b {
+            slower += 1;
+        }
+    }
+    let norm0 = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
+    let delta_pct = if base_med > 0.0 {
+        norm0((((cand_med - base_med) / base_med) * 100.0).max(-99.99))
+    } else {
+        0.0
+    };
+    let speedup_ratio = if cand_med > 0.0 && base_med > 0.0 {
+        base_med / cand_med
+    } else {
+        1.0
+    };
+    let (low, high) = if let Some(k) = binomial_ci99_index(pair_deltas.len()) {
+        pair_deltas.sort_by(|a, b| a.total_cmp(b));
+        (
+            norm0(pair_deltas[k]),
+            norm0(pair_deltas[pair_deltas.len() - 1 - k]),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let label = if pairs < 8 {
+        "Inconclusive"
+    } else if high < 0.0 && delta_pct < 0.0 {
+        "Faster"
+    } else if low > 0.0 && delta_pct > 0.0 {
+        "Slower"
+    } else {
+        "Inconclusive"
+    };
+    PairedStats {
+        speedup_ratio,
+        delta_pct,
+        ci99_low_pct: low,
+        ci99_high_pct: high,
+        p_value: sign_test_two_sided_p(faster + slower, faster),
+        label,
+    }
 }
 
 /// Execute a local A/B benchmark run emitting identical progress snapshots and receipt JSON
@@ -579,75 +669,7 @@ where
         }
     }
 
-    let base_med = median(&base_ms);
-    let cand_med = median(&cand_ms);
-    let mut pair_deltas: Vec<f64> = Vec::with_capacity(pairs);
-    let mut faster = 0usize;
-    let mut slower = 0usize;
-    for i in 0..pairs {
-        let b = base_ms[i];
-        let c = cand_ms[i];
-        if b > 0.0 && c > 0.0 {
-            pair_deltas.push((((c - b) / b) * 100.0).max(-99.99));
-        }
-        if c < b {
-            faster += 1;
-        } else if c > b {
-            slower += 1;
-        }
-    }
-    // Exact two-sided binomial sign-test p-value (never artificially clamped or fudged),
-    // matching `runner/worker/src/stats.rs` verbatim.
-    let p_value = sign_test_two_sided_p(faster + slower, faster);
-    let binomial_ci99_index = |n: usize| -> Option<usize> {
-        if n < 8 {
-            return None;
-        }
-        let ln2 = std::f64::consts::LN_2;
-        let mut log_term = -(n as f64) * ln2;
-        let mut cum = log_term.exp();
-        let mut best: Option<usize> = if 2.0 * cum <= 0.01 { Some(0) } else { None };
-        let half = n / 2;
-        for i in 1..half {
-            log_term += ((n - i + 1) as f64).ln() - (i as f64).ln();
-            cum += log_term.exp();
-            if 2.0 * cum <= 0.01 {
-                best = Some(i);
-            } else {
-                break;
-            }
-        }
-        best
-    };
-    let norm0 = |v: f64| if v.abs() < 1e-9 { 0.0 } else { v };
-    let delta_pct = if base_med > 0.0 {
-        norm0((((cand_med - base_med) / base_med) * 100.0).max(-99.99))
-    } else {
-        0.0
-    };
-    let speedup = if cand_med > 0.0 && base_med > 0.0 {
-        base_med / cand_med
-    } else {
-        1.0
-    };
-    let (ci_lo, ci_hi) = if let Some(k) = binomial_ci99_index(pair_deltas.len()) {
-        pair_deltas.sort_by(|a, b| a.total_cmp(b));
-        (
-            norm0(pair_deltas[k]),
-            norm0(pair_deltas[pair_deltas.len() - 1 - k]),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-    let verdict_label = if pairs < 8 {
-        "Inconclusive"
-    } else if ci_hi < 0.0 && delta_pct < 0.0 {
-        "Faster"
-    } else if ci_lo > 0.0 && delta_pct > 0.0 {
-        "Slower"
-    } else {
-        "Inconclusive"
-    };
+    let stats = compare_paired(&base_ms, &cand_ms);
 
     let receipt = json!({
         "slug": Value::Null,
@@ -658,18 +680,18 @@ where
         "disclosure_level": "level0",
         "verdict": {
             "benchmark_name": bench_cmd,
-            "speedup_ratio": speedup,
-            "delta_pct": delta_pct,
-            "ci99_low_pct": ci_lo,
-            "ci99_high_pct": ci_hi,
-            "p_value": p_value,
-            "base_median_ms": base_med,
-            "head_median_ms": cand_med,
+            "speedup_ratio": stats.speedup_ratio,
+            "delta_pct": stats.delta_pct,
+            "ci99_low_pct": stats.ci99_low_pct,
+            "ci99_high_pct": stats.ci99_high_pct,
+            "p_value": stats.p_value,
+            "base_median_ms": median(&base_ms),
+            "head_median_ms": median(&cand_ms),
             "base_rsd_pct": rsd_pct(&base_ms),
             "head_rsd_pct": rsd_pct(&cand_ms),
             "base_samples_ms": base_ms,
             "head_samples_ms": cand_ms,
-            "verdict_label": verdict_label,
+            "verdict_label": stats.label,
             "completed_rounds": pairs as u32,
             "total_rounds": pairs as u32,
             "partial_reason": Value::Null
