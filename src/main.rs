@@ -919,6 +919,9 @@ fn sanitize_run_json(j: &Value) -> Value {
         "cost_usd": cost_usd,
         "created_at": j["created_at"],
     });
+    if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
+        obj["profile"] = json!(profile);
+    }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
@@ -3893,6 +3896,12 @@ fn run(cli: Cli) -> Result<(), String> {
             max_bytes,
             no_summary,
         } => {
+            if let Some(p) = phase {
+                verdict_cli::validate_log_phase(p)?;
+            }
+            if let Some(s) = side {
+                verdict_cli::validate_log_side(s)?;
+            }
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
@@ -4179,7 +4188,11 @@ fn run(cli: Cli) -> Result<(), String> {
                             let _ = writeln!(out);
                         }
                         let _ = out.flush();
-                        if let Some(notice) = res["notice"].as_str() {
+                        if let Some(notice) = verdict_cli::format_cli_partial_log_notice(
+                            &res,
+                            run_id,
+                            tail_bytes.or(*max_bytes),
+                        ) {
                             safe_eprintln(&format!("\n{notice}"));
                         }
                     }
@@ -4320,6 +4333,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut log_offset = 0u64;
             let mut stream_supported = !*events && !cli.json;
             let mut collected_events: Vec<Value> = Vec::new();
+            let mut dedup = verdict_cli::EventDedup::default();
             loop {
                 if stream_supported {
                     match api.get_stream(&format!(
@@ -4350,6 +4364,9 @@ fn run(cli: Cli) -> Result<(), String> {
                                 let id = ev["id"].as_i64().unwrap_or(after);
                                 if id > after {
                                     after = id;
+                                }
+                                if dedup.is_repeat(ev) {
+                                    continue;
                                 }
                                 if cli.json {
                                     collected_events.push(ev.clone());
@@ -4405,6 +4422,9 @@ fn run(cli: Cli) -> Result<(), String> {
                                     let id = ev["id"].as_i64().unwrap_or(after);
                                     if id > after {
                                         after = id;
+                                    }
+                                    if dedup.is_repeat(ev) {
+                                        continue;
                                     }
                                     if cli.json {
                                         collected_events.push(ev.clone());
@@ -4755,8 +4775,39 @@ fn build_enriched_result_json(
                 comp.insert("verdict".into(), Value::Null);
             }
         }
+        add_profile_missing_check(&mut clean, &job["profile_level"]);
     }
     clean
+}
+
+/// Adds the `profile_missing` check when the run asked for a profile that the result does not
+/// have. An API without this check gives no reason for the missing profile.
+fn add_profile_missing_check(clean: &mut Value, profile_level: &Value) {
+    let wants_symbols = profile_level == "level2";
+    let wants_runtime = wants_symbols || profile_level == "level1";
+    let mut missing = Vec::new();
+    if wants_runtime && clean["profiling"]["runtime"].is_null() {
+        missing.push("runtime");
+    }
+    if wants_symbols && clean["profiling"]["symbols"].is_null() {
+        missing.push("symbol");
+    }
+    let Some(checks) = clean["checks"].as_array_mut() else {
+        return;
+    };
+    if missing.is_empty() || checks.iter().any(|c| c["id"] == PROFILE_MISSING) {
+        return;
+    }
+    checks.push(json!({
+        "id": PROFILE_MISSING,
+        "criterion": 8,
+        "title": "Requested profiling data was not collected.",
+        "detail": format!(
+            "The run asked for profiling, but the result has no {} profile. The timing result is not affected.",
+            missing.join(" or ")
+        ),
+        "fix": "Read the profile messages of the run with `verdict logs <run_id> --events`, then run again. If the rounds are very short, do more work in each round, so that the profiler gets samples.",
+    }));
 }
 
 /// Transform a server receipt into a clean, modern customer-facing JSON result object
@@ -4842,7 +4893,11 @@ fn bench_checks(r: &Value) -> Value {
     }
 }
 
+/// The check for a requested profile that the result does not have.
+const PROFILE_MISSING: &str = "profile_missing";
+
 /// The warning lines for a receipt with weak-benchmark checks. Empty when there are none.
+/// A missing profile does not make the timing wrong, so it is not part of that warning.
 fn weak_benchmark_lines(r: &Value) -> Vec<String> {
     let checks = r["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
     let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().trim().to_string();
@@ -4850,8 +4905,15 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
         .iter()
         .filter(|c| !text(c, "title").is_empty())
         .collect();
+    let (profile, found): (Vec<&Value>, Vec<&Value>) =
+        found.into_iter().partition(|c| c["id"] == PROFILE_MISSING);
+    let mut profile_lines = Vec::new();
+    for c in profile {
+        profile_lines.push(format!("⚠ {} {}", text(c, "title"), text(c, "detail")));
+        profile_lines.push(format!("  Fix: {}", text(c, "fix")));
+    }
     if found.is_empty() {
-        return Vec::new();
+        return profile_lines;
     }
     let count = if found.len() == 1 {
         "one problem".to_string()
@@ -4878,6 +4940,7 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
         "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks"
             .to_string(),
     );
+    lines.extend(profile_lines);
     lines
 }
 
@@ -5909,6 +5972,7 @@ fn fmt_elapsed(d: Duration) -> String {
 const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 
 /// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
+/// - `2` (`usage`): a flag has a value that is not valid
 /// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
 /// - `4` (`stopped_early` / `infra_error` / `connection_lost`): run stopped early or infra/monitoring issue
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
@@ -5917,6 +5981,8 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 fn classify_cli_error(e: &str) -> (u8, &'static str) {
     if e.starts_with(WAITLISTED) {
         (1, "waitlisted")
+    } else if e.starts_with("Invalid `--phase` ") || e.starts_with("Invalid `--side` ") {
+        (2, "usage")
     } else if e.starts_with("Performance regression detected") {
         (3, "regression")
     } else if e.starts_with("Cancelled active run") || e.starts_with("Benchmark cancelled") {
@@ -5968,8 +6034,68 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod weak_benchmark_tests {
-    use super::{bench_checks, format_clean_result_json, weak_benchmark_lines};
-    use serde_json::json;
+    use super::{
+        bench_checks, build_enriched_result_json, classify_cli_error, format_clean_result_json,
+        sanitize_run_json, weak_benchmark_lines,
+    };
+    use serde_json::{Value, json};
+
+    #[test]
+    fn wrong_log_filters_are_usage_errors() {
+        let phase = verdict_cli::validate_log_phase("bogus").unwrap_err();
+        let side = verdict_cli::validate_log_side("bogus").unwrap_err();
+        assert_eq!(classify_cli_error(&phase), (2, "usage"));
+        assert_eq!(classify_cli_error(&side), (2, "usage"));
+        assert_eq!(classify_cli_error("Invalid run ID."), (1, "error"));
+    }
+
+    #[test]
+    fn run_json_shows_the_requested_profile() {
+        let profile = |level: &str| sanitize_run_json(&json!({"profile_level": level}))["profile"].clone();
+        assert_eq!(profile("level1"), "runtime");
+        assert_eq!(profile("level2"), "runtime,symbols");
+        assert_eq!(profile("level0"), Value::Null);
+    }
+
+    #[test]
+    fn a_missing_requested_profile_gives_one_check() {
+        let runtime = json!([{"category": "user_compute", "base_ms": 1.0, "head_ms": 1.0}]);
+        let symbols = json!([{"symbol": "main", "base_ms": 1.0, "head_ms": 1.0}]);
+        let checks = |level: &str, categories: &Value, symbols: &Value, old: Value| {
+            let receipt = json!({"verdict": {}, "hardware": {}, "categories": categories,
+                "symbols": symbols, "checks": old});
+            let job = json!({"status": "succeeded", "profile_level": level});
+            build_enriched_result_json(&receipt, Some(&job), false, false)["checks"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let none = Value::Null;
+        let both = checks("level2", &none, &none, none.clone());
+        assert_eq!(both.len(), 1);
+        assert_eq!(both[0]["id"], "profile_missing");
+        assert!(both[0]["detail"].as_str().unwrap().contains("no runtime or symbol profile"));
+        let one = checks("level2", &runtime, &none, json!([]));
+        assert!(one[0]["detail"].as_str().unwrap().contains("no symbol profile"));
+        assert_eq!(checks("level1", &none, &none, json!([])).len(), 1);
+        // The API already gave the check.
+        assert_eq!(checks("level2", &none, &none, json!([{"id": "profile_missing"}])).len(), 1);
+        assert!(checks("level0", &none, &none, json!([])).is_empty());
+        assert!(checks("level1", &runtime, &none, json!([])).is_empty());
+        assert!(checks("level2", &runtime, &symbols, json!([])).is_empty());
+    }
+
+    #[test]
+    fn a_missing_profile_does_not_question_the_timing() {
+        let missing = json!({"id": "profile_missing", "title": "No profile.", "detail": "D.", "fix": "F."});
+        assert_eq!(
+            weak_benchmark_lines(&json!({"checks": [missing]})),
+            ["⚠ No profile. D.", "  Fix: F."]
+        );
+        let lines = weak_benchmark_lines(&json!({"checks": [missing, {"id": "cold_start", "title": "Cold."}]}));
+        assert!(lines[1].contains("one problem"));
+        assert_eq!(lines[lines.len() - 2], "⚠ No profile. D.");
+    }
 
     #[test]
     fn checks_become_a_warning_and_a_json_field() {

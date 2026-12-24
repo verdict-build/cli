@@ -45,6 +45,97 @@ pub fn format_command_field(
     (preview, Some((total, sha)))
 }
 
+/// Checks the `--phase` value of `verdict logs`.
+pub fn validate_log_phase(phase: &str) -> Result<(), String> {
+    match phase.trim().to_ascii_lowercase().as_str() {
+        "build" | "bench" | "round" | "rounds" | "profile" | "unpack" => Ok(()),
+        _ => Err(format!(
+            "Invalid `--phase` `{phase}`. Expected `build`, `bench`, `profile`, or `unpack`."
+        )),
+    }
+}
+
+/// Checks the `--side` value of `verdict logs`.
+pub fn validate_log_side(side: &str) -> Result<(), String> {
+    match side.trim().to_ascii_lowercase().as_str() {
+        "baseline" | "base" | "candidate" | "head" | "cand" => Ok(()),
+        _ => Err(format!(
+            "Invalid `--side` `{side}`. Expected `baseline` or `candidate`."
+        )),
+    }
+}
+
+/// The notice after a partial log (`verdict logs --tail-bytes` or `--offset`), with CLI flags.
+/// The `notice` text of the API names HTTP parameters, so the CLI does not show it.
+/// `limit` is the byte count that the user asked for.
+pub fn format_cli_partial_log_notice(
+    res: &Value,
+    run_id: &str,
+    limit: Option<u64>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let offset = res["offset"].as_u64().unwrap_or(0);
+    let returned = res["returned_bytes"].as_u64().unwrap_or(0);
+    let total = res["total_bytes"].as_u64().unwrap_or(0);
+    if returned < total {
+        let end = offset.saturating_add(returned);
+        let mut hints = Vec::new();
+        if offset > 0 {
+            hints.push("Read from the beginning: `--offset 0`.".to_string());
+        }
+        if let Some(next) = res["next_offset"].as_u64() {
+            let remaining = total.saturating_sub(end);
+            let limit = limit.unwrap_or(returned).max(1);
+            hints.push(format!(
+                "Read the next chunk ({remaining} bytes remaining): `--offset {next} --max-bytes {limit}`."
+            ));
+        }
+        hints.push(format!("Read the complete log: `verdict logs {run_id}`."));
+        parts.push(format!(
+            "PARTIAL LOG: showing bytes {offset}..{end} of {total} total bytes. {}",
+            hints.join(" ")
+        ));
+    }
+    if res["log_limit_reached"].as_bool().unwrap_or(false) {
+        parts.push(
+            "This run reached the 2 GiB maximum log size per benchmark run; output beyond 2 GiB was not stored."
+                .to_string(),
+        );
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+/// Finds status events that repeat the event before them. Command output (`output`) is never
+/// a repeat, because each chunk is part of the log.
+#[derive(Default)]
+pub struct EventDedup {
+    last: Option<(String, String)>,
+}
+
+impl EventDedup {
+    pub fn is_repeat(&mut self, event: &Value) -> bool {
+        let phase = event["phase"].as_str().unwrap_or("info");
+        if phase == "output" {
+            return false;
+        }
+        let msg = event["message"].as_str().unwrap_or("");
+        if self.last.as_ref().is_some_and(|(p, m)| p == phase && m == msg) {
+            return true;
+        }
+        self.last = Some((phase.to_string(), msg.to_string()));
+        false
+    }
+}
+
+/// The `--profile` value of a stored profile level. `None` when the run asked for no profile.
+pub fn profile_label(profile_level: &Value) -> Option<&'static str> {
+    match profile_level.as_str() {
+        Some("level1") => Some("runtime"),
+        Some("level2") => Some("runtime,symbols"),
+        _ => None,
+    }
+}
+
 /// Filter structured Verdict raw logs by `=== <section> ===` headers (`--phase`, `--side`,
 /// `--round`) and/or `--tail <lines>`.
 pub fn filter_log_sections(
@@ -235,8 +326,56 @@ pub fn format_profiling_json(
 
 #[cfg(test)]
 mod tests {
-    use super::{filter_log_sections, format_command_field, format_profiling_json};
-    use serde_json::json;
+    use super::*;
+
+    #[test]
+    fn log_phase_and_side_accept_only_known_values() {
+        for p in ["build", "bench", "round", "rounds", "profile", "unpack", " Build "] {
+            assert!(validate_log_phase(p).is_ok(), "{p}");
+        }
+        for s in ["baseline", "base", "candidate", "head", "cand", "HEAD"] {
+            assert!(validate_log_side(s).is_ok(), "{s}");
+        }
+        assert!(validate_log_phase("bogus").unwrap_err().starts_with("Invalid `--phase` `bogus`"));
+        assert!(validate_log_phase("").is_err());
+        assert!(validate_log_side("left").unwrap_err().starts_with("Invalid `--side` `left`"));
+    }
+
+    #[test]
+    fn partial_log_notice_uses_cli_flags() {
+        let tail = json!({"offset": 9488, "returned_bytes": 512, "total_bytes": 10000,
+            "next_offset": null, "log_limit_reached": false,
+            "notice": "pass `offset=0` to read from the beginning"});
+        let text = format_cli_partial_log_notice(&tail, "run_abc", Some(512)).unwrap();
+        assert!(text.contains("bytes 9488..10000 of 10000"));
+        assert!(text.contains("`--offset 0`"));
+        assert!(text.contains("`verdict logs run_abc`"));
+        assert!(!text.contains("offset=") && !text.contains("GET ") && !text.contains("next chunk"));
+
+        let head = json!({"offset": 0, "returned_bytes": 1024, "total_bytes": 4096, "next_offset": 1024});
+        let text = format_cli_partial_log_notice(&head, "run_abc", Some(1024)).unwrap();
+        assert!(text.contains("(3072 bytes remaining): `--offset 1024 --max-bytes 1024`"));
+        assert!(!text.contains("`--offset 0`"));
+
+        let full = json!({"offset": 0, "returned_bytes": 10, "total_bytes": 10, "log_limit_reached": true});
+        let text = format_cli_partial_log_notice(&full, "run_abc", None).unwrap();
+        assert!(text.contains("2 GiB") && !text.contains("PARTIAL"));
+        let small = json!({"offset": 0, "returned_bytes": 10, "total_bytes": 10});
+        assert!(format_cli_partial_log_notice(&small, "run_abc", None).is_none());
+    }
+
+    #[test]
+    fn only_consecutive_equal_status_events_are_repeats() {
+        let ev = |phase: &str, message: &str| json!({"phase": phase, "message": message});
+        let mut dedup = EventDedup::default();
+        assert!(!dedup.is_repeat(&ev("build", "a")));
+        assert!(dedup.is_repeat(&ev("build", "a")));
+        assert!(!dedup.is_repeat(&ev("bench", "a")));
+        assert!(!dedup.is_repeat(&ev("build", "a")));
+        assert!(!dedup.is_repeat(&ev("output", "same line\n")));
+        assert!(!dedup.is_repeat(&ev("output", "same line\n")));
+        assert!(dedup.is_repeat(&ev("build", "a")));
+    }
 
     #[test]
     fn high_signal_symbol_selection_preserves_shared_hot_and_kernel_symbols() {
