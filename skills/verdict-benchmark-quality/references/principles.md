@@ -1,79 +1,69 @@
 # Principles of benchmark design
 
-These are the reasons for the criteria. They apply to every language.
+The criteria say what to check. This section says why, and helps when a result is hard to explain.
 
-## Measure what users feel
+## Choose what to measure
 
-- Write one sentence in the benchmark file: the operation, its input and its size. Example: "How long does `parse()` take on a realistic 2 MB JSON document?"
-- Verdict measures the wall time of fixed work. This fits batch jobs, command-line tools, parsers and compilers. For a server, time a fixed number of requests. That is throughput, not latency: a client that waits for each answer sends less while the server stalls, so it hides the stall. To measure tail latency, use a load generator with a fixed send schedule, outside Verdict.
-- If users care about the start time of a command-line tool, start it many times in one round. If they care about steady state, do so much work that start-up is a small part.
-- Use one to three end-to-end cases and a few micro cases. The end-to-end case shows if a change matters. The micro case shows why. A function can be twice as fast while the program is 0.1% faster.
-- Verdict times the whole process, so a large change in one small case disappears in the sum of thirty cases.
-- Name each case by operation, input and size (`parse/json/2MB`), and give it its own function, so that the profile can name it.
+- Start with the operation that your users wait for, and give it input of a realistic size. Write this down in the benchmark file, for example: "How long does `parse()` take on a 2 MB JSON document?"
+- Use one to three cases that run the whole operation, and a few that run one function. The first group shows whether a change matters to users. The second shows where the time goes.
+- Give each case its own function and a name that says what it does, such as `parse/json/2MB`. The profile then shows which case used the time.
+- Do not put thirty small cases in one command. Verdict times the whole command, so a large change in one of them is hard to see.
+- To measure the start time of a command-line tool, start it many times in each round.
+- To test a server, send a fixed number of requests. This measures how much work it can do, but not its slowest responses. For those, use a load generator that sends at a fixed rate, such as [wrk2](https://github.com/giltene/wrk2).
 
-## Use realistic input that repeats
+## Use realistic input
 
-- Regular synthetic data can be faster than real data. A short random input is also too fast: the branch predictor learns a few thousand values in a few repetitions.
-- A 100 KB input and a 200 MB input measure different programs, because one fits in the CPU cache. If real sizes cross a cache size, add a case on each side.
-- Hash seeds and map order can change the work in each process. One Rust program ran 6 times faster in some processes because of its `HashMap` order.
+- Use real data, or generated data with the same variety. Code often runs faster on short or regular input, because the processor [learns the pattern](https://lemire.me/blog/2019/10/16/benchmarking-is-hard-processors-learn-to-predict-branches/).
+- Use the sizes that your users have. A small input fits in the CPU cache and a large one does not, so their results can differ. If your users have both, add a case for each.
+- Fix the seeds. A random hash seed can change the order of a map, and so the work, each time the process starts.
 
 ## Do a fixed amount of work
 
-Many harnesses run each case for a target time. When the code gets 20% faster, they do more iterations and the process takes the same time. Verdict then sees no change.
+Many benchmark tools run each case for a set time, for example one second. If your code gets 20% faster, the tool runs more iterations and still takes one second, so Verdict sees no change. Set the number of iterations instead.
 
-## Know what the time includes
+## Keep start-up small
 
-The time includes start-up, imports, JIT warm-up, input reads, garbage collection and exit.
+Verdict times the whole command. This includes start-up, imports, reading the input, JIT warm-up, garbage collection and exit.
 
-- If a fixed part takes the share `f` of a round, each real change looks smaller by the factor `(1 − f)`. This is why the empty run must stay below 10%.
-- Warm-up does not always end in a steady state. In one large study, fewer than half of the pairs of runtime and benchmark reached a stable peak. Fixed work includes the warm-up on both sides.
-- If a round has 0 or 1 garbage collections by chance, the times form two groups. Do enough work for many collections.
+- Start-up hides part of a change. If it takes half of the round, code that is 10% faster makes the round only 5% faster. Keep start-up below 10% of the round.
+- Do not expect a JIT to reach a stable speed. [Many programs never do](https://arxiv.org/abs/1602.00602). With a fixed number of iterations, both sides include the same warm-up work.
+- Do enough work for many garbage collections. If only some rounds have one, their times differ for no useful reason.
 
-## Remove the traps
+## Common mistakes
 
-| Trap | Sign | Fix |
+| Mistake | Sign | Fix |
 |---|---|---|
-| The compiler removes work whose result is not used. | The time does not grow with the input, or the speed is impossible. | Use the result (checksum, `black_box`, `DoNotOptimize`, `Blackhole`). |
-| The compiler computes the work once, at compile time or before the loop. | The time for each operation falls as the loop count rises. | Read the inputs at run time and change them between iterations. |
-| State stays between iterations or rounds: a sort gets a sorted array, a database grows. | Later iterations or rounds have a different speed. | Restore the input for each operation. Start each round from a clean copy. |
-| An error looks like speed: a failed request is fast. | A large, surprising speedup. | Check the result and the error count. |
-| Code layout: the position of code in memory changes its speed. In one study, only the link order turned a 7% slowdown into an 8% speedup. | A change in code that the commit did not touch. | In native code, trust a change below about 2% only when a profile explains it. |
+| The code never uses the result, so the compiler removes the work. | The time does not grow with the input, or is far too short. | Use the result: print a checksum, or pass it to `black_box`, `DoNotOptimize` or `Blackhole`. |
+| The input is a constant, so the compiler does the work in advance. | The time for each operation falls when you add iterations. | Read the input at run time and change it between iterations. |
+| One iteration changes the input of the next. For example, a sort gets a sorted array, or a database grows. | Later iterations or rounds have a different speed. | Restore the input before each operation. Start each round from a clean copy. |
+| A request fails, and a failure is fast. | A large speedup that you did not expect. | Check the result and count the errors. |
+| A change moves other code to a different place in memory, which [changes its speed](https://doi.org/10.1145/1508244.1508275). | Code that you did not edit gets faster or slower. | In native code, trust a change below about 2% only when a profile explains it. |
 
-## Understand the interval
+## Get a clear result
 
-Verdict compares the two sides of each round, so slow drift of the machine affects both sides of a pair. The 99% interval comes from the sorted changes of the rounds:
+Verdict compares the two sides of each round and calculates a 99% confidence interval from all rounds. For a verdict, almost all rounds must point the same way:
 
-| Rounds | The interval goes from | For a verdict, this many rounds must agree |
-|---|---|---|
-| 8 | the smallest to the largest change | 8 of 8 |
-| 10 | the smallest to the largest change | 10 of 10 |
-| 12 | the second smallest to the second largest | 11 of 12 |
-| 20 | the fourth smallest to the fourth largest | 17 of 20 |
+| Rounds | Rounds that must agree |
+|---|---|
+| 8 | 8 |
+| 10 | 10 |
+| 12 | 11 |
+| 20 | 17 |
 
-- With 10 rounds, one round that points the other way makes the result inconclusive. Less noise is usually cheaper than more rounds: do more work in each round, and remove randomness and I/O.
-- Choose the number of rounds before the run. Do not repeat a run until it gives the result that you want.
-- A comparison of the baseline with itself must have an interval that contains 0. If it does not, something differs between the sides. Find it before you trust a result.
-- Round times in two or more groups mean that something switches on and off: garbage collection, a hash seed, a cold cache. Fix the cause. Do not delete the slow rounds.
-- Do not compare absolute times from different machines or different days.
+- If a result is inconclusive, first make each round longer and remove randomness and disk or network access. This usually costs less than more rounds.
+- Choose the number of rounds before you start. If you repeat a run until you like the result, the result means nothing.
+- Compare the baseline with itself. The interval must contain 0. If it does not, find the difference between the two sides before you trust any other result.
+- If the round times form two groups, something happens in only some of the rounds, such as a garbage collection or an empty cache. Fix the cause. Do not remove the slow rounds.
+- Do not compare times from different machines or different days.
 
-## Explain every result
+## Explain the result
 
-- Profile before you trust a benchmark. With `--profile runtime,symbols`, a CPU benchmark shows mostly user CPU, with the measured code at the top. High system or waiting time means I/O, page faults, sleeps or locks.
-- Treat a surprising speedup as a bug until you can explain it. The change often skips part of the work.
-- "Inconclusive" does not mean "no change". A change smaller than the interval can still exist.
-- Report the cases that got slower. Do not report the best of several runs.
+- Use a profile. In a CPU benchmark, most of the time must be user CPU, with your code at the top of the list. If you see a lot of system or waiting time, look for file access, sleeps or locks.
+- If a speedup is larger than you expected, look for a bug first. Often the new code skips part of the work.
+- An inconclusive result does not prove that the two sides are equal. The change can be too small for this benchmark to detect.
+- Report the cases that got slower too, and do not pick the best of several runs.
 
-## Keep the benchmark stable
+## Keep results comparable
 
-- When an input changes, give the case a new name.
-- Regressions too small for one comparison add up. Compare with an older release from time to time.
-
-## Sources
-
-- Brendan Gregg, Active Benchmarking: https://www.brendangregg.com/activebenchmarking.html
-- Gernot Heiser, Systems Benchmarking Crimes: https://gernot-heiser.org/benchmarking-crimes.html
-- Aleksey Shipilёv, Nanotrusting the Nanotime: https://shipilev.net/blog/2014/nanotrusting-nanotime/
-- Mytkowicz et al., Producing Wrong Data Without Doing Anything Obviously Wrong! (layout effects, ASPLOS 2009)
-- Barrett et al., Virtual Machine Warmup Blows Hot and Cold (OOPSLA 2017): https://arxiv.org/abs/1602.00602
-- Gil Tene, wrk2 and coordinated omission: https://github.com/giltene/wrk2
-- Daniel Lemire, Benchmarking is hard: processors learn to predict branches: https://lemire.me/blog/2019/10/16/benchmarking-is-hard-processors-learn-to-predict-branches/
+- When you change the input of a case, give the case a new name.
+- Compare with an older release from time to time. Many small slowdowns add up, and one comparison does not show them.

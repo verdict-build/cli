@@ -19,7 +19,7 @@
 | Script or command-line program | The gem install, or empty if it needs no gems. | `ruby --disable-gems bin/mytool fixtures/large.input > /dev/null` |
 | Rails app | `ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && RAILS_ENV=test bin/rails db:prepare && bundle exec bootsnap precompile --gemfile app/ lib/ config/` | `RAILS_ENV=test DISABLE_SPRING=1 ruby script/benchmarks/checkout.rb 300` |
 
-- Call the script directly, not with `rake`, `bin/rails runner` or `bundle exec`: they add start-up time to each round. If the benchmark needs gems, use `ruby -rbundler/setup`. Use `--disable-gems` only when it needs none.
+- Call the script directly, not with `rake`, `bin/rails runner` or `bundle exec`, because they add start-up time to each round. If the benchmark needs gems, use `ruby -rbundler/setup`. Use `--disable-gems` only when it needs none.
 - Load the checkout with `require_relative "../lib/wordfreq"` or `ruby -Ilib`. A plain `require` can load an installed gem, and then both sides run the same code.
 - For a Rust extension with rb_sys, compile with `RB_SYS_CARGO_PROFILE=release bundle exec rake compile`.
 - If Bundler stops with "Your Ruby version is X, but your Gemfile specified Y", install that Ruby in `build` and call `.ruby-local/bin/ruby` in `bench`. `.ruby-version` must have a full version:
@@ -87,7 +87,7 @@ end
 
 ## Profiling
 
-- Put `--yjit-perf` (Ruby 3.3 or later) in `bench`. It turns on YJIT and writes the perf map, and the profile then names Ruby methods. Do not use `--yjit-perf=map`: it can show names of the code generator. For ZJIT (Ruby 4.0 or later): `--zjit --zjit-perf`.
+- Put `--yjit-perf` (Ruby 3.3 or later) in `bench`. It turns on YJIT and writes the perf map, and the profile then names Ruby methods. Do not use `--yjit-perf=map`, because it can show names of the code generator. For ZJIT (Ruby 4.0 or later): `--zjit --zjit-perf`.
 - Without a JIT, the profile shows only functions of the Ruby VM. Use `vernier` or `stackprof` locally to see Ruby methods.
 - Much time in `vm_exec_core` means that the hot code runs in the interpreter.
 

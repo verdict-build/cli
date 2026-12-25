@@ -21,7 +21,7 @@
 | Poetry | `python3 --version && python3 -m venv .tools && .tools/bin/pip install -q poetry && POETRY_VIRTUALENVS_IN_PROJECT=true .tools/bin/poetry install --no-interaction --with bench --compile` | `.venv/bin/python bench/fixed.py` |
 
 - Install into `.venv` in the repository, not into the system Python.
-- In `bench`, call `.venv/bin/python` or `.venv/bin/pytest`. Do not use `uv run`, `poetry run`, `hatch run`, `tox` or `nox`: they check the environment in the timed round.
+- In `bench`, call `.venv/bin/python` or `.venv/bin/pytest`. Do not use `uv run`, `poetry run`, `hatch run`, `tox` or `nox`, because they check the environment in the timed round.
 - Compile the bytecode in `build`, or round 1 does it. `pytest --collect-only` in `build` does this for the test files.
 - If `uv` is not installed, install it in `build`: `python3 -m venv .tools && .tools/bin/pip install -q uv`. Then call `.tools/bin/uv`.
 - To pin Python with uv, add `--python <version>` and `UV_PYTHON_INSTALL_DIR="$PWD/.uv-python"`.

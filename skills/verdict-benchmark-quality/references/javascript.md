@@ -31,7 +31,7 @@ Install with the lockfile in `build`: `npm ci`, `pnpm install --frozen-lockfile`
 
 - Node runs `.ts` files directly from 22.18 and 23.6. It does not support `enum`, parameter properties, namespaces with code or `tsconfig` `paths`, and it does not strip types below `node_modules`. Compile such files in `build`.
 - In `bench`, call `./node_modules/.bin/<tool>`, not `npx`: `npx` adds start-up time and can download.
-- Do not set `NODE_ENV=production` in `build`: npm and pnpm then skip `devDependencies`.
+- Do not set `NODE_ENV=production` in `build`, because npm and pnpm then skip `devDependencies`.
 - To pin Node, download it in `build` and call that `node` in `bench`: `mkdir -p .tools && curl -fsSL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C .tools`.
 - HTTP: send a fixed number of requests in one process with `app.inject()` (Fastify) or `app.request()` (Hono), and check each status. For real sockets, use `autocannon -a <requests>` or `oha -n <requests>`, never `-d`, and at least 2 `cores`.
 

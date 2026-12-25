@@ -14,7 +14,7 @@ JMH is the standard harness. Its modes `thrpt`, `avgt` and `sample` run for a fi
 - Select one case with an anchored regex (`'ParserBench.parseLarge$'`) and `-p name=value` for each `@Param`. Each extra case adds a JVM start and a warm-up.
 - The fork makes `wi × wbs + i × bs` calls. Give `-wbs`, `-bs` and `-opi` the same value, so large that one batch takes at least 10 ms.
 - The warm-up is long enough when the `# Warmup Iteration` times stop falling. Make at least 3 times as many measured calls.
-- Make a round 3 to 8 seconds long: it includes two JVM starts.
+- Make a round 3 to 8 seconds long, because it includes two JVM starts.
 - `-foe true` is necessary. Without it, JMH exits 0 after an exception.
 - Use `-f 1`. `-f 0` ignores `@Fork(jvmArgsAppend=...)` and shares the JIT profile with the harness.
 - Empty run: the same command with `-wi 0 -i 1 -bs 1`.

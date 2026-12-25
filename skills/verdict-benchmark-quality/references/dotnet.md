@@ -22,7 +22,7 @@
 | Fixed loop | The same. | `dotnet out/bench/MyLib.Benchmarks.dll --fixed 2000` |
 | Command-line program | `dotnet --version && dotnet publish src/MyTool/MyTool.csproj -c Release -o out/app` | `dotnet out/app/MyTool.dll fixtures/large-input.json > /dev/null` |
 
-- Do not use `dotnet run` in `bench`: it adds start-up time, and it also builds unless you pass `--no-build`.
+- Do not use `dotnet run` in `bench`, because it adds start-up time, and it also builds unless you pass `--no-build`.
 - Publish a project, not a solution file: `-o` fails with a solution (NETSDK1194). With more than one target framework, add `-f <tfm>` (NETSDK1129).
 - If `global.json` pins an SDK that is not installed, every `dotnet` command fails. Install it in `build`, then call `.dotnet/dotnet` in `build` and `bench`:
 

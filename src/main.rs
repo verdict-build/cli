@@ -2253,7 +2253,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if interactive {
                 for dup in &duplicate_candidates {
                     safe_eprintln(&format!(
-                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs one time."
+                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs only once."
                     ));
                 }
             }

@@ -21,7 +21,7 @@
 | Header-only library | `c++ --version && c++ -O2 -g -std=c++17 -Iinclude bench/fixed_bench.cpp -o fixed_bench` | `./fixed_bench 1` |
 | Command-line program | The release build of the program. | `./build-verdict/mytool fixtures/large.input > /dev/null` |
 
-- Use a build folder only for Verdict, and add local build folders to `exclude`: CMake refuses a `CMakeCache.txt` from another path.
+- Use a build folder only for Verdict, and add local build folders to `exclude`, because CMake refuses a `CMakeCache.txt` from another path.
 - Use the project's release flags. CMake with no build type, Meson by default, and Make without `CFLAGS`/`CXXFLAGS` build with no optimization. Meson also keeps asserts on: add `-Db_ndebug=if-release` if the release does.
 - Pin downloaded dependencies to a tag or a hash. With FetchContent, set `BENCHMARK_ENABLE_TESTING OFF` before `FetchContent_MakeAvailable`, or the configure step needs Google Test.
 - One count lets the largest case use most of the time. Run the binary once for each group, with its own filter and count: `--benchmark_filter='^BM_Analyze/65536$' --benchmark_min_time=20000x`.

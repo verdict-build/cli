@@ -22,7 +22,7 @@
 | Module in a subfolder | `go version && go -C backend test -c -o ../bin/ ./internal/parse` | `cd backend/internal/parse && ../../../bin/parse.test ...` |
 | Command-line program | `go version && go build -o bin/tool ./cmd/tool` | `./bin/tool --input testdata/large.json > /dev/null` |
 
-- Do not use `go run` or `go test` in `bench`: they compile in the timed round.
+- Do not use `go run` or `go test` in `bench`, because they compile in the timed round.
 - Run each test binary in its package folder. Otherwise it cannot open `testdata/`.
 - With a folder as `-o`, Go writes `<package name>.test`. For two packages with the same name, use one `go test -c -o bin/<unique>.test <pkg>` for each.
 - `-C` must be the first flag. Later relative paths start from that folder.
@@ -84,8 +84,8 @@ For Verdict, select the main case: `-test.bench='^BenchmarkCountFields$/^rows=10
 
 ## Profiling
 
-- Remove `-s` from `-ldflags` in `build`: it deletes the symbols.
-- An inlined function shows as part of its caller. Do not turn off inlining with `-gcflags=-l`: it changes the code.
+- Remove `-s` from `-ldflags` in `build`, because it deletes the symbols.
+- An inlined function shows as part of its caller. Do not turn off inlining with `-gcflags=-l`, because it changes the code.
 
 ## Threads
 

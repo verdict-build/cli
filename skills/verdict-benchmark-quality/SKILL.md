@@ -6,7 +6,7 @@ license: MIT
 
 # Benchmark quality
 
-A result is only as good as its benchmark. Verdict cannot repair a weak benchmark. Fix it, or state plainly that it is weak and why.
+Verdict cannot repair a weak benchmark. Fix it, or tell the user that it is weak and why.
 
 Keep the project's harness when it is good, and use its fixed-work mode.
 
@@ -21,8 +21,11 @@ Do not change files while you assess the benchmarks. Ask the user before you cha
 - Each side keeps its directory, so a file that one round writes is there for the next round.
 - A verdict needs at least 8 rounds. Use 10.
 - `--profile runtime` splits the time into user CPU, system CPU and waiting. `--profile symbols` also runs `bench` once more under `perf` and lists the functions that use the CPU time.
-- When the run data shows a weak benchmark, `verdict results <run_id> --json` lists the problems in `checks`. Each one has a `criterion` (a row of the table below), a `detail` and a `fix`. Find the cause in the benchmark code before you change it.
-- Read values that can change from their source: limits with `verdict plans --json`, the hardware with `verdict results <run_id> --json`, and toolchain versions from the build log (`verdict logs <run_id> --phase build`) after `build` prints them.
+
+## Read the run data
+
+- When the run data shows a weak benchmark, `verdict results <run_id> --json` lists the problems in `checks`. Each one has a `criterion` (a row of the criteria table), a `detail` and a `fix`. Find the cause in the benchmark code before you change it.
+- Limits, hardware and tool versions can change, so look them up. `verdict plans --json` has the limits and `verdict results <run_id> --json` has the hardware. For tool versions, print them in `build` and read `verdict logs <run_id> --phase build`.
 
 ## Criteria
 
@@ -35,9 +38,9 @@ Criteria 1 to 7 are required. A benchmark that fails one of them is weak.
 | 3 | The project's code uses most of the time. | Run the command with one iteration of each case (the empty run). It must take less than 10% of a round. | Move compilation, installation and input generation to `build`. If start-up stays above 10%, state its share. |
 | 4 | Every side and every round does the same work. | Look for unseeded randomness, the time, the network, and files that one round leaves for the next. | Fix the seeds. Keep inputs in Git or generate them in `build`. Fill caches in `build`. |
 | 5 | It checks its result. | Break one case on purpose. `bench` must exit non-zero. Many harnesses exit 0 when a case fails. | Compare the result with a known value. |
-| 6 | A round takes 1 to 5 seconds. | Time three local rounds, then one remote round (`--rounds 1`). Local time does not predict remote time. | Change the iteration count. Runtimes with a large start-up (JVM, .NET) need longer rounds. If the plan has a `max_run_duration_sec`, `build` plus 20 rounds must fit in it. |
+| 6 | A round takes 1 to 5 seconds. | Time three local rounds, then one remote round (`--rounds 1`). Local time does not predict remote time. | Change the iteration count. Use longer rounds for the JVM and .NET, because they start slowly. Check that `build` plus 20 rounds fit in the time limit of the plan (`max_run_duration_sec`). |
 | 7 | It runs from a clean checkout with no manual step. | Clone into a new folder. Run only `build` and `bench`. | Put every step in the commands. See [Upload and both sides](#upload-and-both-sides). |
-| 8 | The profile can name the project's functions. | Run with `--profile symbols` and look for the project's function names. | Do not strip binaries. Turn on the runtime's perf map (see the language guide). If the compiler inlines all the work into `main`, call the measured function through a no-inline call in the benchmark. An interpreter without a JIT perf map shows only its own functions, except Python 3.12 and later. |
+| 8 | The profile can name the project's functions. | Run with `--profile symbols` and look for the project's function names. | Do not strip binaries. For a JIT or an interpreter, use the profiling setting in the language guide. If all the work shows as `main`, call the measured function through a wrapper that is not inlined. |
 | 9 | Threads match the cores. | Find how the runtime chooses its thread count. | Set the count in `bench` to the `cores` value of the Verdict config. |
 | 10 | Maintainers can run and read it. | One local command, one line of output for each case. | Add the command, and one line on what each case measures. |
 

@@ -31,7 +31,7 @@ bin=$(cargo bench --locked --no-run --bench parse --message-format=json-render-d
 cp "$bin" target/verdict/parse
 ```
 
-- Do not call `cargo` in `bench`: its check of the build is in the timed round.
+- Do not call `cargo` in `bench`, because its check of the build is in the timed round.
 - `target-dir` in `.cargo/config.toml` or `CARGO_TARGET_DIR` moves the `target/` folder.
 - `cargo bench` uses the `bench` profile. If the project changes `[profile.bench]`, build the example with `--profile bench`. The output stays in `target/release/`.
 
