@@ -43,7 +43,7 @@ Criteria 1 to 7 are required. A benchmark that fails one of them is weak.
 
 ### Upload and both sides
 
-- Verdict does not upload files that look like secrets, even when Git tracks them: `.env`, `.env.*` (but `.env.example` is uploaded), keys, certificates and tool configs such as `.npmrc` and `.yarnrc.yml`. `verdict config get exclude` prints the patterns. If `build` or `bench` needs such a file and it holds no secrets, add a `!` pattern to `exclude` in the config file, for example `"!/.env"`.
+- Verdict does not upload files that look like secrets, even when Git tracks them: `.env`, `.env.*` (but `.env.example` is uploaded), keys, certificates and tool configs such as `.npmrc` and `.yarnrc.yml`. If `build` or `bench` needs such a file and it holds no secrets, add a `!` pattern to `exclude` in the config file, for example `"!/.env"`.
 - Each side runs its own copy of the benchmark. Do not change the benchmark and the code in one comparison. Merge a new benchmark first, or compare with a worktree of the baseline that has a copy of it.
 - The benchmark must load the code of this checkout, not an installed copy.
 
