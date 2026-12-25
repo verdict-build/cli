@@ -1,28 +1,38 @@
 # Zig benchmarks
 
-Zig changes its standard library in each release. Where it matters, the text names the Zig version.
+Write a small program that runs your code a fixed number of times. Compile it in `build` with `-Doptimize=ReleaseFast`, or with the mode that your users get, and run it in `bench`.
 
-## Harnesses
+The standard library changes with every Zig release. This guide says which version it means when that matters.
 
-| Harness | Fixed-work setting | Traps |
-|---|---|---|
-| Fixed-loop program | An iteration count in `argv[1]`. Empty run: `./zig-out/bin/bench 0`. | `std.time.Timer` and `std.time.Instant` are gone from 0.16. Use `std.Io.Clock.awake.now(io)` and `untilNow`. |
-| [zBench](https://github.com/hendriknielaender/zBench) | `bench.add("name", f, .{ .iterations = N })`, or `.iterations` in the `Benchmark.init` config. | The default `iterations = 0` runs for a target time. Use the zBench branch of your Zig version. Benchmark functions return `void`: call `std.mem.doNotOptimizeAway` in them. |
+## Commands for Verdict
 
-## Verdict commands
+For a library with a `bench` step:
 
-| Layout | `build` | `bench` |
-|---|---|---|
-| Library with a `bench` step | `zig version && zig build bench -Doptimize=ReleaseFast` | `./zig-out/bin/bench 40` |
-| Command-line program | `zig version && zig build -Doptimize=ReleaseFast` | `./zig-out/bin/tool fixtures/large.input > /dev/null` |
-| One file, no imports | `zig version && zig build-exe bench.zig -O ReleaseFast -femit-bin=bench-bin` | `./bench-bin 40` |
+```toml
+build = "zig version && zig build bench -Doptimize=ReleaseFast"
+bench = "./zig-out/bin/bench 40"
+```
 
-- Without `-Doptimize`, `zig build` makes a Debug build.
-- If `build.zig` sets `preferred_optimize_mode`, `-Doptimize` is an "invalid option". Use `--release`, and check which mode it builds.
-- Do not call `zig build` in `bench`.
-- Verdict builds and runs on the same machine, so the default CPU target is correct. Do not add `-Dcpu` or `-mcpu`.
+For a command-line program:
 
-This `bench` step only installs the binary (Zig 0.15 or later):
+```toml
+build = "zig version && zig build -Doptimize=ReleaseFast"
+bench = "./zig-out/bin/tool fixtures/large.input > /dev/null"
+```
+
+For a single file without imports:
+
+```toml
+build = "zig version && zig build-exe bench.zig -O ReleaseFast -femit-bin=bench-bin"
+bench = "./bench-bin 40"
+```
+
+- Without `-Doptimize`, `zig build` makes a slow debug build.
+- If `build.zig` sets `preferred_optimize_mode`, Zig says that `-Doptimize` is an "invalid option". Use `--release` instead, and check which mode you get.
+- Do not call `zig build` in `bench`, because it takes time to check and compile your code.
+- Verdict compiles and runs on the same machine, so you do not need `-Dcpu` or `-mcpu`.
+
+Add this `bench` step to your `build.zig`. It only installs the program and does not run it. It works with Zig 0.15 or later:
 
 ```zig
 const bench_exe = b.addExecutable(.{
@@ -38,7 +48,7 @@ const install_bench = b.addInstallArtifact(bench_exe, .{});
 b.step("bench", "Build zig-out/bin/bench").dependOn(&install_bench.step);
 ```
 
-Zig code usually builds with one release only. If `zig version` in the build log is not the version that the project needs, download it in `build`:
+Most Zig code compiles with only one version of Zig. If the build log shows a different version than your project needs, download the correct one in `build`:
 
 ```sh
 V=$(grep -o 'minimum_zig_version = "[^"]*"' build.zig.zon | cut -d'"' -f2)
@@ -47,12 +57,20 @@ curl -sSfL "https://ziglang.org/download/$V/zig-x86_64-linux-$V.tar.xz" | tar -x
 .zig-toolchain/zig version && .zig-toolchain/zig build bench -Doptimize=ReleaseFast
 ```
 
-- Before 0.14.1, the file name is `zig-linux-x86_64-$V.tar.xz`. Old `-dev` builds are not on this server.
-- If the candidate changes the Zig version, the result includes the compiler change.
+For versions before 0.14.1, the file is called `zig-linux-x86_64-$V.tar.xz`. Old `-dev` builds are not on this server. If your candidate changes the Zig version, the result includes that difference.
+
+## Benchmark tools
+
+| Tool | How to use it | Good to know |
+|---|---|---|
+| Your own program with a loop | Read the number of iterations from `argv[1]`. | `std.time.Timer` and `std.time.Instant` do not exist from Zig 0.16. Use `std.Io.Clock.awake.now(io)` and `untilNow`. |
+| [zBench](https://github.com/hendriknielaender/zBench) | `bench.add("name", f, .{ .iterations = N })`, or set `.iterations` in the config of `Benchmark.init`. | The default is `iterations = 0`, which runs for a set time. Use the zBench branch for your Zig version. A benchmark function returns `void`, so call `std.mem.doNotOptimizeAway` in it. |
+
+For the empty run, use `./zig-out/bin/bench 0`.
 
 ## Example
 
-`bench/main.zig` for Zig 0.16 or later:
+This is `bench/main.zig` for Zig 0.16 or later:
 
 ```zig
 //! Fixed work: N iterations (argv[1], default 40) on 1 MiB of generated text.
@@ -84,20 +102,21 @@ pub fn main(init: std.process.Init) !void {
 
 For Zig 0.15, use `pub fn main() !void`, `std.process.argsAlloc` and `std.time.Timer`.
 
-## Pitfalls
+## Common mistakes
 
-| Pitfall | Sign | Fix |
+| Mistake | How you notice it | How to fix it |
 |---|---|---|
-| The allocator is not the one that users get. `init.gpa` (0.16 or later) changes with the build mode, and `DebugAllocator` adds checks. | The profile shows allocator code. | Pass the allocator that users use, for example `std.heap.smp_allocator`. |
-| The benchmark uses another build mode than the release. | `ReleaseSafe` keeps safety checks that `ReleaseFast` removes. | Use the mode that users get. |
-| A small loop becomes a formula, or a `const` input folds at compile time. | The time does not grow with the input. | Measure real functions on input that the program makes or reads at run time. |
-| `std.mem.doNotOptimizeAway` on an input | It keeps a value, but the compiler still knows the input. | Use it on the result. |
+| The benchmark uses a different memory allocator than your users. From Zig 0.16, `init.gpa` depends on the build mode, and `DebugAllocator` adds checks. | The profile shows a lot of time in the allocator. | Pass the allocator that your users use, for example `std.heap.smp_allocator`. |
+| The benchmark uses a different build mode than your release. | You measure different code. For example, `ReleaseSafe` keeps safety checks that `ReleaseFast` removes. | Use the mode that your users get. |
+| The compiler replaces a small loop with a formula, or calculates the result of a `const` input in advance. | The time does not grow when you add input. | Measure real functions, on input that the program creates or reads while it runs. |
+| You call `std.mem.doNotOptimizeAway` on the input. | The benchmark is still too fast, because the compiler still knows the input. | Call it on the result. |
 
 ## Profiling
 
-- `ReleaseFast` keeps the symbols. `-fstrip`, `.strip = true` and `ReleaseSmall` remove them. If the project strips, set `.strip = false` on the benchmark module.
-- `ReleaseFast` can inline the library into `main`, and then most samples show as `start.posixCallMainAndExit`. Call each case with `@call(.never_inline, f, .{ ... })` in the benchmark, as in the example.
+`ReleaseFast` keeps the function names. `-fstrip`, `.strip = true` and `ReleaseSmall` remove them. If your project removes them, set `.strip = false` on the benchmark module.
+
+`ReleaseFast` can also merge your whole library into `main`. Most of the time then shows under `start.posixCallMainAndExit`. To avoid this, call each case with `@call(.never_inline, f, .{ ... })` in the benchmark, as in the example.
 
 ## Threads
 
-`init.io` (0.16 or later) and `std.Thread.Pool` (0.15) size their pools from the CPU count. Set the count from an argument (`setAsyncLimit`, `.n_jobs`), and give `cores` the same number.
+`init.io` (Zig 0.16 or later) and `std.Thread.Pool` (Zig 0.15) start one thread for each core that they find. Take the number from an argument and set it with `setAsyncLimit` or `.n_jobs`. Use the same number for `cores`.

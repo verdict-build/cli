@@ -16,11 +16,14 @@ Do not change files while you assess the benchmarks. Ask the user before you cha
 
 ## How Verdict measures
 
-- `build` runs once for each side and is not timed. Leave it empty when there is nothing to compile, install or generate. It must work without a cache.
-- `bench` runs once for each side in each round. Verdict times the whole process, from start to exit, and alternates the order of the sides.
-- Each side keeps its directory, so a file that one round writes is there for the next round.
-- A verdict needs at least 8 rounds. Use 10.
-- `--profile runtime` splits the time into user CPU, system CPU and waiting. `--profile symbols` also runs `bench` once more under `perf` and lists the functions that use the CPU time.
+A run has two commands, `build` and `bench`.
+
+1. **`build` prepares the code.** It runs once for each version, and its time does not count. Compile, install packages and create input files here. If there is nothing to prepare, leave it empty. It must also work without a cache.
+2. **`bench` runs the benchmark.** It runs once for each version in every round. Verdict times the whole command, from the start of the process to its end. The version that goes first changes from round to round.
+
+You need at least 8 rounds to get a verdict, and 10 is a good number. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
+
+You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time.
 
 ## Read the run data
 
@@ -29,26 +32,28 @@ Do not change files while you assess the benchmarks. Ask the user before you cha
 
 ## Criteria
 
-Criteria 1 to 7 are required. A benchmark that fails one of them is weak.
+A good benchmark meets the first 7 criteria. If it misses one of them, the result can be wrong, and we call the benchmark weak. The last 3 make it easier to use.
 
-| # | Criterion | Check | Fix |
+| # | Criterion | How to check it | How to fix it |
 |---|---|---|---|
-| 1 | It measures what users care about. | Compare the operation and the input size of each case with the README and the public API. | Add one case for each main operation, with realistic input. |
-| 2 | Fixed work, not fixed time. | Find how the harness decides how long to run. | Use the fixed-work setting in the language guide, or write a fixed-loop program. |
-| 3 | The project's code uses most of the time. | Run the command with one iteration of each case (the empty run). It must take less than 10% of a round. | Move compilation, installation and input generation to `build`. If start-up stays above 10%, state its share. |
-| 4 | Every side and every round does the same work. | Look for unseeded randomness, the time, the network, and files that one round leaves for the next. | Fix the seeds. Keep inputs in Git or generate them in `build`. Fill caches in `build`. |
-| 5 | It checks its result. | Break one case on purpose. `bench` must exit non-zero. Many harnesses exit 0 when a case fails. | Compare the result with a known value. |
-| 6 | A round takes 1 to 5 seconds. | Time three local rounds, then one remote round (`--rounds 1`). Local time does not predict remote time. | Change the iteration count. Use longer rounds for the JVM and .NET, because they start slowly. Check that `build` plus 20 rounds fit in the time limit of the plan (`max_run_duration_sec`). |
-| 7 | It runs from a clean checkout with no manual step. | Clone into a new folder. Run only `build` and `bench`. | Put every step in the commands. See [Upload and both sides](#upload-and-both-sides). |
-| 8 | The profile can name the project's functions. | Run with `--profile symbols` and look for the project's function names. | Do not strip binaries. For a JIT or an interpreter, use the profiling setting in the language guide. If all the work shows as `main`, call the measured function through a wrapper that is not inlined. |
-| 9 | Threads match the cores. | Find how the runtime chooses its thread count. | Set the count in `bench` to the `cores` value of the Verdict config. |
-| 10 | Maintainers can run and read it. | One local command, one line of output for each case. | Add the command, and one line on what each case measures. |
+| 1 | It measures something that users care about. | Compare each case with the README and the public API. Are the operation and the size of the input realistic? | Add one case for each main operation, with realistic input. |
+| 2 | It does a fixed amount of work, and does not run for a fixed time. | Find out how the benchmark tool decides when to stop. | Set the number of iterations. The setting is in the language guide. If the tool has no such setting, write a small program with a loop. |
+| 3 | Most of the time is spent in the project's own code. | Do an empty run, with only one iteration of each case. It must take less than 10% of a normal round. | Move compilation, installation and the creation of input files to `build`. If the empty run still takes more than 10%, say so when you report the result. |
+| 4 | Every round does the same work, on both versions. | Look for random numbers without a seed, the current time, the network, and files that stay from one round to the next. | Fix the seeds. Keep the input in Git, or create it in `build`. Fill caches in `build` too. |
+| 5 | It checks its own result. | Break one case on purpose. `bench` must then exit with an error. Many benchmark tools report success even when a case fails. | Compare the result with a known value. |
+| 6 | A round takes 1 to 5 seconds. | Time three rounds on your computer, then one round on Verdict with `--rounds 1`. The two can be very different. | Change the number of iterations. Use longer rounds for the JVM and .NET, because they start slowly. Check that `build` and 20 rounds fit in the time limit of the plan. |
+| 7 | It works on a clean copy of the repository. | Clone the repository into a new folder, and run only `build` and `bench`. | Put every manual step into one of the two commands. See [Problems on the first run](#problems-on-the-first-run). |
+| 8 | The profile shows the names of the project's functions. | Run with `--profile symbols` and look for them. | Do not strip the binary. Some languages need an extra setting, which is in the language guide. If all the time shows under `main`, call the code through a small function that the compiler does not inline. |
+| 9 | It uses as many threads as it has cores. | Find out how the program chooses the number of threads. | Set the number in `bench`, to the same value as `cores` in the Verdict config. |
+| 10 | Other people can run it and understand the output. | Is there one command to run it locally? Does it print one line for each case? | Add the command, and write one line about what each case measures. |
 
-### Upload and both sides
+### Problems on the first run
 
-- Verdict does not upload files that look like secrets, even when Git tracks them: `.env`, `.env.*` (but `.env.example` is uploaded), keys, certificates and tool configs such as `.npmrc` and `.yarnrc.yml`. If `build` or `bench` needs such a file and it holds no secrets, add a `!` pattern to `exclude` in the config file, for example `"!/.env"`.
-- Each side runs its own copy of the benchmark. Do not change the benchmark and the code in one comparison. Merge a new benchmark first, or compare with a worktree of the baseline that has a copy of it.
-- The benchmark must load the code of this checkout, not an installed copy.
+Three things often go wrong when a benchmark runs on Verdict for the first time:
+
+- **A file is missing.** Verdict does not upload files that usually hold secrets, even if they are in Git. This includes `.env`, keys, certificates, `.npmrc` and `.yarnrc.yml`. If your commands need such a file, and it holds no secrets, add a pattern with `!` to `exclude` in the config file, for example `"!/.env"`.
+- **The two versions have different benchmarks.** Each version runs its own copy. If you change the benchmark and the code at the same time, you cannot tell which one made the difference. Merge the new benchmark first. You can also compare with a worktree of the baseline that has a copy of it.
+- **The benchmark tests the wrong code.** It must load the code from the repository, and not a package that is already installed.
 
 ## Reference files
 
@@ -60,25 +65,25 @@ Read the [principles](references/principles.md) when you create a benchmark or w
 
 ## Assess the benchmarks of a repository
 
-1. Find the benchmarks and the Verdict config (`.verdict/verdict.toml`, `.config/verdict.toml` or `verdict.toml`).
-2. Find the two or three operations whose speed matters most to users.
-3. Check each benchmark against the criteria. Run it locally: three rounds and one empty run.
-4. Give a grade:
-   - strong: criteria 1 to 7 pass, with changes to settings only
-   - fixable: a small code change makes them pass
-   - weak: it does not measure what users care about, or it needs a new benchmark
-   - none: there is no benchmark
-5. Choose one `bench` command. The most important operation must use most of its time.
-6. Measure the noise floor with a remote run: `verdict bench <base> <base> --rounds 10`, or `verdict bench . . --rounds 10` for a benchmark that is not committed. Its interval shows the smallest change that the benchmark can detect.
+1. Find the benchmarks and the Verdict config, which is `.verdict/verdict.toml`, `.config/verdict.toml` or `verdict.toml`.
+2. Choose the two or three operations whose speed matters most to the users of the project.
+3. Check each benchmark against the criteria. Run it locally three times, and do one empty run.
+4. Give the benchmarks a grade:
+   - **Strong** means that they meet criteria 1 to 7, or need only different settings.
+   - **Fixable** means that a small change to the code is enough.
+   - **Weak** means that they do not measure what users care about, or that you need a new benchmark.
+   - **None** means that there is no benchmark.
+5. Choose one `bench` command. The most important operation must take most of its time.
+6. Find out how small a change the benchmark can detect. Compare the baseline with itself, with `verdict bench <base> <base> --rounds 10`. If the benchmark is not committed yet, use `verdict bench . . --rounds 10`. Both versions are the same, so the width of the interval shows the noise.
 
 ## Fix or create benchmarks
 
-1. Confirm the operations to measure.
-2. Write the cases with the project's harness and style. Follow the language guide.
-3. Keep small inputs in Git. Generate large inputs in `build` with a fixed seed.
+1. Decide which operations to measure, and agree on them with the maintainers.
+2. Write the cases with the benchmark tool and the code style that the project already has. Follow the language guide.
+3. Keep small input files in Git. Create large ones in `build`, with a fixed seed.
 4. Check the criteria again.
-5. Write the config. Then run `verdict bench <base> . --local --rounds 1`. Both sides must pass.
-6. Document the local command and what each case measures.
+5. Write the config. Then run `verdict bench <base> . --local --rounds 1`. It must work for both versions.
+6. Document the command, and what each case measures.
 
 ## Write the Verdict config
 

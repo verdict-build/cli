@@ -3,7 +3,7 @@ name = "verdict-cli"
 version = "0.7.1"
 edition = "2024"
 license = "MIT"
-description = "Bare-metal benchmarks for humans and agents"
+description = "Compare the speed of two versions of your code on dedicated CPU cores"
 homepage = "https://verdict.build"
 repository = "https://github.com/verdict-build/cli"
 

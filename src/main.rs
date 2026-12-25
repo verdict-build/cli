@@ -30,7 +30,7 @@ const DEFAULT_API_URL: &str = "https://api.verdict.build";
 #[command(
     name = "verdict",
     version = CLI_VERSION,
-    about = "Bare-metal benchmarks for humans and agents",
+    about = "Compare the speed of two versions of your code on dedicated CPU cores",
     after_help = "Docs: https://verdict.build/docs"
 )]
 struct Cli {
@@ -40,19 +40,19 @@ struct Cli {
     /// Override the upload endpoint.
     #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
     worker_upload_url: Option<String>,
-    /// Run as if started in this directory.
+    /// Use the repository in this folder instead of the current one.
     #[arg(short = 'C', long = "repo-path", value_name = "DIR", global = true)]
     repo_path: Option<PathBuf>,
-    /// API token. Default: the token that `verdict login` saved.
+    /// API token to use instead of your saved sign-in.
     #[arg(long, env = "VERDICT_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
-    /// Print results and errors as JSON.
+    /// Print the result, or the error, as JSON.
     #[arg(long, global = true)]
     json: bool,
-    /// Hide progress output.
+    /// Do not show progress.
     #[arg(short, long, global = true)]
     quiet: bool,
-    /// Disable colors and terminal control sequences. The `NO_COLOR` variable does the same.
+    /// Print plain text without colors. You can also set the `NO_COLOR` variable.
     #[arg(long, global = true)]
     no_color: bool,
 
@@ -63,123 +63,123 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Compare a baseline with one or more candidates on bare metal.
+    /// Compare two or more versions of your code and see which one is faster.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                               Uncommitted changes against main\n  verdict bench main HEAD                            Current commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two git worktrees, with their uncommitted changes\n  verdict bench main . --rounds 10 --max-usd 0.25    Ten rounds, at most $0.25 in total\n  verdict bench main . --profile runtime,symbols     Timing and a profile"
+        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
-        /// Baseline: a git ref, `.` for the working tree, or the path of a git worktree.
+        /// The version to compare with: a branch, tag or commit, `.` for your current files, or the path of a worktree.
         #[arg(value_name = "BASE")]
         base: String,
-        /// One or more candidates, in the same forms as the baseline.
+        /// The version to test, written in the same way. You can list more than one.
         #[arg(value_name = "CANDIDATE", required = true)]
         candidates: Vec<String>,
-        /// Build command. Runs once on each side and is not timed. Default: `build` in `verdict.toml`.
+        /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
         #[arg(long)]
         build: Option<String>,
-        /// Read the build command from a file.
+        /// Read the build command from this file.
         #[arg(long, value_name = "PATH", conflicts_with = "build")]
         build_file: Option<PathBuf>,
-        /// Benchmark command to time. It must do the same work each time. Default: `bench` in `verdict.toml`.
+        /// Command to time. It must do the same amount of work every time. Default: `bench` in `verdict.toml`.
         #[arg(long)]
         bench: Option<String>,
-        /// Read the benchmark command from a file.
+        /// Read the benchmark command from this file.
         #[arg(long, value_name = "PATH", conflicts_with = "bench")]
         bench_file: Option<PathBuf>,
-        /// Copy a local file or folder into both sides, as `<path>:<subdir>`. Repeatable.
+        /// Copy a local file or folder into both versions, for example `../data:testdata`. You can use this option more than once.
         #[arg(long = "mount", value_name = "LOCAL_PATH:SUBDIR")]
         mounts: Vec<String>,
-        /// Set an environment variable for the build and the benchmark. Repeatable. The report shows the value: do not pass secrets.
+        /// Set an environment variable for the build and the benchmark. You can use this option more than once. Do not use it for secrets, because the report shows the value.
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
-        /// Repository name in the run history. Default: the folder name.
+        /// Name of the repository in your list of runs. Default: the name of the folder.
         #[arg(long)]
         repo: Option<String>,
-        /// Physical cores for each run. Default: `cores` in `verdict.toml`, or 1.
+        /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
         #[arg(long)]
         cores: Option<u32>,
-        /// Stop a run after this many seconds. Default: `timeout` in `verdict.toml`, or no limit.
+        /// Stop the run after this many seconds. Default: `timeout` in `verdict.toml`, or no limit.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Also collect a profile: `runtime` or `runtime,symbols`.
+        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
         #[arg(long)]
         profile: Option<String>,
-        /// Spending limit in USD for the whole command, split equally across the candidates. Default: none.
+        /// The most that this command can cost, in US dollars. Several candidates share the limit equally. Default: no limit.
         #[arg(long)]
         max_usd: Option<f64>,
-        /// Create a public share link. To show a profile on it, add `runtime` or `runtime,symbols`.
+        /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
         #[arg(long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
-        /// Run on this machine, with no upload and no cost. Use it to test the commands, not to measure speed.
+        /// Run on this computer, to check that your commands work. Nothing is uploaded and it costs nothing. Do not use these times to compare speed.
         #[arg(long, visible_alias = "dry-run")]
         local: bool,
-        /// Submit the run, print its ID and exit.
+        /// Start the run, print its ID and return immediately.
         #[arg(long, visible_alias = "no-wait")]
         detach: bool,
-        /// Number of A/B rounds. A verdict needs at least 8. Default: `rounds` in `verdict.toml`, or 1.
+        /// How many times to run both versions. You need at least 8 rounds to get a verdict. Default: `rounds` in `verdict.toml`, or 1.
         #[arg(long)]
         rounds: Option<u32>,
-        /// How long to keep the run log: `0`, `24h`, `7d` or `never`. Default: `log_retention` in `verdict.toml`, or the default of your plan.
+        /// How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: `log_retention` in `verdict.toml`, or the default of your plan.
         #[arg(long)]
         log_retention: Option<String>,
-        /// Do not save the run log. Same as `--log-retention 0`.
+        /// Do not save the log. This is the same as `--log-retention 0`.
         #[arg(long)]
         no_logs: bool,
-        /// Do not use the build cache for this run.
+        /// Build everything again, without the build cache.
         #[arg(long)]
         no_build_cache: bool,
-        /// Show the build and benchmark output live.
+        /// Show the output of your build and benchmark while they run.
         #[arg(long, short)]
         follow: bool,
-        /// Exit with code 3 if a candidate is slower at 99% confidence. Needs at least 8 rounds.
+        /// Exit with code 3 if a candidate is slower with 99% confidence. This needs at least 8 rounds.
         #[arg(long)]
         fail_on_regression: bool,
-        /// With `--json`, return all profiled symbols, not only the top ones.
+        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
-        /// With `--json`, return long build and benchmark commands in full.
+        /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
     },
-    /// Create `verdict.toml` for this repository.
+    /// Create `verdict.toml`, which tells Verdict how to run your benchmark.
     Init {
-        /// Main branch of the repository. Default: detected from git.
+        /// The main branch of your repository. Default: the one that Git reports.
         #[arg(long)]
         base: Option<String>,
-        /// Build command. Default: a suggestion for this project.
+        /// Command that prepares your code. Default: a suggestion for your project.
         #[arg(long)]
         build: Option<String>,
-        /// Benchmark command. Default: a suggestion for this project.
+        /// Command to time. Default: a suggestion for your project.
         #[arg(long)]
         bench: Option<String>,
-        /// Physical cores for each run.
+        /// How many physical cores each run gets.
         #[arg(long, default_value_t = 1)]
         cores: u32,
-        /// Overwrite an existing config file.
+        /// Replace the file if it already exists.
         #[arg(long)]
         force: bool,
     },
-    /// Show or change the settings in `verdict.toml`.
+    /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  base           Main branch. `verdict bench` does not use it: pass the baseline as an argument\n  build          Build command\n  bench          Benchmark command\n  cores          Physical cores for each run (default: 1)\n  rounds         A/B rounds for each run (default: 1)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep run logs: `0`, `24h`, `7d` or `never` (default: set by your plan)\n  build_cache    Use the build cache: `true` or `false` (default: true)\n  exclude        Files that are not uploaded. Edit this list in the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  base           Main branch. `verdict bench` does not read it, because you name the baseline yourself\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 1)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
     },
-    /// List your recent runs and their reports.
+    /// List your recent runs.
     #[command(visible_alias = "ls", visible_alias = "history")]
     Runs {
-        /// Number of runs to show.
+        /// How many runs to show.
         #[arg(long, default_value_t = 20)]
         limit: u32,
-        /// Show all runs.
+        /// Show all of your runs.
         #[arg(long)]
         all: bool,
         /// Show only the runs of this repository.
         #[arg(long, value_name = "NAME")]
         repo: Option<String>,
-        /// Show only runs with this status: `queued`, `running`, `succeeded`, `failed` or `cancelled`.
+        /// Show only the runs with this status: `queued`, `running`, `succeeded`, `failed` or `cancelled`.
         #[arg(long)]
         status: Option<String>,
     },
@@ -187,44 +187,44 @@ enum Cmd {
     Results {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
-        /// With `--json`, return all profiled symbols, not only the top ones.
+        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
-        /// With `--json`, return long build and benchmark commands in full.
+        /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
-        /// Also compare each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Needs the run log.
+        /// Also compare each benchmark in the output. This works with `go test -bench`, Criterion and Google Benchmark, as long as Verdict still has the log.
         #[arg(long)]
         cases: bool,
     },
-    /// Show the status, queue position, progress and cost of a run.
+    /// Check how far a run is, and what it costs so far.
     Status {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
     },
-    /// Wait until runs finish, then print their results.
+    /// Wait until one or more runs finish, then print the results.
     Wait {
-        /// One or more run IDs.
+        /// The IDs of the runs.
         #[arg(required = true)]
         run_ids: Vec<String>,
-        /// Stop waiting after this many seconds. The runs continue.
+        /// Stop waiting after this many seconds. The runs themselves continue.
         #[arg(long)]
         timeout: Option<u64>,
-        /// With `--json`, return all profiled symbols, not only the top ones.
+        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
-        /// With `--json`, return long build and benchmark commands in full.
+        /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
     },
-    /// Show the build and benchmark output of a run.
+    /// Read what your build and benchmark printed.
     Logs {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
-        /// Follow the output until the run finishes.
+        /// Keep showing new output until the run finishes.
         #[arg(long, short)]
         follow: bool,
-        /// Show the phase events, not the output.
+        /// Show the steps of the run instead of the output.
         #[arg(long)]
         events: bool,
         /// Show only one phase: `build`, `bench`, `profile` or `unpack`.
@@ -236,58 +236,58 @@ enum Cmd {
         /// Show only this round.
         #[arg(long)]
         round: Option<u32>,
-        /// Show only the last lines, after the other filters.
+        /// Show only this many lines from the end. The other filters apply first.
         #[arg(long, value_name = "LINES")]
         tail: Option<usize>,
-        /// Show only lines that contain this text. Case-sensitive, not a regular expression.
+        /// Show only the lines that contain exactly this text.
         #[arg(long, value_name = "TEXT")]
         grep: Option<String>,
-        /// Show only the last bytes of the log.
+        /// Show only this many bytes from the end.
         #[arg(long, value_name = "BYTES")]
         tail_bytes: Option<u64>,
-        /// Start at this byte of the log.
+        /// Start at this byte.
         #[arg(long, value_name = "BYTES")]
         offset: Option<u64>,
-        /// Show at most this many bytes, from `--offset`.
+        /// Show at most this many bytes.
         #[arg(long, value_name = "BYTES")]
         max_bytes: Option<u64>,
-        /// Do not print the result after the log.
+        /// Do not show the result after the log.
         #[arg(long)]
         no_summary: bool,
     },
-    /// Create, list or revoke the public share links of a run.
+    /// Create a public link to a report, or revoke one.
     Share {
-        /// Run ID, for example `run_9f0d39a5c5`. Not used with `--revoke`.
+        /// Run ID, for example `run_9f0d39a5c5`. Leave it out when you use `--revoke`.
         run_id: Option<String>,
-        /// Profile to show on the page: `none`, `runtime` or `runtime,symbols`.
+        /// The profile that people can see: `none`, `runtime` or `runtime,symbols`.
         #[arg(long, default_value = "none")]
         include: String,
-        /// Label for this link, shown by `--list`.
+        /// A name for the link, so that you can find it later.
         #[arg(long)]
         label: Option<String>,
-        /// Hide the repository name on the public page and its image.
+        /// Hide the name of your repository.
         #[arg(long)]
         hide_repo: bool,
-        /// List the share links of the run.
+        /// List the links of this run.
         #[arg(long)]
         list: bool,
-        /// Revoke the share link with this token (`s_...`).
+        /// Revoke the link with this token, which starts with `s_`.
         #[arg(long, value_name = "TOKEN")]
         revoke: Option<String>,
     },
-    /// Cancel a queued or running run.
+    /// Cancel a run that is waiting or running.
     Cancel {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
     },
     /// Open a report or the dashboard in your browser.
     Open {
-        /// Run ID of the report. Default: open the dashboard.
+        /// The run to open. Without it, the dashboard opens.
         run_id: Option<String>,
     },
     /// Sign in with your browser.
     Login {
-        /// Print the link and do not open the browser.
+        /// Print the link instead of opening the browser.
         #[arg(long)]
         no_browser: bool,
     },
@@ -297,7 +297,7 @@ enum Cmd {
     Logout,
     /// Show your plan, credits and additional usage.
     Balance,
-    /// Compare the plans: prices, credits and limits.
+    /// Compare the prices, credits and limits of the plans.
     Plans {
         /// Print the table as Markdown.
         #[arg(long)]
@@ -308,59 +308,59 @@ enum Cmd {
         #[command(subcommand)]
         action: Option<PlanCmd>,
     },
-    /// Manage API tokens for CI and coding agents.
+    /// Create, list or revoke the API tokens for your CI and your agents.
     Tokens {
         #[command(subcommand)]
         action: Option<TokensCmd>,
     },
-    /// Install, update or print the Verdict skills for coding agents.
+    /// Teach your coding agent to use Verdict.
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
     },
-    /// Run the MCP server on stdin and stdout, or add it to your AI clients.
+    /// Connect Verdict to Claude Code, Codex, Cursor or another MCP client.
     Mcp {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
-    /// Write `.github/workflows/verdict.yml`, which benchmarks each pull request.
+    /// Benchmark every pull request with GitHub Actions. This writes `.github/workflows/verdict.yml`.
     InitCi {
-        /// Spending limit in USD for each run of the workflow. Default: none.
+        /// The most that each run can cost, in US dollars. Default: no limit.
         #[arg(long, value_name = "USD")]
         max_usd: Option<f64>,
-        /// Overwrite an existing workflow file.
+        /// Replace the workflow file if it already exists.
         #[arg(long)]
         force: bool,
     },
-    /// Check the API connection, the sign-in, the config and the installed skills.
+    /// Find problems with your connection, sign-in, configuration and skills.
     Doctor,
     /// Update the CLI to the latest release.
     #[command(visible_alias = "upgrade")]
     Update {
-        /// Check for an update and do not install it.
+        /// Only check if there is a new version.
         #[arg(long)]
         check: bool,
-        /// Install again if the version is current. Also overwrites skill files that you changed.
+        /// Install again, even if you have the latest version. This also replaces skill files that you changed.
         #[arg(long)]
         force: bool,
         /// Install this release, for example `v0.1.0`.
         #[arg(long = "version", value_name = "TAG")]
         target_version: Option<String>,
-        /// Build and install from a local checkout of the CLI repository.
+        /// Build the CLI from its source code in this folder.
         #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = false)]
         from_source: Option<Option<PathBuf>>,
         /// Override the GitHub repository (owner/repo) used for releases.
         #[arg(long, hide = true)]
         repo: Option<String>,
     },
-    /// Print a completion script for your shell.
+    /// Print a script that lets your shell complete `verdict` commands.
     Completions {
-        /// Shell name.
+        /// Your shell.
         shell: Shell,
     },
-    /// Print or install the manual pages.
+    /// Print the manual page, or install the pages for `man verdict`.
     Man {
-        /// Install the pages for `man verdict`.
+        /// Install the pages, so that `man verdict` works.
         #[arg(long)]
         install: bool,
     },
@@ -368,26 +368,26 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Show the settings.
+    /// Show all settings.
     List,
     /// Show one setting.
     Get {
-        /// Name of the setting. `verdict help config` lists the names.
+        /// The name of the setting. `verdict help config` lists all of them.
         key: String,
     },
     /// Change a setting.
     Set {
-        /// Name of the setting. `verdict help config` lists the names.
+        /// The name of the setting. `verdict help config` lists all of them.
         key: String,
         /// New value.
         value: String,
     },
-    /// Reset a setting to its default.
+    /// Go back to the default value of a setting.
     Unset {
-        /// Name of the setting. `verdict help config` lists the names.
+        /// The name of the setting. `verdict help config` lists all of them.
         key: String,
     },
-    /// Print the path of the config file.
+    /// Show where the file is.
     Path,
 }
 
@@ -400,15 +400,15 @@ enum PlanCmd {
     Subscribe {
         /// `pro` or `max`.
         plan: String,
-        /// Print the link and do not open the browser.
+        /// Print the link instead of opening the browser.
         #[arg(long)]
         no_browser: bool,
     },
-    /// Show your additional usage and its limit (Pro and Max).
+    /// Show your additional usage and its limit, on Pro and Max.
     Usage,
     /// Open the billing page in your browser.
     Manage {
-        /// Print the link and do not open the browser.
+        /// Print the link instead of opening the browser.
         #[arg(long)]
         no_browser: bool,
     },
@@ -416,29 +416,29 @@ enum PlanCmd {
 
 #[derive(Subcommand)]
 enum TokensCmd {
-    /// List your API tokens, also the revoked ones.
+    /// List your API tokens, including the ones that you revoked.
     List,
     /// Create an API token.
     Create {
-        /// Name of the token, for example `github-ci`.
+        /// A name that tells you where you use the token, for example `github-ci`.
         #[arg(long)]
         name: String,
     },
     /// Revoke an API token.
     Revoke {
-        /// Token ID from `verdict tokens list`.
+        /// The ID of the token. `verdict tokens list` shows it.
         id: i64,
     },
 }
 
 #[derive(Subcommand)]
 enum McpCmd {
-    /// Add the server to the AI clients on this machine: Claude Code, Codex and Cursor.
+    /// Add the MCP server to Claude Code, Codex and Cursor on this computer.
     Install {
-        /// Add it to one client only: `claude`, `codex` or `cursor`.
+        /// Add it to only one client: `claude`, `codex` or `cursor`.
         #[arg(long)]
         client: Option<String>,
-        /// Print the configuration entry for another client and change nothing.
+        /// Print the entry for another client, and do not change any files.
         #[arg(long)]
         print: bool,
     },
@@ -446,30 +446,30 @@ enum McpCmd {
 
 #[derive(Subcommand)]
 enum SkillCmd {
-    /// Install the skills for Claude Code and other agents.
+    /// Install the skills, for Claude Code and other agents.
     Install {
-        /// Install into this repository, not into your home folder.
+        /// Install in this repository, to share the skills with your team.
         #[arg(long)]
         project: bool,
-        /// Folders to install into: `all`, `agents` (`.agents/skills`) or `claude` (`.claude/skills`).
+        /// Where to install: `agents` (`.agents/skills`), `claude` (`.claude/skills`) or `all`.
         #[arg(long, default_value = "all")]
         target: String,
-        /// Overwrite skill files that you changed.
+        /// Replace skill files, even if you changed them.
         #[arg(long)]
         force: bool,
     },
-    /// Update the installed skills to the version of this CLI. Asks before it overwrites a file that you changed.
+    /// Update the installed skills to match this version of the CLI. You decide what happens to files that you changed.
     Sync {
-        /// Overwrite files that you changed and do not ask.
+        /// Replace files that you changed, without asking.
         #[arg(long)]
         force: bool,
     },
     /// Print a skill file.
     Print {
-        /// Skill name: `verdict-benchmark` or `verdict-benchmark-quality`.
+        /// The skill: `verdict-benchmark` or `verdict-benchmark-quality`.
         #[arg(default_value = "verdict-benchmark")]
         name: String,
-        /// File in the skill, for example `references/go.md`.
+        /// A file of the skill, for example `references/go.md`.
         #[arg(default_value = "SKILL.md")]
         file: String,
     },
@@ -5155,7 +5155,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_ops {
             return Some(
-                "Go runs each benchmark for a fixed time. Add `-test.benchtime=10000x`, so that both sides do the same work.",
+                "Go runs each benchmark for a fixed time. Add `-test.benchtime=10000x`, so that both versions do the same work.",
             );
         }
     }
@@ -5170,7 +5170,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Python `pytest-benchmark`
     if lower.contains("pytest") && lower.contains("benchmark") && !lower.contains("--benchmark-max-time=0") {
         return Some(
-            "`pytest-benchmark` runs for a fixed time by default. Use `benchmark.pedantic` or a script with a fixed number of iterations, so that both sides do the same work.",
+            "`pytest-benchmark` runs for a fixed time by default. Use `benchmark.pedantic` or a script with a fixed number of iterations, so that both versions do the same work.",
         );
     }
 
@@ -5187,7 +5187,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_n {
             return Some(
-                "`timeit` selects its own number of loops. Pass `-n 10000 -r 1`, so that both sides do the same work.",
+                "`timeit` selects its own number of loops. Pass `-n 10000 -r 1`, so that both versions do the same work.",
             );
         }
     }
@@ -5199,7 +5199,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         || lower.contains("benchmark.js")
     {
         return Some(
-            "This benchmark tool runs for a fixed time by default. Set a fixed number of iterations, so that both sides do the same work.",
+            "This benchmark tool runs for a fixed time by default. Set a fixed number of iterations, so that both versions do the same work.",
         );
     }
 
@@ -5215,7 +5215,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_iters {
             return Some(
-                "Google Benchmark runs for a fixed time. Add `--benchmark_min_time=10000x`, so that both sides do the same work.",
+                "Google Benchmark runs for a fixed time. Add `--benchmark_min_time=10000x`, so that both versions do the same work.",
             );
         }
     }
@@ -5223,7 +5223,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Java JMH without SingleShotTime (`-bm ss`)
     if (lower.contains("jmh") || lower.contains("benchmarks.jar")) && !lower.contains("-bm ss") {
         return Some(
-            "JMH runs for a fixed time. Use `-bm ss -bs 10000`, so that both sides do the same work.",
+            "JMH runs for a fixed time. Use `-bm ss -bs 10000`, so that both versions do the same work.",
         );
     }
 

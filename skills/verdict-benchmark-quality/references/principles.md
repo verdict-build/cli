@@ -26,7 +26,7 @@ Many benchmark tools run each case for a set time, for example one second. If yo
 Verdict times the whole command. This includes start-up, imports, reading the input, JIT warm-up, garbage collection and exit.
 
 - Start-up hides part of a change. If it takes half of the round, code that is 10% faster makes the round only 5% faster. Keep start-up below 10% of the round.
-- Do not expect a JIT to reach a stable speed. [Many programs never do](https://arxiv.org/abs/1602.00602). With a fixed number of iterations, both sides include the same warm-up work.
+- Do not expect a JIT to reach a stable speed. [Many programs never do](https://arxiv.org/abs/1602.00602). With a fixed number of iterations, both versions include the same warm-up work.
 - Do enough work for many garbage collections. If only some rounds have one, their times differ for no useful reason.
 
 ## Common mistakes
@@ -41,7 +41,7 @@ Verdict times the whole command. This includes start-up, imports, reading the in
 
 ## Get a clear result
 
-Verdict compares the two sides of each round and calculates a 99% confidence interval from all rounds. For a verdict, almost all rounds must point the same way:
+Verdict compares the two times of each round and calculates a 99% confidence interval from all rounds. For a verdict, almost all rounds must point the same way:
 
 | Rounds | Rounds that must agree |
 |---|---|
@@ -52,7 +52,7 @@ Verdict compares the two sides of each round and calculates a 99% confidence int
 
 - If a result is inconclusive, first make each round longer and remove randomness and disk or network access. This usually costs less than more rounds.
 - Choose the number of rounds before you start. If you repeat a run until you like the result, the result means nothing.
-- Compare the baseline with itself. The interval must contain 0. If it does not, find the difference between the two sides before you trust any other result.
+- Compare the baseline with itself. The interval must contain 0. If it does not, find the reason before you trust any other result.
 - If the round times form two groups, something happens in only some of the rounds, such as a garbage collection or an empty cache. Fix the cause. Do not remove the slow rounds.
 - Do not compare times from different machines or different days.
 
@@ -60,7 +60,7 @@ Verdict compares the two sides of each round and calculates a 99% confidence int
 
 - Use a profile. In a CPU benchmark, most of the time must be user CPU, with your code at the top of the list. If you see a lot of system or waiting time, look for file access, sleeps or locks.
 - If a speedup is larger than you expected, look for a bug first. Often the new code skips part of the work.
-- An inconclusive result does not prove that the two sides are equal. The change can be too small for this benchmark to detect.
+- An inconclusive result does not prove that the two versions are equally fast. The change can be too small for this benchmark to detect.
 - Report the cases that got slower too, and do not pick the best of several runs.
 
 ## Keep results comparable

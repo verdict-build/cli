@@ -1,31 +1,48 @@
 # Go benchmarks
 
-## Harnesses
+You can use the normal Go benchmarks of your project. You only need to change two things. Compile them in `build`, and give them a fixed number of iterations with `-test.benchtime=<N>x`. By default, Go runs each benchmark for one second, so faster code just does more iterations and Verdict sees no change.
 
-| Harness | Fixed-work setting | Traps |
+## Commands for Verdict
+
+For the benchmarks of one package:
+
+```toml
+build = "go version && go test -c -o bin/ ./internal/parse"
+bench = "cd internal/parse && ../../bin/parse.test -test.run='^$' -test.bench='^BenchmarkParse$' -test.benchtime=2000x -test.count=1"
+```
+
+If the module is in a subfolder, for example `backend`:
+
+```toml
+build = "go version && go -C backend test -c -o ../bin/ ./internal/parse"
+bench = "cd backend/internal/parse && ../../../bin/parse.test -test.run='^$' -test.bench='^BenchmarkParse$' -test.benchtime=2000x -test.count=1"
+```
+
+For a command-line program:
+
+```toml
+build = "go version && go build -o bin/tool ./cmd/tool"
+bench = "./bin/tool --input testdata/large.json > /dev/null"
+```
+
+- Do not use `go run` or `go test` in `bench`, because they compile your code while Verdict measures the time.
+- Run each test binary in the folder of its package. Otherwise, it cannot open the files in `testdata/`.
+- When `-o` is a folder, Go names the file `<package name>.test`. If two packages have the same name, compile each one separately with `go test -c -o bin/<unique>.test <pkg>`.
+- `-C` must be the first option of the `go` command. The paths after it start from that folder.
+
+## Benchmark tools
+
+| Tool | How to use it | Good to know |
 |---|---|---|
-| [`testing.B`](https://pkg.go.dev/testing) | Compile with `go test -c`, then run `<pkg>.test -test.run='^$' -test.bench='^BenchmarkX$' -test.benchtime=<N>x -test.count=1`. | The default `-benchtime=1s` is fixed time. |
-| `testing.B` with [`for b.Loop()`](https://go.dev/blog/testing-b-loop) | The same. The function runs once, so setup runs once. | It does not compile when the `go` line in `go.mod` is below `1.24`. |
-| `testing.B` with `for i := 0; i < b.N; i++` | The same. The function runs with `b.N=1`, then with `b.N=N`. | Setup runs twice. Call `b.ResetTimer()` after setup. |
-| Command-line program | Run the built binary on a realistic input, in a loop if one run is too short. | Check the output with `cmp`. |
+| [`testing.B`](https://pkg.go.dev/testing) with [`for b.Loop()`](https://go.dev/blog/testing-b-loop) | The commands above. | The setup before the loop runs only once. You need `go 1.24` or later in `go.mod`. |
+| `testing.B` with `for i := 0; i < b.N; i++` | The commands above. | Go calls the function twice, first with `b.N=1` and then with your number. The setup runs both times, so call `b.ResetTimer()` after it. |
+| A command-line program | Run the compiled program on a realistic input. If one run is too short, repeat it in a loop. | Check the output with `cmp`. |
 
-- Each `/` part of `-test.bench` matches one level of sub-benchmark: `'^BenchmarkParse$/^large$'`.
-- One `N` applies to every matched case. To give cases different counts, run the binary once for each case.
-- If one iteration is already a full workload, such as a database suite that runs a fixed batch, use `-test.benchtime=1x -test.count=K`.
-- Empty run: `-test.benchtime=1x`.
+To choose which benchmarks run, use `-test.bench`. Each part between slashes matches one level, so `'^BenchmarkParse$/^large$'` runs only the `large` case of `BenchmarkParse`.
 
-## Verdict commands
+The number of iterations applies to every benchmark that matches. If your cases need different numbers, run the binary once for each case. If a single iteration is already a full workload, for example a database suite, use `-test.benchtime=1x -test.count=K`.
 
-| Layout | `build` | `bench` |
-|---|---|---|
-| One package | `go version && go test -c -o bin/ ./internal/parse` | `cd internal/parse && ../../bin/parse.test -test.run='^$' -test.bench='^BenchmarkParse$' -test.benchtime=2000x` |
-| Module in a subfolder | `go version && go -C backend test -c -o ../bin/ ./internal/parse` | `cd backend/internal/parse && ../../../bin/parse.test ...` |
-| Command-line program | `go version && go build -o bin/tool ./cmd/tool` | `./bin/tool --input testdata/large.json > /dev/null` |
-
-- Do not use `go run` or `go test` in `bench`, because they compile in the timed round.
-- Run each test binary in its package folder. Otherwise it cannot open `testdata/`.
-- With a folder as `-o`, Go writes `<package name>.test`. For two packages with the same name, use one `go test -c -o bin/<unique>.test <pkg>` for each.
-- `-C` must be the first flag. Later relative paths start from that folder.
+For the empty run, use `-test.benchtime=1x`.
 
 ## Example
 
@@ -33,7 +50,7 @@
 //go:embed testdata/sample.csv
 var sampleCSV []byte
 
-func makeCSV(rows int) []byte { // fixed seed: same bytes on both sides
+func makeCSV(rows int) []byte { // fixed seed: same bytes in both versions
 	r := rand.New(rand.NewPCG(1, 2)) // math/rand/v2
 	var sb strings.Builder
 	for i := 0; i < rows; i++ {
@@ -67,26 +84,27 @@ func BenchmarkCountFields(b *testing.B) {
 }
 ```
 
-For Verdict, select the main case: `-test.bench='^BenchmarkCountFields$/^rows=10000$'`.
+To run only the main case on Verdict, use `-test.bench='^BenchmarkCountFields$/^rows=10000$'`.
 
-## Pitfalls
+## Common mistakes
 
-| Pitfall | Sign | Fix |
+| Mistake | How you notice it | How to fix it |
 |---|---|---|
-| A `b.N` loop discards the result of a small function. | Less than about 1 ns/op: the loop is empty. | Use `b.Loop`, or add the results and store the sum in a package variable. |
-| `b.StopTimer()` and `b.StartTimer()` in each iteration | Verdict times the stopped work too, and each call stops all goroutines. | Prepare the inputs before the loop. |
-| The top-level functions of `math/rand/v2`, or map iteration in the measured work | The work differs between rounds. | Use `rand.New` with a fixed source. Sort the keys. |
-| `TestMain` or `init` starts services. | It runs in every round. The empty run is long. | Move the setup to `build` or out of the package. |
-| Build flags differ from the release: `-tags`, `CGO_ENABLED`, `GOAMD64`, `-race`, `-gcflags` | Different code compiles. | Use the release values. Without `all=`, `-gcflags` applies only to the listed packages. |
-| The release uses [`default.pgo`](https://go.dev/doc/pgo). | `go build` uses the file for a main package. `go test -c` does not. | Pass `-pgo=<path>` to `go test -c`. |
-| The candidate changes the `go` or `toolchain` line. | Go downloads that toolchain, so the sides use different compilers. | Change the Go version in its own comparison. |
-| The benchmark is a separate module that you add with `--mount`. | The build log has `go: downloading <your-module>`: both sides measure a published release. | Run `go mod edit -replace <your-module>=..` on its `go.mod` in `build`. |
+| A `b.N` loop does not use the result of a small function, so the compiler removes the call. | One operation takes less than about 1 ns. | Use `b.Loop`, or add up the results and store the sum in a package variable. |
+| The loop calls `b.StopTimer()` and `b.StartTimer()`. | The run is slow. Verdict also times the paused work, and each call stops all goroutines. | Prepare the inputs before the loop. |
+| The benchmark uses the global functions of `math/rand/v2`, or loops over a map. | The rounds do different work. | Create a generator with `rand.New` and a fixed source. Sort the keys of the map. |
+| `TestMain` or `init` starts a service. | The empty run is long, because this happens in every round. | Move this work to `build`, or out of the package. |
+| The build options are not the ones of your release. Check `-tags`, `CGO_ENABLED`, `GOAMD64`, `-race` and `-gcflags`. | You measure code that your users do not get. | Use the options of your release. Without `all=`, `-gcflags` applies only to the packages that you name. |
+| Your release uses [`default.pgo`](https://go.dev/doc/pgo). | `go build` uses it for a main package, but `go test -c` does not. | Pass `-pgo=<path>` to `go test -c`. |
+| The candidate changes the `go` or `toolchain` line. | Go downloads that version, so the two versions of your code use different compilers. | Change the Go version in a separate comparison. |
+| The benchmark is a separate module that you add with `--mount`. | The build log says `go: downloading <your-module>`, so both versions measure a published release. | In `build`, run `go mod edit -replace <your-module>=..` on the `go.mod` of the benchmark. |
 
 ## Profiling
 
-- Remove `-s` from `-ldflags` in `build`, because it deletes the symbols.
-- An inlined function shows as part of its caller. Do not turn off inlining with `-gcflags=-l`, because it changes the code.
+To see function names in the profile, keep the symbols in the binary. If your build uses `-s` in `-ldflags`, remove it.
+
+When the compiler inlines a function, its time shows under the function that calls it. Do not turn off inlining to avoid this, because `-gcflags=-l` changes the code that you measure.
 
 ## Threads
 
-Set `-test.cpu=<cores>` or `GOMAXPROCS=<cores>` in `bench`. Take worker counts from a setting, not from `runtime.NumCPU()`.
+Go uses all the cores that it finds. Set `-test.cpu=<cores>` or `GOMAXPROCS=<cores>` in `bench`. If your code starts its own workers, take their number from a setting and not from `runtime.NumCPU()`.

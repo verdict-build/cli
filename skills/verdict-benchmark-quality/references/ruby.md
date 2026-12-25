@@ -1,38 +1,63 @@
 # Ruby benchmarks (gems, scripts and Rails apps)
 
-## Harnesses
+Install the gems in `build`, and run a script with a fixed number of iterations in `bench`. If you use benchmark-ips, keep it for yourself and add a second mode to the script for Verdict, as in the [example](#example) below.
 
-| Harness | Fixed-work setting | Traps |
-|---|---|---|
-| `benchmark` (`bm`, `realtime`) | Your own loop: `N.times { ... }` with `N = Integer(ARGV[0])`. Empty run: `0`. | `bmbm` does the work twice. From Ruby 4.0, add `gem "benchmark"` to the Gemfile. |
-| benchmark-ips | None. Keep it for maintainers and add a fixed-loop mode. | `iterations:` and the `\|times\|` block form do not fix the count. |
-| [benchmark-driver](https://github.com/benchmark-driver/benchmark-driver) | `loop_count: N` in the YAML, then `benchmark-driver bench.yml --runner time -o simple` | Without `loop_count`, it runs for a target time. Do not add `--repeat-count`. |
-| [ruby-bench](https://github.com/ruby/ruby-bench) (`run_benchmark`) | `WARMUP_ITRS=5 MIN_BENCH_ITRS=10 MIN_BENCH_TIME=0 OUT_CSV_PATH=/tmp/out.csv ruby benchmarks/NAME.rb` | The default runs for at least 10 s. |
-| [derailed_benchmarks](https://github.com/zombocom/derailed_benchmarks) (Rails) | `RAILS_ENV=production TEST_COUNT=2000 WARM_COUNT=200 PATH_TO_HIT=/products bundle exec derailed exec perf:test` | `perf:ips` is time-based. |
+## Commands for Verdict
 
-## Verdict commands
+For a gem:
 
-| Layout | `build` | `bench` |
-|---|---|---|
-| Gem | `ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && ruby bench/gen_corpus.rb` | `ruby bench/wordfreq_bench.rb 20` |
-| Gem with a native extension | The same, then `&& bundle exec rake compile` | `ruby -Ilib bench/parse_bench.rb 50` |
-| Script or command-line program | The gem install, or empty if it needs no gems. | `ruby --disable-gems bin/mytool fixtures/large.input > /dev/null` |
-| Rails app | `ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && RAILS_ENV=test bin/rails db:prepare && bundle exec bootsnap precompile --gemfile app/ lib/ config/` | `RAILS_ENV=test DISABLE_SPRING=1 ruby script/benchmarks/checkout.rb 300` |
+```toml
+build = "ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && ruby bench/gen_corpus.rb"
+bench = "ruby bench/wordfreq_bench.rb 20"
+```
 
-- Call the script directly, not with `rake`, `bin/rails runner` or `bundle exec`, because they add start-up time to each round. If the benchmark needs gems, use `ruby -rbundler/setup`. Use `--disable-gems` only when it needs none.
-- Load the checkout with `require_relative "../lib/wordfreq"` or `ruby -Ilib`. A plain `require` can load an installed gem, and then both sides run the same code.
-- For a Rust extension with rb_sys, compile with `RB_SYS_CARGO_PROFILE=release bundle exec rake compile`.
-- If Bundler stops with "Your Ruby version is X, but your Gemfile specified Y", install that Ruby in `build` and call `.ruby-local/bin/ruby` in `bench`. `.ruby-version` must have a full version:
+If the gem has a native extension, compile it at the end of `build`:
 
-  ```sh
-  git clone --depth 1 https://github.com/rbenv/ruby-build.git /tmp/ruby-build && RUBY_CONFIGURE_OPTS="--enable-yjit --disable-install-doc" /tmp/ruby-build/bin/ruby-build "$(cat .ruby-version)" "$PWD/.ruby-local"
-  ```
+```toml
+build = "ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && bundle exec rake compile"
+bench = "ruby -Ilib bench/parse_bench.rb 50"
+```
+
+For a script or a command-line program that needs no gems, leave `build` empty:
+
+```toml
+bench = "ruby --disable-gems bin/mytool fixtures/large.input > /dev/null"
+```
 
 For a Rails app:
 
-- Load the app with `require_relative "../../config/environment"`.
-- `RAILS_ENV=production` needs `SECRET_KEY_BASE_DUMMY=1` and a database that `build` creates. `test` with SQLite is often simpler. In `test`, `eager_load` follows the `CI` variable: set it, or not, in `bench`.
-- YJIT is on from Rails 7.2. From Rails 8.1, it is off in `development` and `test`.
+```toml
+build = "ruby --version && bundle config set --local path vendor/bundle && bundle install --jobs 4 && RAILS_ENV=test bin/rails db:prepare && bundle exec bootsnap precompile --gemfile app/ lib/ config/"
+bench = "RAILS_ENV=test DISABLE_SPRING=1 ruby script/benchmarks/checkout.rb 300"
+```
+
+- Call your script directly. `rake`, `bin/rails runner` and `bundle exec` take time to start, and Verdict would time that too. If the script needs gems, use `ruby -rbundler/setup`.
+- Load the code from your repository, with `require_relative "../lib/wordfreq"` or `ruby -Ilib`. A plain `require` can load a gem that is already installed, and then both versions run the same code.
+- If your extension is written in Rust with rb_sys, compile it with `RB_SYS_CARGO_PROFILE=release bundle exec rake compile`.
+
+If Bundler stops with "Your Ruby version is X, but your Gemfile specified Y", install that version of Ruby in `build`. Then call `.ruby-local/bin/ruby` in `bench`. For this command, `.ruby-version` must have the full version number:
+
+```sh
+git clone --depth 1 https://github.com/rbenv/ruby-build.git /tmp/ruby-build && RUBY_CONFIGURE_OPTS="--enable-yjit --disable-install-doc" /tmp/ruby-build/bin/ruby-build "$(cat .ruby-version)" "$PWD/.ruby-local"
+```
+
+For a Rails app, load the app with `require_relative "../../config/environment"`, and note these points:
+
+- It is often easier to use `RAILS_ENV=test` with SQLite. `RAILS_ENV=production` needs `SECRET_KEY_BASE_DUMMY=1` and a database that you create in `build`.
+- In `test`, Rails loads all your code at the start only if the `CI` variable is set. Decide which one you want, and set it in `bench`.
+- YJIT is on by default from Rails 7.2. From Rails 8.1, it is off in `development` and `test`.
+
+## Benchmark tools
+
+| Tool | How to use it | Good to know |
+|---|---|---|
+| `benchmark` (`bm`, `realtime`) | Write your own loop with `N.times { ... }`, and read the number with `N = Integer(ARGV[0])`. | `bmbm` does the work twice. From Ruby 4.0, add `gem "benchmark"` to the Gemfile. |
+| benchmark-ips | It has no setting for a fixed amount of work. Keep it and add a second mode with a loop. | `iterations:` and the block form with `times` do not change this. |
+| [benchmark-driver](https://github.com/benchmark-driver/benchmark-driver) | Set `loop_count: N` in the YAML file, then run `benchmark-driver bench.yml --runner time -o simple`. | Without `loop_count`, it runs for a set time. Do not add `--repeat-count`. |
+| [ruby-bench](https://github.com/ruby/ruby-bench) (`run_benchmark`) | `WARMUP_ITRS=5 MIN_BENCH_ITRS=10 MIN_BENCH_TIME=0 OUT_CSV_PATH=/tmp/out.csv ruby benchmarks/NAME.rb` | By default, it runs for at least 10 seconds. |
+| [derailed_benchmarks](https://github.com/zombocom/derailed_benchmarks) for Rails | `RAILS_ENV=production TEST_COUNT=2000 WARM_COUNT=200 PATH_TO_HIT=/products bundle exec derailed exec perf:test` | Do not use `perf:ips`, because it runs for a set time. |
+
+For the empty run, use `0` iterations.
 
 ## Example
 
@@ -70,27 +95,29 @@ else
 end
 ```
 
-## Pitfalls
+## Common mistakes
 
-| Pitfall | Sign | Fix |
+| Mistake | How you notice it | How to fix it |
 |---|---|---|
-| `bundler/inline` (`gemfile do ... end`) in the script | Bundler resolves or installs gems in each round. | Move the gems to the Gemfile. |
-| YJIT is on for one side only, or differs from production. | `+YJIT` is missing from `RUBY_DESCRIPTION`. | Set `--yjit`, or no flag, in `bench`. Print `RUBY_DESCRIPTION` to stderr. |
-| `GC.disable`, or `RUBY_GC_*` variables that production does not use | The cost of garbage collection is not real. | Remove them. |
-| Lazy work: `Enumerator::Lazy`, Active Record relations | Impossible speed. | Call `.to_a` or `.load`, and check the value. |
-| A cache returns the result: `@x \|\|=`, `Rails.cache`. | Iterations after the first are free. | Use a new object or clear the cache, unless real calls also hit the cache. |
-| The bootsnap cache is empty. | Round 1 is slower. | Run `bootsnap precompile` in `build`. |
-| Spring keeps a booted app. | The boot is too fast. | `DISABLE_SPRING=1` |
-| The database grows. | Later rounds are slower. | Do the work in a transaction and `raise ActiveRecord::Rollback`. |
-| `shuffle`, `sample`, Faker or `Time.now` | The times vary between rounds. | `shuffle(random: Random.new(42))`, `Faker::Config.random = Random.new(42)`, `Time.utc(2024, 1, 1)` |
-| `Gemfile.lock` is not in Git, or the candidate changes it. | The sides run different gem versions. | Commit it, or expect the dependency change in the result. |
+| The script uses `bundler/inline` (`gemfile do ... end`). | Bundler checks or installs the gems in each round. | Move the gems to the Gemfile. |
+| YJIT is on for only one version, or is not set as in production. | `RUBY_DESCRIPTION` does not include `+YJIT`. | Add `--yjit` to `bench`, or leave it out for both. Print `RUBY_DESCRIPTION` to stderr to check. |
+| The script uses `GC.disable`, or `RUBY_GC_*` variables that production does not have. | The result does not show the real cost of garbage collection. | Remove them. |
+| The code creates lazy work that never runs, for example with `Enumerator::Lazy` or an Active Record relation. | The benchmark is impossibly fast. | Call `.to_a` or `.load`, and check the value. |
+| A cache returns a saved result, for example `@x` with `\|\|=`, or `Rails.cache`. | Only the first iteration does any work. | Create a new object or clear the cache, unless your users also get the saved result. |
+| The bootsnap cache is empty. | The first round is slower. | Run `bootsnap precompile` in `build`. |
+| Spring keeps the app running in the background. | The app starts too fast. | Set `DISABLE_SPRING=1`. |
+| The database grows. | Later rounds are slower. | Do the work in a transaction, and undo it with `raise ActiveRecord::Rollback`. |
+| The code uses `shuffle`, `sample`, Faker or `Time.now`. | The times vary from round to round. | Use fixed values, for example `shuffle(random: Random.new(42))`, `Faker::Config.random = Random.new(42)` or `Time.utc(2024, 1, 1)`. |
+| `Gemfile.lock` is not in Git, or the candidate changes it. | The two versions use different gems. | Commit the file. If the change is intended, remember that the result includes it. |
 
 ## Profiling
 
-- Put `--yjit-perf` (Ruby 3.3 or later) in `bench`. It turns on YJIT and writes the perf map, and the profile then names Ruby methods. Do not use `--yjit-perf=map`, because it can show names of the code generator. For ZJIT (Ruby 4.0 or later): `--zjit --zjit-perf`.
-- Without a JIT, the profile shows only functions of the Ruby VM. Use `vernier` or `stackprof` locally to see Ruby methods.
-- Much time in `vm_exec_core` means that the hot code runs in the interpreter.
+To see the names of your Ruby methods, add `--yjit-perf` to the `ruby` command in `bench`. This also turns on YJIT, and needs Ruby 3.3 or later. For ZJIT in Ruby 4.0 or later, use `--zjit --zjit-perf`. Do not use `--yjit-perf=map`, because it can show the names of the compiler and not of your methods.
+
+Without a JIT, you only see the functions of Ruby itself. In that case, use `vernier` or `stackprof` on your own computer.
+
+If `vm_exec_core` uses a lot of time, your most important code runs in the interpreter and not in the JIT.
 
 ## Threads
 
-Ruby threads do not make CPU-bound Ruby code faster: one thread runs Ruby code at a time. Set `WEB_CONCURRENCY=1 RAILS_MAX_THREADS=1 PARALLEL_WORKERS=1` in `bench`.
+Only one thread can run Ruby code at a time, so more threads do not make calculations faster. Set `WEB_CONCURRENCY=1 RAILS_MAX_THREADS=1 PARALLEL_WORKERS=1` in `bench`.

@@ -1,35 +1,64 @@
 # C and C++ benchmarks
 
-## Harnesses
+Compile your benchmark in `build` with the options of your release, and run it with a fixed number of iterations in `bench`. Google Benchmark 1.8.0 and later can do this with one option. If you do not use a benchmark tool, write a small program with a loop.
 
-| Harness | Fixed-work setting | Traps |
+## Commands for Verdict
+
+With CMake and Google Benchmark:
+
+```toml
+build = 'c++ --version && cmake -S . -B build-verdict -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMYLIB_BUILD_BENCHMARKS=ON && cmake --build build-verdict --target analyze_bench --parallel "$(nproc)"'
+bench = "./build-verdict/analyze_bench --benchmark_filter='^BM_Analyze/' --benchmark_min_time=200x"
+```
+
+With Meson:
+
+```toml
+build = "c++ --version && meson setup build-verdict --buildtype=release && meson compile -C build-verdict analyze_bench"
+bench = "./build-verdict/analyze_bench --benchmark_min_time=200x"
+```
+
+With Make:
+
+```toml
+build = 'c++ --version && make -j"$(nproc)" bench/analyze_bench'
+bench = "./bench/analyze_bench 1"
+```
+
+For a header-only library with a small benchmark program:
+
+```toml
+build = "c++ --version && c++ -O2 -g -std=c++17 -Iinclude bench/fixed_bench.cpp -o fixed_bench"
+bench = "./fixed_bench 1"
+```
+
+For a command-line program, use its release build in `build`, and run it on a large input:
+
+```toml
+bench = "./build-verdict/mytool fixtures/large.input > /dev/null"
+```
+
+- Use a separate build folder for Verdict, and add your local build folders to `exclude`. CMake stops when it finds a `CMakeCache.txt` from another path.
+- Make sure that you compile with optimization. CMake without a build type, Meson with its default settings, and Make without `CFLAGS` or `CXXFLAGS` do not optimize. Meson also keeps the asserts. If your release removes them, add `-Db_ndebug=if-release`.
+- If you download dependencies, use a fixed tag or hash. With FetchContent, set `BENCHMARK_ENABLE_TESTING OFF` before `FetchContent_MakeAvailable`. Otherwise, CMake asks for Google Test.
+- The number of iterations is the same for every case, so the largest case uses most of the time. To balance this, run the binary once for each group, with its own filter and number. For example, use `--benchmark_filter='^BM_Analyze/65536$' --benchmark_min_time=20000x`.
+- If you have `ccache`, it makes later builds faster. For CMake 3.17 or later, set the environment variable `CMAKE_CXX_COMPILER_LAUNCHER=ccache`. For Make, set `CXX="ccache c++"`.
+
+## Benchmark tools
+
+| Tool | How to use it | Good to know |
 |---|---|---|
-| [Google Benchmark](https://github.com/google/benchmark/blob/main/docs/user_guide.md) 1.8.0 or later | `--benchmark_min_time=<N>x`, with `--benchmark_repetitions` at 1. Empty run: `1x`. | Without the `x`, the number is seconds. N applies to every case. `->Iterations(N)` in code wins over the flag. Remove `MinWarmUpTime()` and `--benchmark_min_warmup_time`. |
-| Google Benchmark before 1.8.0 | `->Iterations(N)` in the registration. | `200x` gives `unrecognized command-line flag`. |
-| [nanobench](https://nanobench.ankerl.com/) | `.epochs(E).epochIterations(N).warmup(0)`: E × N calls. | `minEpochIterations(N)` is only a minimum. `warmup(W)` sizes the first epoch from time. |
-| [Catch2](https://github.com/catchorg/Catch2/blob/devel/docs/benchmarks.md) `BENCHMARK` | None. Write a fixed-loop program. | Each process measures the clock and warms up. |
-| Celero | Non-zero `samples` and `iterations` in the macros. | 0 means "calculate". |
-| Fixed-loop program | An iteration count as argument. Empty run: `0`. | |
+| [Google Benchmark](https://github.com/google/benchmark/blob/main/docs/user_guide.md) 1.8.0 or later | `--benchmark_min_time=<N>x`, and leave `--benchmark_repetitions` at 1. | Do not forget the `x`, because a number without it means seconds. `->Iterations(N)` in the code wins over this option. Remove `MinWarmUpTime()` and `--benchmark_min_warmup_time`. |
+| Google Benchmark before 1.8.0 | Add `->Iterations(N)` where you register the benchmark. | This version does not know `200x` and stops with `unrecognized command-line flag`. |
+| [nanobench](https://nanobench.ankerl.com/) | `.epochs(E).epochIterations(N).warmup(0)` runs your code E × N times. | `minEpochIterations(N)` only sets a minimum. With `warmup(W)`, the first epoch depends on the time. |
+| [Catch2](https://github.com/catchorg/Catch2/blob/devel/docs/benchmarks.md) `BENCHMARK` | It has no setting for a fixed amount of work. Write a small program instead. | It measures the clock and warms up each time it starts. |
+| Celero | Set `samples` and `iterations` in the macros to numbers above 0. | 0 means that Celero chooses the number. |
 
-## Verdict commands
-
-| Layout | `build` | `bench` |
-|---|---|---|
-| CMake | `c++ --version && cmake -S . -B build-verdict -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DMYLIB_BUILD_BENCHMARKS=ON && cmake --build build-verdict --target analyze_bench --parallel "$(nproc)"` | `./build-verdict/analyze_bench --benchmark_filter='^BM_Analyze/' --benchmark_min_time=200x` |
-| Meson | `c++ --version && meson setup build-verdict --buildtype=release && meson compile -C build-verdict analyze_bench` | `./build-verdict/analyze_bench --benchmark_min_time=200x` |
-| Make | `c++ --version && make -j"$(nproc)" bench/analyze_bench` | `./bench/analyze_bench 1` |
-| Header-only library | `c++ --version && c++ -O2 -g -std=c++17 -Iinclude bench/fixed_bench.cpp -o fixed_bench` | `./fixed_bench 1` |
-| Command-line program | The release build of the program. | `./build-verdict/mytool fixtures/large.input > /dev/null` |
-
-- Use a build folder only for Verdict, and add local build folders to `exclude`, because CMake refuses a `CMakeCache.txt` from another path.
-- Use the project's release flags. CMake with no build type, Meson by default, and Make without `CFLAGS`/`CXXFLAGS` build with no optimization. Meson also keeps asserts on: add `-Db_ndebug=if-release` if the release does.
-- Pin downloaded dependencies to a tag or a hash. With FetchContent, set `BENCHMARK_ENABLE_TESTING OFF` before `FetchContent_MakeAvailable`, or the configure step needs Google Test.
-- One count lets the largest case use most of the time. Run the binary once for each group, with its own filter and count: `--benchmark_filter='^BM_Analyze/65536$' --benchmark_min_time=20000x`.
-- If `ccache` is installed, it makes repeated builds faster: set the environment variable `CMAKE_CXX_COMPILER_LAUNCHER=ccache` (CMake 3.17 or later), or `CXX="ccache c++"` for Make.
+For the empty run, use `--benchmark_min_time=1x` with Google Benchmark, or `0` iterations with your own program.
 
 ## Example
 
-`BENCHMARK_MAIN()` exits 0 after `SkipWithError`, so this benchmark has its own `main`.
+With `BENCHMARK_MAIN()`, the program reports success even after `SkipWithError`. This benchmark has its own `main`, so that a wrong result makes the run fail.
 
 ```cpp
 #include <benchmark/benchmark.h>
@@ -62,30 +91,31 @@ int main(int argc, char** argv) {
 }
 ```
 
-In a fixed-loop program, this function does the job of `DoNotOptimize`. Call it on the input before each call and on the result after it:
+If you write your own program, you need a replacement for `DoNotOptimize`. This function does the same job. Call it on the input before each call, and on the result after it:
 
 ```cpp
 static inline void escape(const void* p) { asm volatile("" : : "g"(p) : "memory"); }
 ```
 
-## Pitfalls
+## Common mistakes
 
-| Pitfall | Sign | Fix |
+| Mistake | How you notice it | How to fix it |
 |---|---|---|
-| The filter matches nothing. | `Failed to match any benchmarks`, with exit code 0. | Check it with `--benchmark_list_tests`. |
-| The benchmark library is a debug build. | `***WARNING*** Library was built as DEBUG`. Some Linux packages print it for a release build too. | Check your own flags, or build the library with FetchContent. |
-| `DoNotOptimize` on a `const&` | Deprecated since 1.8.0. The compiler can remove the work. | Pass a non-const local. After an in-place write, add `benchmark::ClobberMemory()`. |
-| The compiler removes unused work, above all with link-time optimization. | The time is far too short. | Use the result: `DoNotOptimize`, `ankerl::nanobench::doNotOptimizeAway(x)`, or a printed checksum. |
-| `PauseTiming` and `ResumeTiming` in the loop | Verdict times the paused work, and each pair adds time. | Make the inputs before the loop. |
-| A system library with the same name loads. | Both sides run the same code. | Check `ldd <binary>`. Link statically, or set an rpath or `LD_LIBRARY_PATH`. |
-| `-march=native` | The compiler tunes the code for the build machine. | Use the release `-march`, or pin a level such as `x86-64-v3`. |
-| Layout noise | A few percent change in code that the commit did not touch. | Build both sides with `-falign-functions=64` and compare again. |
+| The filter does not match any benchmark. | You see `Failed to match any benchmarks`, but the exit code is 0. | Check the filter with `--benchmark_list_tests`. |
+| The benchmark library is a debug build. | You see `***WARNING*** Library was built as DEBUG`. Some Linux packages print this for a release build too. | Check your own options, or build the library with FetchContent. |
+| You pass a `const&` to `DoNotOptimize`. | You get a warning, because this is deprecated since 1.8.0. The compiler can remove the work. | Pass a local variable that is not const. If your code writes into memory, add `benchmark::ClobberMemory()` after it. |
+| The compiler removes work that nobody uses. This happens most often with link-time optimization. | The time is far too short. | Use the result, with `DoNotOptimize`, with `ankerl::nanobench::doNotOptimizeAway(x)` or by printing a checksum. |
+| The loop calls `PauseTiming` and `ResumeTiming`. | Verdict also times the paused work, and the two calls take time themselves. | Create the inputs before the loop. |
+| The program loads a library with the same name from the system. | Both versions run the same code. | Check with `ldd <binary>`. Link the library statically, or set an rpath or `LD_LIBRARY_PATH`. |
+| You compile with `-march=native`. | The compiler optimizes for the machine that builds, and not for your users. | Use the `-march` of your release, or a fixed level such as `x86-64-v3`. |
+| A change moves other code in memory. | Code that you did not edit changes by a few percent. | Build both versions with `-falign-functions=64` and compare again. |
 
 ## Profiling
 
-- A `Release` build keeps the symbols that the profile needs. Do not strip the binary or its `.so` files (`-s`, `strip`, `cmake --install --strip`).
-- An inlined function shows as its caller. Do not add `noinline` to library code for the profile.
+A `Release` build keeps the function names that the profile needs. Do not strip the program or its `.so` files with `-s`, `strip` or `cmake --install --strip`.
+
+When the compiler inlines a function, its time shows under the function that calls it. Do not add `noinline` to your library to avoid this, because it changes the code that you measure.
 
 ## Threads
 
-Take the thread count from an argument, not from `std::thread::hardware_concurrency()`. Set `OMP_NUM_THREADS=<cores>` in `bench`. More OpenMP threads than cores spin and add noise. Google Benchmark `->Threads(n)` needs `->UseRealTime()`.
+Take the number of threads from an argument, and not from `std::thread::hardware_concurrency()`. For OpenMP, set `OMP_NUM_THREADS=<cores>` in `bench`. If there are more threads than cores, they wait for each other and the times vary. With Google Benchmark, `->Threads(n)` also needs `->UseRealTime()`.

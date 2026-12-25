@@ -1,39 +1,80 @@
 # JavaScript and TypeScript benchmarks (Node, Bun, Deno)
 
-## Harnesses
+Install and compile in `build`, and run a fixed number of iterations in `bench`. Most JavaScript benchmark tools run for a set time by default, so you need to change their options. If your tool has no such option, add a small script with a loop.
 
-Options change between versions. Find yours with `npm ls tinybench vitest mitata`.
+A good way to organize this is to put the cases in one module. Then you can import them from your benchmark tool and from the script for Verdict.
 
-| Harness | Fixed-work setting | Traps |
+## Commands for Verdict
+
+For a library:
+
+```toml
+build = "node --version && npm ci && npm run build"
+bench = "node bench/fixed.ts"
+```
+
+Node runs `.ts` files directly from versions 22.18 and 23.6. For an older version, compile the script in `build`:
+
+```toml
+build = "node --version && npm ci && npm run build && npx esbuild bench/fixed.ts --bundle --platform=node --format=esm --outfile=bench-out/fixed.mjs"
+bench = "node bench-out/fixed.mjs"
+```
+
+For a package in a pnpm monorepo:
+
+```toml
+build = "pnpm --version && pnpm install --frozen-lockfile && pnpm --filter <pkg>... run build"
+bench = "cd packages/<pkg> && node bench/fixed.ts"
+```
+
+With Vitest:
+
+```toml
+build = "node --version && npm ci && npm run build"
+bench = "./node_modules/.bin/vitest bench --run"
+```
+
+To measure how long a command-line tool takes to start:
+
+```toml
+build = "node --version && npm ci && npm run build"
+bench = "for i in $(seq 40); do node dist/cli.js --version > /dev/null || exit 1; done"
+```
+
+With Bun:
+
+```toml
+build = "bun --version && bun install --frozen-lockfile"
+bench = "bun bench/fixed.ts"
+```
+
+With Deno:
+
+```toml
+build = "deno --version && deno install --frozen-lockfile && deno check bench/fixed.ts"
+bench = "deno run --allow-read bench/fixed.ts"
+```
+
+- Always install from the lockfile. Otherwise, your two versions can get different dependencies. With npm, use `npm ci`. With Yarn 2 or later, use `yarn install --immutable`. With pnpm, Yarn 1, Bun and Deno, add `--frozen-lockfile` to the install command.
+- In `bench`, call `./node_modules/.bin/<tool>` and not `npx`, because `npx` takes time to start and can download packages.
+- Do not set `NODE_ENV=production` in `build`, because npm and pnpm then skip your `devDependencies`.
+- When Node runs a `.ts` file, it only removes the types. It does not support `enum`, parameter properties, namespaces with code or the `paths` of `tsconfig`, and it does not work for files in `node_modules`. Compile such files in `build`.
+- To use a specific version of Node, download it in `build` with `mkdir -p .tools && curl -fsSL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C .tools`. Then call that `node` in `bench`.
+- For a web server, send a fixed number of requests from inside the same process, with `app.inject()` in Fastify or `app.request()` in Hono, and check each status. If you need real network connections, use `autocannon -a <requests>` or `oha -n <requests>` with at least 2 `cores`. Do not use their `-d` option, because it runs for a set time.
+
+## Benchmark tools
+
+The options change between versions. To see which version you have, run `npm ls tinybench vitest mitata`.
+
+| Tool | How to use it | Good to know |
 |---|---|---|
-| [tinybench](https://github.com/tinylibs/tinybench) 2.x and 6 | `new Bench({ time: 0, iterations: N, warmupTime: 0, warmupIterations: W, throws: true })` | `time` and `iterations` are both minimums, so set `time: 0`. Without `throws: true`, an error does not stop the run. |
-| [Vitest](https://vitest.dev/guide/benchmarking) 1 to 4 (`bench` from `'vitest'`) | `bench(name, fn, { time: 0, iterations: N, warmupTime: 0, warmupIterations: W, throws: true })` | Without `throws: true`, a task that throws leaves the table and the process exits 0. |
-| Vitest 5 (`test(name, async ({ bench }) => ...)`) | `bench(name, fn).run({ time: 0, iterations: N, warmupTime: 0, warmupIterations: W })`. `bench.compare(...)` takes the same object last. | |
-| mitata, Benchmark.js, bench-node | None. Keep them for maintainers and add a fixed-loop script. | mitata: return `do_not_optimize(result)`. |
-| [`deno bench`](https://docs.deno.com/runtime/reference/cli/bench/) | `n` in each `Deno.bench()`, with `deno bench --no-check`. | About 20 ms of time-based work comes before the `n` calls. Make `n` calls much longer than that. |
-| Fixed-loop script | An iteration count or a scale as argument. | Warm up with a count, not with a time. |
+| [tinybench](https://github.com/tinylibs/tinybench) 2.x and 6 | `new Bench({ time: 0, iterations: N, warmupTime: 0, warmupIterations: W, throws: true })` | `time` and `iterations` are both minimums, so `time` must be 0. Without `throws: true`, an error does not stop the run. |
+| [Vitest](https://vitest.dev/guide/benchmarking) 1 to 4, with `bench` from `'vitest'` | `bench(name, fn, { time: 0, iterations: N, warmupTime: 0, warmupIterations: W, throws: true })` | Without `throws: true`, Vitest hides a case that fails and still reports success. |
+| Vitest 5, with `test(name, async ({ bench }) => ...)` | `bench(name, fn).run({ time: 0, iterations: N, warmupTime: 0, warmupIterations: W })` | For `bench.compare(...)`, pass the same options as the last argument. |
+| [`deno bench`](https://docs.deno.com/runtime/reference/cli/bench/) | Set `n` in each `Deno.bench()`, and run `deno bench --no-check`. | Deno first runs your code for about 20 ms. Choose `n` so that your own calls take much longer than that. |
+| mitata, Benchmark.js and bench-node | They have no setting for a fixed amount of work. Keep them for yourself and add a small script. | In mitata, return `do_not_optimize(result)`. |
 
-Put the cases in one module. Import it from the project's harness and from the fixed-loop script.
-
-## Verdict commands
-
-Install with the lockfile in `build`: `npm ci`, `pnpm install --frozen-lockfile`, `yarn install --immutable` (Yarn 2 or later), `yarn install --frozen-lockfile` (Yarn 1), `bun install --frozen-lockfile` or `deno install --frozen-lockfile`. With no lockfile, the sides can resolve different versions.
-
-| Layout | `build` | `bench` |
-|---|---|---|
-| Library | `node --version && npm ci && npm run build` | `node bench/fixed.ts` |
-| Library, older Node | The same, then `&& npx esbuild bench/fixed.ts --bundle --platform=node --format=esm --outfile=bench-out/fixed.mjs` | `node bench-out/fixed.mjs` |
-| pnpm monorepo | `pnpm --version && pnpm install --frozen-lockfile && pnpm --filter <pkg>... run build` | `cd packages/<pkg> && node bench/fixed.ts` |
-| Vitest | `node --version && npm ci && npm run build` | `./node_modules/.bin/vitest bench --run` |
-| Start time of a command-line tool | `node --version && npm ci && npm run build` | `for i in $(seq 40); do node dist/cli.js --version > /dev/null \|\| exit 1; done` |
-| Bun | `bun --version && bun install --frozen-lockfile` | `bun bench/fixed.ts` |
-| Deno | `deno --version && deno install --frozen-lockfile && deno check bench/fixed.ts` | `deno run --allow-read bench/fixed.ts` |
-
-- Node runs `.ts` files directly from 22.18 and 23.6. It does not support `enum`, parameter properties, namespaces with code or `tsconfig` `paths`, and it does not strip types below `node_modules`. Compile such files in `build`.
-- In `bench`, call `./node_modules/.bin/<tool>`, not `npx`: `npx` adds start-up time and can download.
-- Do not set `NODE_ENV=production` in `build`, because npm and pnpm then skip `devDependencies`.
-- To pin Node, download it in `build` and call that `node` in `bench`: `mkdir -p .tools && curl -fsSL https://nodejs.org/dist/v20.18.0/node-v20.18.0-linux-x64.tar.xz | tar -xJ -C .tools`.
-- HTTP: send a fixed number of requests in one process with `app.inject()` (Fastify) or `app.request()` (Hono), and check each status. For real sockets, use `autocannon -a <requests>` or `oha -n <requests>`, never `-d`, and at least 2 `cores`.
+If your script has a warm-up, give it a number of iterations too, and not a time.
 
 ## Example
 
@@ -61,28 +102,31 @@ for (const c of cases.filter((x) => x.name.includes(filter))) {
 }
 ```
 
-Empty run: `node bench/fixed.ts 0` runs one iteration of each case. For an async function, `await` each call in the loop.
+For the empty run, `node bench/fixed.ts 0` runs each case once. If your function is async, `await` each call in the loop.
 
-## Pitfalls
+## Common mistakes
 
-| Pitfall | Sign | Fix |
+| Mistake | How you notice it | How to fix it |
 |---|---|---|
-| TypeScript compiles in the round (`tsx`, `ts-node`, the type check of `deno bench`). | The empty run is long. | Compile in `build`, or let the runtime strip the types. |
-| The benchmark imports `src/`, but users import `dist/`. | The compiled code is different. | Import the build output of the package. |
-| `NODE_ENV` is not `production`. Vitest sets `test`. | React and other libraries run development code. | Set `NODE_ENV=production` in `bench`. |
-| A promise is not awaited. | The time does not grow with the work. | `await` each call. |
-| A server, socket, pool or timer stays open. | The process does not exit. | Close it after the last case. |
-| The input has one shape, or it is constant. | Too fast: the JIT specialized or folded the work. | Use a real mix of inputs: `inputs[i % inputs.length]`. |
-| Cases share functions. | One case changes speed when another case changes. | Run an important case alone. |
-| Round 1 fills a cache (`node_modules/.vite`, `node_modules/.cache`, `NODE_COMPILE_CACHE`). | Round 1 is slower. | Fill it in `build`, or set `NODE_DISABLE_COMPILE_CACHE=1` in `bench`. |
+| TypeScript compiles while Verdict measures, for example with `tsx`, `ts-node` or the type check of `deno bench`. | The empty run is long. | Compile in `build`, or let the runtime remove the types. |
+| The benchmark imports `src/`, but your users import `dist/`. | You measure different code than your users run. | Import the built files of the package. |
+| `NODE_ENV` is not `production`. Vitest sets it to `test`. | React and other libraries run their slower development code. | Set `NODE_ENV=production` in `bench`. |
+| You forgot to `await` a promise. | The time does not grow when you add work. | `await` each call. |
+| A server, socket, pool or timer stays open. | The process does not end. | Close it after the last case. |
+| The input is always the same, or always has the same shape. | The benchmark is too fast, because the JIT optimized for this one input. | Use a realistic mix, for example `inputs[i % inputs.length]`. |
+| Several cases call the same functions. | One case gets faster or slower when you change another one. | Run an important case alone. |
+| The first round fills a cache, such as `node_modules/.vite`, `node_modules/.cache` or `NODE_COMPILE_CACHE`. | The first round is slower. | Fill the cache in `build`, or set `NODE_DISABLE_COMPILE_CACHE=1` in `bench`. |
 
 ## Profiling
 
-- Node: `NODE_OPTIONS=--perf-basic-prof-only-functions node bench/fixed.ts`.
-- Deno: `deno run --v8-flags=--perf-basic-prof-only-functions --allow-read bench/fixed.ts`.
-- Bun has no perf map. Its JIT code shows as `[JIT] tid <n>`. Use `bun --cpu-prof` locally.
-- V8 puts the compiler tier before each name. A hot function with `~` or `^` is not optimized.
+To see the names of your JavaScript functions, change the `bench` command:
+
+- With Node, use `NODE_OPTIONS=--perf-basic-prof-only-functions node bench/fixed.ts`.
+- With Deno, use `deno run --v8-flags=--perf-basic-prof-only-functions --allow-read bench/fixed.ts`.
+- Bun cannot do this, so its functions show as `[JIT] tid <n>`. Use `bun --cpu-prof` on your own computer instead.
+
+Node and Deno put a sign before each name. If a function that uses a lot of time has `~` or `^`, the JIT has not fully optimized it.
 
 ## Threads
 
-Set `UV_THREADPOOL_SIZE=<cores>` in `bench` when the code uses `fs`, `dns.lookup`, or async `crypto` or `zlib`. Take the size of worker pools from an environment variable, not from `os.availableParallelism()`.
+If your code uses `fs`, `dns.lookup`, or async `crypto` or `zlib`, set `UV_THREADPOOL_SIZE=<cores>` in `bench`. If it starts its own workers, take their number from an environment variable and not from `os.availableParallelism()`.

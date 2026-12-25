@@ -28,7 +28,7 @@ Rules for the two commands:
 ## Run a comparison
 
 ```bash
-verdict bench main . --local --rounds 1    # do both sides build and exit 0? No upload, no cost
+verdict bench main . --local --rounds 1    # do both versions build and exit 0? No upload, no cost
 verdict bench main . --rounds 1 --json     # remote probe: how long is a round?
 verdict bench main . --rounds 10 --json    # the measurement
 ```
@@ -37,8 +37,8 @@ Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 second
 
 A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
 
-- `--env KEY=VALUE` sets a variable for `build` and `bench` on both sides, for example the amount of work.
-- `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both sides.
+- `--env KEY=VALUE` sets a variable for `build` and `bench` on both versions, for example the amount of work.
+- `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions.
 - `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
@@ -81,7 +81,7 @@ A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, t
 Add `--profile runtime,symbols` to a comparison.
 
 - `profiling.runtime` splits the time. More `user_compute` points to the code, more `kernel_io` to system calls, and more `wait_idle` to locks, sleeps or blocking I/O.
-- `profiling.symbols` lists the time of each function on both sides. `[k]` marks a kernel function. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
+- `profiling.symbols` lists the time of each function on both versions. `[k]` marks a kernel function. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
 - If `symbols_truncated` is true, `--all-symbols` returns every row.
@@ -107,7 +107,7 @@ With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `
 
 ## Protect the user
 
-- Secrets: a remote run uploads the files of both sides. For `.` and worktrees, this includes untracked files that Git does not ignore. Verdict leaves out common secret files, such as `.env` and private keys. A `!` pattern in `exclude` (`verdict.toml`) uploads such a file: add one only when the user confirms that it holds no secret. The report shows commands and `--env` values, so never put a secret there.
+- Secrets: a remote run uploads the files of both versions. For `.` and worktrees, this includes untracked files that Git does not ignore. Verdict leaves out common secret files, such as `.env` and private keys. A `!` pattern in `exclude` (`verdict.toml`) uploads such a file: add one only when the user confirms that it holds no secret. The report shows commands and `--env` values, so never put a secret there.
 - Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, and use it when they want a limit. The candidates share it evenly.
 - Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
 - Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`.
