@@ -25,8 +25,8 @@ verdict bench main . --rounds 10
 ## Agent Skills & MCP
 
 ```bash
-verdict skill install
-verdict mcp
+verdict skill install   # the agent skills
+verdict mcp install     # the MCP server, for Claude Code, Codex and Cursor
 ```
 
 ## License

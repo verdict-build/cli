@@ -71,11 +71,24 @@ pub fn parse_diff_target(cwd: &Path, repo_root: &Path, raw: &str) -> DiffTarget 
     if candidate.is_dir() && candidate.join(".git").exists() {
         let canon = fs::canonicalize(&candidate).unwrap_or(candidate);
         return DiffTarget::Worktree {
-            label: trimmed.to_string(),
+            label: worktree_label(trimmed, &canon),
             dir: canon,
         };
     }
     DiffTarget::GitRef(trimmed.to_string())
+}
+
+/// The name of a worktree in the run history. An absolute path is long and can hold the user
+/// name of the machine, so use the folder name and the commit.
+fn worktree_label(raw: &str, dir: &Path) -> String {
+    let name = match dir.file_name() {
+        Some(n) if Path::new(raw).is_absolute() => n.to_string_lossy(),
+        _ => return raw.to_string(),
+    };
+    match git_out(dir, &["rev-parse", "--short", "HEAD"], &[]) {
+        Ok(sha) if !sha.trim().is_empty() => format!("{name}@{}", sha.trim()),
+        _ => name.into_owned(),
+    }
 }
 
 /// Simple glob match supporting `*` wildcards (case-insensitive) against one path segment or relative path.
@@ -742,6 +755,7 @@ pub fn create_clean_bundle(
 mod tests {
     use super::{is_excluded_path, parse_mount_spec};
     use std::fs;
+    use std::path::Path;
 
     #[test]
     fn allow_patterns_upload_only_the_named_paths() {
@@ -756,6 +770,13 @@ mod tests {
         assert!(is_excluded_path("certs/server.pem", &pats));
         pats.push("!.git".into());
         assert!(is_excluded_path(".git/config", &pats));
+    }
+
+    #[test]
+    fn an_absolute_worktree_path_does_not_become_the_label() {
+        let dir = Path::new("/Users/someone/work/wt-base");
+        assert_eq!(super::worktree_label("/Users/someone/work/wt-base", dir), "wt-base");
+        assert_eq!(super::worktree_label("../wt-base", dir), "../wt-base");
     }
 
     #[test]

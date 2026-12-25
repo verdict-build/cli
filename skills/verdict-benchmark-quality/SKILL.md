@@ -31,7 +31,7 @@ Criteria 1 to 7 are required. A benchmark that fails one of them is weak. [refer
 | 3 | The project's code uses most of the time. | Run the command with one iteration of each case (the empty run). It must take less than 10% of a round. | Move compilation, installation and input generation to `build`. Never run a build tool or a transpiler in `bench`. If start-up cannot be small, state its share in the report. |
 | 4 | Every side and every round does the same work. | Look for unseeded randomness, the time, the network, and files that one round writes and the next round reads. | Fix seeds. Keep inputs in Git or generate them in `build`. Create caches (bytecode, JIT) in `build`. |
 | 5 | It checks its result. | Break one case on purpose. The `bench` command must exit non-zero. Many harnesses exit 0 when a case fails. | Check the result against a known value. Use run-time inputs that vary, so that the compiler cannot remove or precompute the work. |
-| 6 | A round takes 1 to 5 seconds. | Time three local rounds. | Change the iteration count. Runtimes with a large start (JVM, .NET harnesses) need longer rounds. `build` plus 20 rounds must fit in the plan's `max_run_duration_sec`. |
+| 6 | A round takes 1 to 5 seconds. | Time three local rounds, then one remote round (`--rounds 1`): local time does not predict remote time. | Change the iteration count. Runtimes with a large start (JVM, .NET harnesses) need longer rounds. `build` plus 20 rounds must fit in the plan's `max_run_duration_sec`. |
 | 7 | It runs from a clean checkout with no manual step. | Clone into a new folder and run only `build` and `bench`. | Put every step in the commands. See "Upload and both sides" below. |
 | 8 | The profile can name the project's functions. | Run with `--profile symbols` and look for the project's function names. | Do not strip native binaries. Turn on the runtime's perf map (language file). If the compiler inlines all work into `main`, call the measured function through a no-inline call in the bench program. Python 3.12 and later is named automatically. Other interpreted code with no JIT perf map cannot be named: tell the user. |
 | 9 | Threads match the cores. | Find how the runtime chooses its thread count. | Set it from a setting (language file), and use the same `cores` in Verdict. |
@@ -40,10 +40,12 @@ Criteria 1 to 7 are required. A benchmark that fails one of them is weak. [refer
 **Upload and both sides:**
 
 - Verdict does not upload files that look like secrets, even when Git tracks them: `.env`, `.env.*` (but not `.env.example`), keys, certificates and some tool configs such as `.npmrc` and `.yarnrc.yml` (the `exclude` setting has the list). If the project needs such a file and it holds no secrets, add a `!` pattern to `exclude` in `.verdict/verdict.toml`, for example `"!/.env"`. Ask the user first.
-- Each side runs its own copy of the benchmark. A new benchmark exists only in the candidate until it is merged: merge it first, or compare a worktree of the baseline that has a copy of it. Do not change the benchmark and the code in one comparison.
+- Each side runs its own copy of the benchmark. A new benchmark exists only in the candidate until it is merged: merge it first, or compare a worktree of the baseline that has a copy of it. Do not change the benchmark and the code in one comparison. When one benchmark cannot compile against both versions, select an adapter in `build` (see the `verdict-benchmark` skill).
 - Make sure that the benchmark loads the code built from this checkout, not a copy installed on the system.
 
 ## Reference files
+
+Print a file with `verdict skill print verdict-benchmark-quality references/<file>.md`, for example `references/go.md`.
 
 Read the file for the project's language before you assess, fix or create a benchmark: [Go](references/go.md), [Rust](references/rust.md), [C and C++](references/c-cpp.md), [JavaScript and TypeScript](references/javascript.md), [Python](references/python.md), [Java, Kotlin, Scala](references/java.md), [.NET](references/dotnet.md), [Ruby](references/ruby.md), [PHP](references/php.md), [Zig](references/zig.md). Each one has the harnesses with their fixed-work settings, the Verdict commands, an example, the pitfalls and the perf settings.
 
@@ -70,7 +72,7 @@ Change the benchmark code only after the user agrees.
 2. Follow the language file and the principles. Use the project's harness and style.
 3. Keep small inputs in Git. Generate large inputs in `build` with a fixed seed.
 4. Check the criteria again: run twice, time three rounds and one empty run, break one case on purpose.
-5. Write the config. Run `verdict bench <base> . --local --rounds 2`: both sides must pass.
+5. Write the config. Run `verdict bench <base> . --local --rounds 1`: both sides must pass.
 6. Tell the user what you changed, how to run it locally and what each case measures.
 
 ## Write the Verdict config

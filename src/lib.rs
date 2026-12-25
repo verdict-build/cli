@@ -2,9 +2,11 @@
 
 pub mod api;
 pub mod bundle;
+pub mod cases;
 pub mod config;
 pub mod local_run;
 pub mod mcp;
+pub mod mcp_install;
 pub mod skills;
 pub mod update;
 
@@ -17,12 +19,12 @@ pub const BILLING_PAGE_URL: &str = "https://verdict.build/dashboard/billing";
 pub const PAID_PLANS_CLOSED: &str = "Paid plans are not available yet.";
 
 /// Commands longer than this byte length are summarized in `--json` outputs unless
-/// `--full-commands` is passed, preventing multi-hundred-line `--build-file` scripts from
-/// overflowing agent tool output buffers.
-pub const INLINE_CMD_MAX_BYTES: usize = 1_000;
-const INLINE_CMD_PREVIEW_BYTES: usize = 600;
+/// `--full-commands` is passed. Every result repeats its commands, so a long script would
+/// fill the context of an agent.
+pub const INLINE_CMD_MAX_BYTES: usize = 300;
+const INLINE_CMD_PREVIEW_BYTES: usize = 120;
 
-/// Format `build_cmd` or `bench_cmd` for JSON output. Short commands (`<= 1000` bytes) or
+/// Format `build_cmd` or `bench_cmd` for JSON output. Short commands (`<= 300` bytes) or
 /// `--full-commands` are returned verbatim. Long commands return an explicit preview plus
 /// byte length and SHA-256 so callers can verify identity without blowing out context.
 pub fn format_command_field(
@@ -39,7 +41,7 @@ pub fn format_command_field(
         cut -= 1;
     }
     let preview = format!(
-        "{}\n... [truncated: showing {cut} of {total} bytes; pass `--full-commands` to include full script]",
+        "{}\n... [truncated: showing {cut} of {total} bytes; pass `--full-commands` for the full text]",
         &cmd[..cut]
     );
     (preview, Some((total, sha)))
@@ -136,94 +138,260 @@ pub fn profile_label(profile_level: &Value) -> Option<&'static str> {
     }
 }
 
-/// Filter structured Verdict raw logs by `=== <section> ===` headers (`--phase`, `--side`,
-/// `--round`) and/or `--tail <lines>`.
-pub fn filter_log_sections(
-    raw: &str,
-    phase: Option<&str>,
-    side: Option<&str>,
-    round: Option<u32>,
-    tail_lines: Option<usize>,
-) -> String {
-    let has_section_filter = phase.is_some() || side.is_some() || round.is_some();
-    let phase_norm = phase.map(|s| s.trim().to_ascii_lowercase());
-    let side_norm = side.map(|s| s.trim().to_ascii_lowercase());
+/// The `build` object of a run in JSON output: the time of each side and the cache state.
+/// `None` when the run has no build data.
+pub fn build_json(job: &Value) -> Option<Value> {
+    let hit = job["build_cache_hit"].as_bool();
+    if !job["build_base_ms"].is_number() && !job["build_head_ms"].is_number() && hit.is_none() {
+        return None;
+    }
+    let mut build = json!({
+        "base_ms": job["build_base_ms"],
+        "head_ms": job["build_head_ms"],
+        "cache_hit": hit,
+    });
+    if let Some(hit) = hit {
+        build["cache_note"] = json!(if hit {
+            "The run started with a saved cache of this repository."
+        } else {
+            "The run started without a saved cache. The baseline builds first and the candidate can use its cache, so do not compare `base_ms` with `head_ms`."
+        });
+    }
+    Some(build)
+}
 
-    let header_matches = |hdr_inner: &str| -> bool {
-        let low = hdr_inner.trim().to_ascii_lowercase();
-        if let Some(ref p) = phase_norm {
-            let ok = match p.as_str() {
-                "build" => low.starts_with("build"),
-                "bench" | "round" | "rounds" => low.starts_with("round "),
-                "profile" => low.starts_with("profile"),
-                "unpack" => low.starts_with("unpack"),
-                other => low.starts_with(other),
-            };
-            if !ok {
-                return false;
-            }
-        }
-        if let Some(n) = round {
-            let prefix_slash = format!("round {n}/");
-            let prefix_space = format!("round {n} ");
-            if !low.starts_with(&prefix_slash) && !low.starts_with(&prefix_space) {
-                return false;
-            }
-        }
-        if let Some(ref s) = side_norm {
-            let needle = match s.as_str() {
-                "base" | "baseline" => "(baseline)",
-                "head" | "cand" | "candidate" => "(candidate)",
+/// Selects lines of a run log by `=== <section> ===` header (`phase`, `side`, `round`), by
+/// text (`grep`) and by count from the end (`tail_lines`).
+#[derive(Clone, Debug, Default)]
+pub struct LogFilter {
+    pub phase: Option<String>,
+    pub side: Option<String>,
+    pub round: Option<u32>,
+    pub tail_lines: Option<usize>,
+    /// Plain text, case-sensitive. The header of each section with a match stays in the output.
+    pub grep: Option<String>,
+}
+
+impl LogFilter {
+    pub fn is_active(&self) -> bool {
+        self.phase.is_some()
+            || self.side.is_some()
+            || self.round.is_some()
+            || self.tail_lines.is_some()
+            || self.grep.is_some()
+    }
+
+    /// Reject a value that can match no section. An empty result would hide the mistake.
+    pub fn validate(&self) -> Result<(), String> {
+        self.phase.as_deref().map_or(Ok(()), validate_log_phase)?;
+        self.side.as_deref().map_or(Ok(()), validate_log_side)
+    }
+
+    fn header_matches(&self, inner: &str) -> bool {
+        let low = inner.trim().to_ascii_lowercase();
+        if let Some(p) = &self.phase {
+            let p = p.trim().to_ascii_lowercase();
+            let prefix = match p.as_str() {
+                "bench" | "round" | "rounds" => "round ",
                 other => other,
+            };
+            if !low.starts_with(prefix) {
+                return false;
+            }
+        }
+        if let Some(n) = self.round
+            && !low.starts_with(&format!("round {n}/"))
+            && !low.starts_with(&format!("round {n} "))
+        {
+            return false;
+        }
+        if let Some(s) = &self.side {
+            let needle = match s.trim().to_ascii_lowercase().as_str() {
+                "base" | "baseline" => "(baseline)",
+                _ => "(candidate)",
             };
             if !low.contains(needle) {
                 return false;
             }
         }
         true
-    };
+    }
 
-    let mut include_cur = !has_section_filter;
-    let mut kept: Vec<&str> = Vec::new();
-    let mut tail_ring: VecDeque<&str> = VecDeque::new();
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix("=== ")
-            .and_then(|s| s.strip_suffix(" ==="))
-        {
-            include_cur = if has_section_filter {
-                header_matches(inner)
-            } else {
-                true
-            };
-        }
-        if include_cur {
-            if let Some(n) = tail_lines {
-                if n > 0 {
-                    if tail_ring.len() == n {
-                        tail_ring.pop_front();
+    /// The selected lines. Each line ends with a line feed.
+    pub fn apply(&self, raw: &str) -> String {
+        let by_section = self.phase.is_some() || self.side.is_some() || self.round.is_some();
+        let mut include = !by_section;
+        let mut header: Option<&str> = None;
+        let mut kept: VecDeque<&str> = VecDeque::new();
+        let mut keep = |line| {
+            kept.push_back(line);
+            if self.tail_lines.is_some_and(|n| kept.len() > n) {
+                kept.pop_front();
+            }
+        };
+        for line in raw.lines() {
+            let section = cases::section_header(line);
+            if let Some(inner) = section {
+                include = !by_section || self.header_matches(inner);
+            }
+            if !include {
+                continue;
+            }
+            match &self.grep {
+                None => keep(line),
+                Some(text) if line.contains(text.as_str()) => {
+                    if let Some(h) = header.take() {
+                        keep(h);
                     }
-                    tail_ring.push_back(line);
+                    keep(line);
                 }
+                Some(_) if section.is_some() => header = Some(line),
+                Some(_) => {}
+            }
+        }
+        kept.into_iter().flat_map(|l| [l, "\n"]).collect()
+    }
+}
+
+/// The verdict that customers see. An interval that contains zero and is 2 points wide or less
+/// is a finding ("No difference"), not a lack of data ("Inconclusive").
+pub fn verdict_word(label: &str, ci_low_pct: f64, ci_high_pct: f64) -> &str {
+    if label == "Inconclusive"
+        && ci_low_pct <= 0.0
+        && ci_high_pct >= 0.0
+        && ci_high_pct - ci_low_pct <= 2.0
+    {
+        "No difference"
+    } else {
+        label
+    }
+}
+
+/// A percentage has no meaning when the baseline is zero. Set `delta_pct` to null and
+/// `change` to `new` there, and `change` to `gone` when the candidate is zero.
+fn mark_zero_sides(entries: &Value) -> Value {
+    let Some(list) = entries.as_array() else {
+        return entries.clone();
+    };
+    let mark = |entry: &Value| {
+        let mut e = entry.clone();
+        let is_zero = |key: &str| entry[key].as_f64() == Some(0.0);
+        match (is_zero("base_ms"), is_zero("head_ms")) {
+            (true, false) => {
+                e["delta_pct"] = Value::Null;
+                e["change"] = json!("new");
+            }
+            (false, true) => e["change"] = json!("gone"),
+            _ => {}
+        }
+        e
+    };
+    Value::Array(list.iter().map(mark).collect())
+}
+
+/// The change text of a profile row for the terminal.
+pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String {
+    if base_ms == 0.0 && head_ms > 0.0 {
+        "new".into()
+    } else if head_ms == 0.0 && base_ms > 0.0 {
+        "gone".into()
+    } else {
+        format!("{delta_pct:+.1}%")
+    }
+}
+
+/// `2026-12-24T21:31:00Z` for a Unix time in seconds.
+pub fn iso_utc(unix_sec: i64) -> String {
+    let z = unix_sec.div_euclid(86_400) + 719_468;
+    let secs = unix_sec.rem_euclid(86_400);
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
+/// The filter part of a `GET /v1/jobs` query (`&repo=...&status=...`).
+pub fn runs_filter_query(repo: Option<&str>, status: Option<&str>) -> Result<String, String> {
+    const STATUSES: &[&str] = &["queued", "running", "succeeded", "failed", "cancelled"];
+    let mut out = String::new();
+    if let Some(repo) = repo {
+        out.push_str("&repo=");
+        for b in repo.bytes() {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                out.push(b as char);
             } else {
-                kept.push(line);
+                out.push_str(&format!("%{b:02X}"));
             }
         }
     }
+    if let Some(status) = status {
+        if !STATUSES.contains(&status) {
+            return Err(format!(
+                "Invalid `status` value `{status}`. Use one of: {}.",
+                STATUSES.join(", ")
+            ));
+        }
+        out.push_str(&format!("&status={status}"));
+    }
+    Ok(out)
+}
 
-    let lines: Vec<&str> = if tail_lines.is_some() {
-        tail_ring.into_iter().collect()
+/// Say "run" and give the ID when the server does not know a run.
+pub fn run_error(run_id: &str, err: String) -> String {
+    if err.to_ascii_lowercase().contains("job not found") {
+        format!("No run found with ID `{run_id}`.")
     } else {
-        kept
-    };
-    if lines.is_empty() {
-        String::new()
-    } else {
-        let mut out = lines.join("\n");
-        out.push('\n');
-        out
+        err
+    }
+}
+
+/// Put `KEY=VALUE` settings in front of a command, so that both sides get the same values and
+/// the report shows them.
+pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {
+    let mut out = String::new();
+    for raw in vars {
+        let (key, value) = raw.split_once('=').ok_or_else(|| {
+            format!("Invalid `--env {raw}`: expected `KEY=VALUE`.")
+        })?;
+        let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!(
+                "Invalid `--env` name `{key}`: use letters, digits and `_`, and do not start with a digit."
+            ));
+        }
+        out.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
+    }
+    out.push_str(cmd);
+    Ok(out)
+}
+
+/// The results of each case, from the full log of the run (`verdict results --cases`).
+pub fn fetch_cases(api: &api::ApiClient, run_id: &str) -> Result<Vec<Value>, String> {
+    let resp = api
+        .get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream"))
+        .map_err(|e| format!("Case results need the run log: {}", run_error(run_id, e)))?;
+    let mut reader = std::io::BufReader::new(resp.into_reader());
+    let mut collector = cases::CaseCollector::default();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
+            .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+        if n == 0 {
+            return Ok(collector.finish());
+        }
+        collector.push_line(&String::from_utf8_lossy(&line));
     }
 }
 
@@ -245,6 +413,8 @@ pub fn format_profiling_json(
     if categories.is_null() && symbols.is_null() {
         return Value::Null;
     }
+    let categories = &mark_zero_sides(categories);
+    let symbols = &mark_zero_sides(symbols);
     let Some(arr) = symbols.as_array() else {
         return json!({
             "runtime": categories,
@@ -446,18 +616,94 @@ BenchA 8 ns/op
 === round 2/2 (baseline) ===
 BenchA 11 ns/op
 ";
-        let b_base = filter_log_sections(log, Some("build"), Some("baseline"), None, None);
+        let filter = |phase: Option<&str>, side: Option<&str>, round, tail_lines, grep: Option<&str>| {
+            LogFilter {
+                phase: phase.map(Into::into),
+                side: side.map(Into::into),
+                round,
+                tail_lines,
+                grep: grep.map(Into::into),
+            }
+            .apply(log)
+        };
+        let b_base = filter(Some("build"), Some("baseline"), None, None, None);
         assert!(b_base.contains("go version go1.27"));
         assert!(!b_base.contains("built head"));
         assert!(!b_base.contains("BenchA"));
 
-        let r1 = filter_log_sections(log, Some("bench"), None, Some(1), None);
+        let r1 = filter(Some("bench"), None, Some(1), None, None);
         assert!(r1.contains("BenchA 10 ns/op"));
         assert!(r1.contains("BenchA 8 ns/op"));
         assert!(!r1.contains("BenchA 11 ns/op"));
 
-        let tail = filter_log_sections(log, None, None, None, Some(2));
+        let tail = filter(None, None, None, Some(2), None);
         assert_eq!(tail, "=== round 2/2 (baseline) ===\nBenchA 11 ns/op\n");
+        assert_eq!(filter(None, None, None, Some(0), None), "");
+
+        // `grep` keeps the header of each section with a match, and only those.
+        assert_eq!(
+            filter(None, None, None, None, Some("BenchB")),
+            "=== round 1/2 (baseline) ===\nBenchB 20 ns/op\n"
+        );
+        let bad = LogFilter { phase: Some("bnech".into()), ..Default::default() };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn build_json_explains_the_cache_state() {
+        assert!(build_json(&json!({"build_cache_hit": null})).is_none());
+        let cold = build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false})).unwrap();
+        assert!(cold["cache_note"].as_str().unwrap().contains("without a saved cache"));
+        let warm = build_json(&json!({"build_cache_hit": true})).unwrap();
+        assert!(warm["cache_note"].as_str().unwrap().contains("with a saved cache"));
+        assert!(build_json(&json!({"build_base_ms": 5})).unwrap().get("cache_note").is_none());
+    }
+
+    #[test]
+    fn zero_sides_have_no_percentage_and_tight_intervals_say_no_difference() {
+        let cats = json!([
+            {"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0},
+            {"category": "kernel_io", "base_ms": 1.31, "head_ms": 0.0, "delta_pct": -100.0},
+            {"category": "user_compute", "base_ms": 2.0, "head_ms": 1.0, "delta_pct": -50.0}
+        ]);
+        let out = format_profiling_json(&cats, &Value::Null, None, false);
+        assert!(out["runtime"][0]["delta_pct"].is_null());
+        assert_eq!(out["runtime"][0]["change"], "new");
+        assert_eq!(out["runtime"][1]["change"], "gone");
+        assert!(out["runtime"][2].get("change").is_none());
+
+        assert_eq!(verdict_word("Inconclusive", -1.0, 0.7), "No difference");
+        assert_eq!(verdict_word("Inconclusive", -4.0, 0.7), "Inconclusive");
+        assert_eq!(verdict_word("Faster", -1.0, -0.7), "Faster");
+    }
+
+    #[test]
+    fn env_settings_are_quoted_and_checked() {
+        let vars = vec!["COUNT=20".to_string(), "MSG=it's $HOME".to_string()];
+        assert_eq!(
+            with_env(&vars, "./bench").unwrap(),
+            "export COUNT='20'\nexport MSG='it'\\''s $HOME'\n./bench"
+        );
+        assert_eq!(with_env(&[], "./bench").unwrap(), "./bench");
+        for bad in ["COUNT", "1A=2", "A;rm=1", "=x"] {
+            assert!(with_env(&[bad.to_string()], "x").is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn iso_time_is_correct() {
+        assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_utc(951_827_696), "2000-02-29T12:34:56Z");
+    }
+
+    /// Claude Code replaces `$0` to `$9` in the text of a skill with the words of the user.
+    #[test]
+    fn skill_text_has_no_token_that_a_client_replaces() {
+        for skill in mcp::SKILLS {
+            let md = skill.md().as_bytes();
+            assert!(!md.windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit()), "{}", skill.name);
+            assert!(!skill.md().contains("$ARGUMENTS"), "{}", skill.name);
+        }
     }
 
     #[test]

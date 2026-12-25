@@ -10,7 +10,7 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     CustomRequest, CustomResult, ErrorCode, GetSkillRequestParams, GetSkillResult, Implementation,
     JsonObject, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
-    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ProgressNotificationParam, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
     ServerConfig, SkillFrontmatter, SkillResource, SkillResources, Tool, ToolAnnotations,
 };
@@ -120,6 +120,7 @@ fn skill_by_uri(uri: &str) -> Option<&'static Skill> {
 }
 
 const SKILL_TTL_MS: u64 = 300_000;
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap against memory/echo abuse
 
 const SERVER_INSTRUCTIONS: &str = "Use `skill://verdict-benchmark/SKILL.md` for the bare-metal A/B benchmarking workflow, and `skill://verdict-benchmark-quality/SKILL.md` to check, fix or create the benchmark before a run. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Billing is read-only for agents: when the credits are used, give the human the billing page link https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). All billing changes happen in the browser.";
@@ -231,8 +232,12 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     } else {
         Value::Null
     };
-    let verdict_field = if has_ci {
-        v["verdict_label"].clone()
+    let verdict_field = if has_ci && v["verdict_label"].is_string() {
+        json!(crate::verdict_word(
+            v["verdict_label"].as_str().unwrap_or_default(),
+            v["ci99_low_pct"].as_f64().unwrap_or(f64::MIN),
+            v["ci99_high_pct"].as_f64().unwrap_or(f64::MAX),
+        ))
     } else {
         Value::Null
     };
@@ -245,6 +250,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
+        "created_at_iso": r["created_at"].as_i64().map(crate::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -276,6 +282,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             .as_array()
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["slug"].as_str().map(|s| format!("https://verdict.build/r/{s}")),
+        "report_access": "private",
         "sha256_seal": r["sha256_seal"],
     });
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -382,6 +389,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "rounds": job["rounds"],
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
+        "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);
@@ -394,6 +402,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
     }
     if let Some(cpu) = job["worker_cpu_model"].as_str().filter(|s| !s.is_empty()) {
         obj["cpu"] = Value::String(cpu.to_string());
+        obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
     if !matches!(status, "succeeded" | "failed" | "cancelled")
         && !job["progress"].is_null()
@@ -402,6 +411,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
     }
     if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
         obj["report_url"] = Value::String(format!("https://verdict.build/r/{slug}"));
+        obj["report_access"] = json!("private");
     }
     obj
 }
@@ -451,10 +461,93 @@ fn sanitize_balance(bal: &Value) -> Value {
     obj
 }
 
+/// Replace each `*_microusd` amount with a `*_usd` amount, so that every tool uses dollars.
+fn amounts_in_usd(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = JsonObject::new();
+            for (key, v) in map {
+                match (key.contains("_microusd"), v.as_i64()) {
+                    (true, Some(n)) => {
+                        out.insert(key.replace("_microusd", "_usd"), json!(microusd_to_usd(n)));
+                    }
+                    _ => {
+                        out.insert(key, amounts_in_usd(v));
+                    }
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(list) => Value::Array(list.into_iter().map(amounts_in_usd).collect()),
+        other => other,
+    }
+}
+
+/// Change CLI words in a message to MCP words: `--build-file` becomes `build_file`.
+fn mcp_words(msg: &str) -> String {
+    let msg = msg.replace("Run `verdict init` or pass", "Pass");
+    let mut out = String::with_capacity(msg.len());
+    let mut rest = msg.as_str();
+    while let Some(at) = rest.find("`--") {
+        out.push_str(&rest[..=at]);
+        let flag = &rest[at + 3..];
+        let end = flag
+            .find(|c: char| !(c.is_ascii_lowercase() || c == '-'))
+            .unwrap_or(flag.len());
+        out.push_str(&match &flag[..end] {
+            "mount" => "mounts".to_string(),
+            name => name.replace('-', "_"),
+        });
+        rest = &flag[end..];
+        // `--rounds 10` becomes `rounds: 10`.
+        if end > 0 && rest.starts_with(' ') {
+            out.push(':');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Check the arguments of a call against the schema of the tool: an unknown name or a wrong
+/// type is an error, because a dropped argument gives a wrong result with no sign of it.
+fn check_arguments(tool: &str, args: &Value) -> Result<(), String> {
+    let Some(def) = tool_definitions().into_iter().find(|t| t.name == tool) else {
+        return Ok(());
+    };
+    let no_props = JsonObject::new();
+    let props = def.input_schema["properties"].as_object().unwrap_or(&no_props);
+    for (key, value) in args.as_object().into_iter().flatten() {
+        let Some(prop) = props.get(key) else {
+            let allowed: Vec<&str> = props.keys().map(String::as_str).collect();
+            let allowed = if allowed.is_empty() {
+                "This tool takes no arguments.".to_string()
+            } else {
+                format!("Allowed arguments: {}.", allowed.join(", "))
+            };
+            return Err(format!(
+                "Unknown argument `{}` for `{tool}`. {allowed}",
+                truncate_echo(key, 60)
+            ));
+        };
+        let (ok, want) = match prop["type"].as_str() {
+            Some("string") => (value.is_string(), "a string"),
+            Some("boolean") => (value.is_boolean(), "a boolean"),
+            Some("array") => (value.is_array(), "an array"),
+            // The tools check the numbers, because each one has its own range.
+            _ => (true, ""),
+        };
+        if !ok {
+            return Err(format!("`{key}` must be {want}."));
+        }
+    }
+    Ok(())
+}
+
+/// A successful result, as one JSON text item. Every client gives the text to the model. A
+/// second copy in `structuredContent` would double the size of each result.
 fn tool_ok(payload: Value) -> CallToolResult {
     let text = serde_json::to_string(&payload).unwrap();
     let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(payload);
     // Keep the old wire shape: a successful result has no `isError` field.
     result.is_error = None;
     result
@@ -601,7 +694,10 @@ async fn run_tool(
     request: RequestContext<RoleServer>,
 ) -> Result<CallToolResponse, McpError> {
     let key = request.id.to_string();
-    let task = {
+    // Some clients send null for an optional argument that is not set.
+    let args: JsonObject = args.into_iter().filter(|(_, v)| !v.is_null()).collect();
+    let tool = name.clone();
+    let mut task = {
         let children = Arc::clone(&children);
         let key = key.clone();
         tokio::task::spawn_blocking(move || {
@@ -609,19 +705,32 @@ async fn run_tool(
             dispatch_tool(&api, &name, &Value::Object(args), &key, Some(&children))
         })
     };
-    let outcome = tokio::select! {
-        joined = task => joined
-            .map_err(|_| McpError::internal_error("The tool stopped unexpectedly.", None))?,
-        () = request.ct.cancelled() => {
-            if let Some(pid) = children.lock().unwrap().remove(&key) {
-                terminate_pid(pid);
+    let started = std::time::Instant::now();
+    let progress_token = request.meta.get_progress_token();
+    let outcome = loop {
+        tokio::select! {
+            joined = &mut task => break joined
+                .map_err(|_| McpError::internal_error("The tool stopped unexpectedly.", None))?,
+            () = request.ct.cancelled() => {
+                if let Some(pid) = children.lock().unwrap().remove(&key) {
+                    terminate_pid(pid);
+                }
+                return Err(McpError::internal_error("The request was cancelled.", None));
             }
-            return Err(McpError::internal_error("The request was cancelled.", None));
+            // A client that asks for progress can keep a long call open.
+            () = tokio::time::sleep(PROGRESS_INTERVAL), if progress_token.is_some() => {
+                if let Some(token) = progress_token.clone() {
+                    let secs = started.elapsed().as_secs();
+                    let note = ProgressNotificationParam::new(token, secs as f64)
+                        .with_message(format!("{tool} is still running ({secs} s)"));
+                    let _ = request.peer.notify_progress(note).await;
+                }
+            }
         }
     };
     match outcome {
         Ok(val) => Ok(tool_ok(val).into()),
-        Err(ToolDispatchErr::ToolError(msg)) => Ok(tool_err(msg).into()),
+        Err(ToolDispatchErr::ToolError(msg)) => Ok(tool_err(mcp_words(&msg)).into()),
         Err(ToolDispatchErr::UnknownTool(name)) => Err(unknown_tool(&name)),
     }
 }
@@ -799,9 +908,11 @@ fn tool_def(
     hints: Hints,
     input_schema: Value,
 ) -> Tool {
-    let Value::Object(schema) = input_schema else {
+    let Value::Object(mut schema) = input_schema else {
         unreachable!("a tool input schema is a JSON object")
     };
+    // `check_arguments` refuses unknown names in every tool.
+    schema.insert("additionalProperties".into(), json!(false));
     let [read_only, destructive, idempotent, open_world] = hints;
     Tool::new(name, description, Arc::new(schema))
         .with_title(title)
@@ -852,11 +963,18 @@ fn tool_definitions() -> Vec<Tool> {
                         "items": {"type": "string"},
                         "description": "Optional external local paths to mount identically into both baseline & candidate trees (`<local-path>:<subdir>`, e.g. `../kvbench:_kvbench`)."
                     },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "Optional environment variables for the build and the benchmark of each side, e.g. `{\"COUNT\": \"20\"}`. The report shows the values: do not pass secrets."
+                    },
+                    "repo": {"type": "string", "description": "Optional repository name for the run history (default: the folder name). Use a name of your own to find your runs with `verdict_runs(repo=...)`."},
+                    "full_commands": {"type": "boolean", "default": false, "description": "When true (with `wait: true`), return the full build and benchmark commands even when > 300 bytes."},
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
-                    "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings)."},
+                    "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings). Always blocks until both sides finish, also with `wait: false`: use `rounds: 1`."},
                     "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
                     "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
@@ -864,9 +982,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "all_symbols": {"type": "boolean", "default": false, "description": "When true (with `wait: true`), return every profiled symbol instead of the default high-signal subset."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
-                    "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` and read `verdict_results` once finished. Set `wait: true` to block until completion."}
+                    "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` every 10 to 15 seconds and read `verdict_results` once finished. Set `wait: true` to block until completion: many clients stop a call after 60 seconds, and most 10-round runs take longer."}
                 },
-                "additionalProperties": false,
                 "required": ["repo_path", "base", "candidates"]
             }),
         ),
@@ -879,7 +996,9 @@ fn tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of recent runs to return per page (default 20, max 500)."},
-                    "cursor": {"type": "integer", "minimum": 1, "description": "Optional `next_cursor` from a previous `verdict_runs` response to load older runs."}
+                    "cursor": {"type": "integer", "minimum": 1, "description": "Optional `next_cursor` from a previous `verdict_runs` response to load older runs."},
+                    "repo": {"type": "string", "description": "Return only runs of this repository name."},
+                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only runs with this status."}
                 }
             }),
         ),
@@ -893,7 +1012,8 @@ fn tool_definitions() -> Vec<Tool> {
                 "properties": {
                     "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "When true, return every profiled symbol instead of the default high-signal subset (top 20 by |delta|, top 15 shared, top 10 hottest, top 10 kernel [k])."},
-                    "full_commands": {"type": "boolean", "default": false, "description": "When true, include full `build_cmd` and `bench_cmd` scripts even when > 1000 bytes."}
+                    "full_commands": {"type": "boolean", "default": false, "description": "When true, include full `build_cmd` and `bench_cmd` scripts even when > 300 bytes."},
+                    "cases": {"type": "boolean", "default": false, "description": "When true, add `cases`: the paired comparison of each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Use it for a suite with several cases, where the main result can hide opposite changes."}
                 },
                 "required": ["run_id"]
             }),
@@ -908,7 +1028,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Fetch raw build and benchmark logs (up to 2 GiB per run, stored incrementally in Cloudflare R2) or phase events. Returns the full log when it fits in `max_bytes`; otherwise returns an explicit byte range with `truncated: true`, `total_bytes`, `next_offset`, and exact instructions to fetch remaining chunks (or run `verdict logs <run_id>` for unpaginated streaming).",
+            "Fetch raw build and benchmark logs (up to 2 GiB per run) or phase events. Select lines with `phase`, `side`, `round`, `grep` and `tail_lines`. Returns the full text when it fits in `max_bytes`; otherwise returns a byte range with `truncated: true`, `total_bytes`, `next_offset`, and the exact call for the next part. With a filter, the byte values count the selected text. For the numbers of each benchmark case, use `verdict_results(cases=true)`.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -917,7 +1037,13 @@ fn tool_definitions() -> Vec<Tool> {
                     "offset": {"type": "integer", "minimum": 0, "description": "Byte offset to start reading from (default 0). Pass `next_offset` from a previous response to read the next chunk."},
                     "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Maximum log bytes to return in this chunk (default 65536, max 2097152)."},
                     "tail_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Optional: read the last N bytes of the log instead of reading forward from `offset`."},
-                    "after": {"type": "integer", "minimum": 0, "description": "Optional event ID cursor when reading phase events instead of raw logs."}
+                    "phase": {"type": "string", "enum": ["build", "bench", "profile", "unpack"], "description": "Return only this phase."},
+                    "side": {"type": "string", "enum": ["baseline", "candidate"], "description": "Return only this side."},
+                    "round": {"type": "integer", "minimum": 1, "description": "Return only this round."},
+                    "grep": {"type": "string", "description": "Return only lines that contain this text (case-sensitive, not a regular expression), with the header of their section."},
+                    "tail_lines": {"type": "integer", "minimum": 1, "description": "Return only the last N selected lines."},
+                    "events": {"type": "boolean", "default": false, "description": "Return the phase events instead of the raw log."},
+                    "after": {"type": "integer", "minimum": 0, "description": "Event ID cursor from `next_after`. Selects the phase events."}
                 },
                 "required": ["run_id"]
             }),
@@ -940,8 +1066,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_id": {"type": "string", "description": "Completed run identifier."},
                     "include": {
                         "type": "string",
-                        "enum": ["none", "runtime", "runtime,symbols"],
-                        "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, or `runtime,symbols`."
+                        "enum": ["none", "runtime", "symbols", "runtime,symbols"],
+                        "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, `symbols`, or `runtime,symbols`. `symbols` includes `runtime`."
                     },
                     "label": {"type": "string", "description": "Optional label for this share link."},
                     "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the public share page and card."}
@@ -999,6 +1125,75 @@ fn tool_definitions() -> Vec<Tool> {
     ]
 }
 
+/// Merge consecutive events with the same phase and message. `repeated` counts them and
+/// `last_id` is the ID of the last one. Live output is not merged: each line is data.
+fn collapse_repeated_events(events: &mut Vec<Value>) {
+    let mut out: Vec<Value> = Vec::with_capacity(events.len());
+    for ev in events.drain(..) {
+        if let Some(prev) = out.last_mut()
+            && ev["phase"] != "output"
+            && prev["phase"] == ev["phase"]
+            && prev["message"] == ev["message"]
+        {
+            prev["repeated"] = json!(prev["repeated"].as_u64().unwrap_or(1) + 1);
+            prev["last_id"] = ev["id"].clone();
+        } else {
+            out.push(ev);
+        }
+    }
+    *events = out;
+}
+
+/// One page of the selected log lines, in the shape of `GET /v1/jobs/:id/raw-logs`. The byte
+/// values count the selected text.
+fn filtered_log_page(
+    api: &ApiClient,
+    id: &str,
+    filter: &crate::LogFilter,
+    offset: u64,
+    max_bytes: u64,
+    tail_bytes: Option<u64>,
+) -> Result<Value, String> {
+    let resp = api.get_stream(&format!("/v1/jobs/{id}/raw-logs/stream"))?;
+    let limit_reached = resp.header("x-verdict-log-limit-reached") == Some("true");
+    let mut raw = Vec::new();
+    io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
+        .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+    let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
+    let mut page = text_page(&text, offset, max_bytes, tail_bytes);
+    page["log_limit_reached"] = json!(limit_reached);
+    Ok(page)
+}
+
+/// A byte range of `text` that starts and ends between characters.
+fn text_page(text: &str, offset: u64, max_bytes: u64, tail_bytes: Option<u64>) -> Value {
+    let total = text.len();
+    let to_len = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+    let (from, to) = match tail_bytes {
+        Some(n) => (total.saturating_sub(to_len(n)), total),
+        None => {
+            let from = to_len(offset).min(total);
+            (from, from.saturating_add(to_len(max_bytes)).min(total))
+        }
+    };
+    let up = |mut i: usize| {
+        while !text.is_char_boundary(i) {
+            i += 1;
+        }
+        i
+    };
+    let (from, to) = (up(from), up(to));
+    let has_more = to < total;
+    json!({
+        "raw_log": &text[from..to],
+        "offset": from,
+        "returned_bytes": to - from,
+        "total_bytes": total,
+        "has_more": has_more,
+        "next_offset": if has_more { Some(to) } else { None },
+    })
+}
+
 enum ToolDispatchErr {
     UnknownTool(String),
     ToolError(String),
@@ -1027,38 +1222,9 @@ fn dispatch_tool(
             .map_err(ToolDispatchErr::ToolError)
     };
 
+    check_arguments(name, args).map_err(ToolDispatchErr::ToolError)?;
     match name {
         "verdict_bench" => {
-            // Strict key validation so misspelled caps (`maxusd`) or unsupported params NEVER drop silently!
-            const ALLOWED_BENCH_KEYS: &[&str] = &[
-                "repo_path",
-                "base",
-                "candidates",
-                "build",
-                "bench",
-                "rounds",
-                "cores",
-                "max_usd",
-                "profile",
-                "local",
-                "no_logs",
-                "log_retention",
-                "timeout",
-                "fail_on_regression",
-                "share",
-                "build_cache",
-                "wait",
-            ];
-            if let Some(obj) = args.as_object() {
-                for k in obj.keys() {
-                    if !ALLOWED_BENCH_KEYS.contains(&k.as_str()) {
-                        return Err(ToolDispatchErr::ToolError(format!(
-                            "Unknown argument `{k}` for `verdict_bench`. Allowed arguments: {}.",
-                            ALLOWED_BENCH_KEYS.join(", ")
-                        )));
-                    }
-                }
-            }
             let repo_path = args
                 .get("repo_path")
                 .and_then(Value::as_str)
@@ -1143,6 +1309,31 @@ fn dispatch_tool(
                     };
                     cmd.arg("--mount").arg(m);
                 }
+            }
+            if let Some(v) = args.get("env") {
+                let Some(vars) = v.as_object() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`env` must be an object of string values.".into(),
+                    ));
+                };
+                for (key, value) in vars {
+                    let value = match value {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => {
+                            return Err(ToolDispatchErr::ToolError(format!(
+                                "`env.{key}` must be a string."
+                            )));
+                        }
+                    };
+                    cmd.arg("--env").arg(format!("{key}={value}"));
+                }
+            }
+            if let Some(r) = args.get("repo").and_then(Value::as_str) {
+                cmd.arg("--repo").arg(r);
+            }
+            if args.get("full_commands").and_then(Value::as_bool) == Some(true) {
+                cmd.arg("--full-commands");
             }
             if let Some(v) = args.get("rounds") {
                 let Some(r) = v.as_u64().filter(|&n| (1..=500).contains(&n)) else {
@@ -1300,8 +1491,11 @@ fn dispatch_tool(
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() {
-                let err_msg = serde_json::from_str::<Value>(stderr.trim())
-                    .ok()
+                let err_json = serde_json::from_str::<Value>(stderr.trim()).ok();
+                let is_regression = err_json
+                    .as_ref()
+                    .is_some_and(|v| v["error_code"] == "regression");
+                let err_msg = err_json
                     .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
                     .unwrap_or_else(|| {
                         let d = if !stderr.trim().is_empty() {
@@ -1316,7 +1510,15 @@ fn dispatch_tool(
                 // run_ids, costs, or succeeded candidates when one candidate fails!
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
                     if let Some(obj) = parsed.as_object_mut() {
-                        obj.insert("error".into(), Value::String(err_msg));
+                        obj.insert("error".into(), Value::String(mcp_words(&err_msg)));
+                    }
+                    // One good candidate makes the call useful: each row has its own `status`.
+                    // A regression stays an error, because the caller asked for that.
+                    let one_succeeded = parsed["results"]
+                        .as_array()
+                        .is_some_and(|rows| rows.iter().any(|r| r["status"] == "succeeded"));
+                    if one_succeeded && !is_regression {
+                        return Ok(parsed);
                     }
                     return Err(ToolDispatchErr::ToolError(
                         serde_json::to_string_pretty(&parsed).unwrap_or_default(),
@@ -1331,7 +1533,7 @@ fn dispatch_tool(
                 obj.insert(
                     "next".into(),
                     Value::String(
-                        "Run submitted asynchronously (wait=false). Poll `verdict_status` and read `verdict_results` once completed."
+                        "Run submitted asynchronously (wait=false). Poll `verdict_status` every 10 to 15 seconds and read `verdict_results` once completed."
                             .into(),
                     ),
                 );
@@ -1362,9 +1564,13 @@ fn dispatch_tool(
                         })?,
                 ),
             };
+            let repo = args.get("repo").and_then(Value::as_str);
+            let status = args.get("status").and_then(Value::as_str);
+            let filters =
+                crate::runs_filter_query(repo, status).map_err(ToolDispatchErr::ToolError)?;
             let path = match cursor {
-                Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}"),
-                None => format!("/v1/jobs?limit={limit}"),
+                Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}{filters}"),
+                None => format!("/v1/jobs?limit={limit}{filters}"),
             };
             let raw: Value = api
                 .get_json(&path)
@@ -1383,8 +1589,14 @@ fn dispatch_tool(
                 "next_cursor": next_cursor,
             });
             if has_more && let Some(c) = next_cursor {
+                let mut call = format!("limit={limit}, cursor={c}");
+                for (key, value) in [("repo", repo), ("status", status)] {
+                    if let Some(v) = value {
+                        call.push_str(&format!(", {key}=\"{v}\""));
+                    }
+                }
                 out["how_to_read_more"] = Value::String(format!(
-                    "Showing {} of {total} runs. Call `verdict_runs(limit={limit}, cursor={c})` to load older runs.",
+                    "Showing {} of {total} runs. Call `verdict_runs({call})` to load older runs.",
                     out["runs"].as_array().map_or(0, Vec::len)
                 ));
             }
@@ -1425,20 +1637,14 @@ fn dispatch_tool(
                         {
                             obj.insert("commit".into(), Value::String(sha.to_string()));
                         }
-                        if job["build_base_ms"].is_number()
-                            || job["build_head_ms"].is_number()
-                            || job["build_cache_hit"].is_boolean()
-                        {
-                            clean["build"] = json!({
-                                "base_ms": job["build_base_ms"],
-                                "head_ms": job["build_head_ms"],
-                                "cache_hit": job["build_cache_hit"],
-                            });
+                        if let Some(build) = crate::build_json(&job) {
+                            clean["build"] = build;
                         }
                         clean["logs_truncated"] =
                             json!(job["logs_truncated"].as_bool().unwrap_or(false));
                         if let Some(c_at) = job["created_at"].as_i64() {
                             clean["created_at"] = json!(c_at);
+                            clean["created_at_iso"] = json!(crate::iso_utc(c_at));
                         }
                         if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
                             clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
@@ -1451,6 +1657,21 @@ fn dispatch_tool(
                                 comp.insert("verdict".into(), Value::Null);
                             }
                         }
+                    }
+                    // The hint of a shortened command must name the MCP argument.
+                    for field in ["bench_cmd", "build_cmd"] {
+                        if clean[format!("{field}_truncated")] == json!(true)
+                            && let Some(cmd) = clean[field].as_str()
+                        {
+                            clean[field] = json!(cmd.replace(
+                                "pass `--full-commands` for",
+                                "pass `full_commands: true` for"
+                            ));
+                        }
+                    }
+                    if args.get("cases").and_then(Value::as_bool) == Some(true) {
+                        clean["cases"] =
+                            json!(crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?);
                     }
                     Ok(clean)
                 }
@@ -1479,7 +1700,7 @@ fn dispatch_tool(
                         };
                         Err(ToolDispatchErr::ToolError(msg))
                     }
-                    Err(e) => Err(ToolDispatchErr::ToolError(e)),
+                    Err(e) => Err(ToolDispatchErr::ToolError(crate::run_error(&id, e))),
                 },
             }
         }
@@ -1491,21 +1712,13 @@ fn dispatch_tool(
         }
         "verdict_plans" => api
             .get_json("/v1/plans")
+            .map(amounts_in_usd)
             .map_err(ToolDispatchErr::ToolError),
         "verdict_subscription" => api
             .get_json("/v1/billing/subscription")
+            .map(amounts_in_usd)
             .map_err(ToolDispatchErr::ToolError),
         "verdict_checkout" => {
-            if args
-                .get("mode")
-                .and_then(Value::as_str)
-                .is_some_and(|m| m.trim() != "subscription")
-            {
-                return Err(ToolDispatchErr::ToolError(
-                    "This tool creates subscription links only. Give `plan` as `pro` or `max`."
-                        .into(),
-                ));
-            }
             let plan = match args.get("plan").and_then(Value::as_str) {
                 Some(p @ ("pro" | "max")) => p,
                 _ => {
@@ -1532,17 +1745,10 @@ fn dispatch_tool(
             let id = run_id_arg()?;
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{id}"))
-                .map_err(ToolDispatchErr::ToolError)?;
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             let mut summary = sanitize_job_summary(&job);
-            if job["build_base_ms"].is_number()
-                || job["build_head_ms"].is_number()
-                || job["build_cache_hit"].is_boolean()
-            {
-                summary["build"] = json!({
-                    "base_ms": job["build_base_ms"],
-                    "head_ms": job["build_head_ms"],
-                    "cache_hit": job["build_cache_hit"],
-                });
+            if let Some(build) = crate::build_json(&job) {
+                summary["build"] = build;
             }
             summary["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
             if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty())
@@ -1608,12 +1814,52 @@ fn dispatch_tool(
             }
             let cancelled: Value = api
                 .post_json(&format!("/v1/jobs/{id}/cancel"), &json!({}))
-                .map_err(ToolDispatchErr::ToolError)?;
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             Ok(sanitize_job_summary(&cancelled))
         }
         "verdict_logs" => {
             let id = run_id_arg()?;
-            let after_arg = args.get("after").and_then(Value::as_i64);
+            let positive_int = |key: &str| -> Result<Option<u64>, ToolDispatchErr> {
+                args.get(key)
+                    .map(|v| {
+                        v.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
+                            ToolDispatchErr::ToolError(format!("`{key}` must be a positive integer."))
+                        })
+                    })
+                    .transpose()
+            };
+            let after = match args.get("after") {
+                None => None,
+                Some(v) => Some(v.as_u64().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`after` must be a non-negative integer.".into())
+                })?),
+            };
+            let text_arg = |key: &str| args.get(key).and_then(Value::as_str).map(String::from);
+            let filter = crate::LogFilter {
+                phase: text_arg("phase"),
+                side: text_arg("side"),
+                round: positive_int("round")?.map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+                tail_lines: positive_int("tail_lines")?
+                    .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
+                grep: text_arg("grep").filter(|s| !s.is_empty()),
+            };
+            filter.validate().map_err(|e| ToolDispatchErr::ToolError(mcp_words(&e)))?;
+            let want_events = match args.get("events").and_then(Value::as_bool) {
+                Some(false) if after.is_some() => {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`after` selects the phase events. Do not pass `events: false` with it."
+                            .into(),
+                    ));
+                }
+                Some(b) => b,
+                None => after.is_some(),
+            };
+            if want_events && filter.is_active() {
+                return Err(ToolDispatchErr::ToolError(
+                    "`phase`, `side`, `round`, `grep` and `tail_lines` select lines of the raw log. Do not pass them with `events` or `after`."
+                        .into(),
+                ));
+            }
             let offset = match args.get("offset") {
                 None => 0u64,
                 Some(v) => v.as_u64().ok_or_else(|| {
@@ -1643,13 +1889,24 @@ fn dispatch_tool(
                         })?,
                 ),
             };
-            if after_arg.is_none() {
+            if !want_events {
                 let query = if let Some(tail) = tail_bytes {
                     format!("/v1/jobs/{id}/raw-logs?tail={tail}")
                 } else {
                     format!("/v1/jobs/{id}/raw-logs?offset={offset}&limit={max_bytes}")
                 };
-                if let Ok(raw) = api.get_json::<Value>(&query)
+                let fetched = if filter.is_active() {
+                    filtered_log_page(api, &id, &filter, offset, max_bytes, tail_bytes)
+                } else {
+                    api.get_json::<Value>(&query)
+                };
+                // Do not answer a filtered call with something else.
+                if filter.is_active()
+                    && let Err(e) = &fetched
+                {
+                    return Err(ToolDispatchErr::ToolError(crate::run_error(&id, e.clone())));
+                }
+                if let Ok(raw) = fetched
                     && let Some(text) = raw["raw_log"].as_str()
                 {
                     let clean = strip_ansi_mcp(text);
@@ -1664,26 +1921,35 @@ fn dispatch_tool(
                     let is_subset = returned_bytes < total_bytes || returned_offset > 0 || has_more;
                     let truncated = is_subset || log_limit_reached;
 
+                    // Repeat the filters, so that the offsets of the next call count the same text.
+                    let mut same = String::new();
+                    for key in ["phase", "side", "round", "grep", "tail_lines"] {
+                        if let Some(v) = args.get(key) {
+                            same.push_str(&format!(", {key}={v}"));
+                        }
+                    }
                     let how_to_read_more = if is_subset {
                         let mut hints = Vec::new();
                         if returned_offset > 0 {
                             hints.push(format!(
-                                "Read from the beginning: `verdict_logs(run_id=\"{id}\", offset=0, max_bytes={max_bytes})`"
+                                "Read from the beginning: `verdict_logs(run_id=\"{id}\"{same}, offset=0, max_bytes={max_bytes})`"
                             ));
                         }
                         if let Some(next) = next_offset {
                             hints.push(format!(
-                                "Read the next chunk ({remaining_bytes} bytes remaining): `verdict_logs(run_id=\"{id}\", offset={next}, max_bytes={max_bytes})`"
+                                "Read the next chunk ({remaining_bytes} bytes remaining): `verdict_logs(run_id=\"{id}\"{same}, offset={next}, max_bytes={max_bytes})`"
                             ));
                         }
-                        hints.push(format!(
-                            "Jump to the end of the log: `verdict_logs(run_id=\"{id}\", tail_bytes={max_bytes})`"
-                        ));
+                        if has_more {
+                            hints.push(format!(
+                                "Jump to the end: `verdict_logs(run_id=\"{id}\"{same}, tail_bytes={max_bytes})`"
+                            ));
+                        }
                         hints.push(format!(
                             "Stream the entire log without paging in the CLI: `verdict logs {id}`"
                         ));
                         Some(format!(
-                            "PARTIAL LOG — ONLY A SUBSET WAS RETURNED (bytes {returned_offset}..{end_byte} of {total_bytes} total bytes; {remaining_bytes} bytes follow). {}",
+                            "PARTIAL LOG: this is only a part of the text (bytes {returned_offset}..{end_byte} of {total_bytes} total bytes; {remaining_bytes} bytes follow). {}",
                             hints.join(" | ")
                         ))
                     } else if log_limit_reached {
@@ -1695,17 +1961,9 @@ fn dispatch_tool(
                         None
                     };
 
-                    let display_log = if let Some(ref banner) = how_to_read_more {
-                        format!(
-                            "=== {banner} ===\n{clean}\n=== {banner} ==="
-                        )
-                    } else {
-                        clean
-                    };
-
                     return Ok(json!({
                         "run_id": id,
-                        "raw_log": display_log,
+                        "raw_log": clean,
                         "offset": returned_offset,
                         "returned_bytes": returned_bytes,
                         "total_bytes": total_bytes,
@@ -1719,16 +1977,17 @@ fn dispatch_tool(
                     }));
                 }
             }
-            let after = after_arg.unwrap_or(0).max(0);
+            let after = after.unwrap_or(0);
             let mut evs: Value = api
                 .get_json(&format!("/v1/jobs/{id}/logs?after={after}"))
-                .map_err(ToolDispatchErr::ToolError)?;
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             if let Some(arr) = evs.get_mut("events").and_then(Value::as_array_mut) {
-                for ev in arr {
+                for ev in arr.iter_mut() {
                     if let Some(m) = ev.get("message").and_then(Value::as_str).map(strip_ansi_mcp) {
                         ev["message"] = Value::String(m);
                     }
                 }
+                collapse_repeated_events(arr);
             }
             if evs["has_more"].as_bool().unwrap_or(false)
                 && let Some(next_after) = evs["next_after"].as_i64()
@@ -1740,5 +1999,70 @@ fn dispatch_tool(
             Ok(evs)
         }
         other => Err(ToolDispatchErr::UnknownTool(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report of 2026-12-24: the schema listed `mounts`, and the server refused it.
+    #[test]
+    fn every_schema_argument_is_accepted_and_unknown_ones_are_refused() {
+        for tool in tool_definitions() {
+            let props = tool.input_schema["properties"].as_object().unwrap().clone();
+            for (key, prop) in &props {
+                let value = match prop["type"].as_str().unwrap() {
+                    "string" => json!("x"),
+                    "boolean" => json!(true),
+                    "array" => json!(["x"]),
+                    "object" => json!({}),
+                    _ => json!(1),
+                };
+                let args = json!({ key.as_str(): value });
+                assert_eq!(check_arguments(&tool.name, &args), Ok(()), "{}", tool.name);
+            }
+            let err = check_arguments(&tool.name, &json!({"nope": 1})).unwrap_err();
+            assert!(err.starts_with("Unknown argument `nope`"), "{err}");
+        }
+        assert_eq!(
+            check_arguments("verdict_share", &json!({"hide_repo": "yes"})),
+            Err("`hide_repo` must be a boolean.".into())
+        );
+    }
+
+    #[test]
+    fn errors_use_the_names_of_the_mcp_arguments() {
+        assert_eq!(
+            mcp_words("Run `verdict init` or pass `--bench` (and optionally `--build-file`)."),
+            "Pass `bench` (and optionally `build_file`)."
+        );
+        assert_eq!(mcp_words("Pass `--rounds 10`. See `--mount x`."), "Pass `rounds: 10`. See `mounts: x`.");
+        assert_eq!(mcp_words("no flags here"), "no flags here");
+    }
+
+    #[test]
+    fn amounts_repeated_events_and_pages() {
+        assert_eq!(
+            amounts_in_usd(json!({"available_microusd": 48750, "u": [{"rate_microusd_per_core_min": 2500}]})),
+            json!({"available_usd": 0.04875, "u": [{"rate_usd_per_core_min": 0.0025}]})
+        );
+
+        let ev = |id: u64, phase: &str| json!({"id": id, "phase": phase, "message": "m"});
+        let mut events = vec![ev(1, "build"), ev(2, "build"), ev(3, "build"), ev(4, "output"), ev(5, "output")];
+        collapse_repeated_events(&mut events);
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["repeated"], 3);
+        assert_eq!(events[0]["last_id"], 3);
+
+        // `é` has two bytes: a page never splits it, and the pages join to the full text.
+        let text = "aéb";
+        let first = text_page(text, 0, 2, None);
+        assert_eq!(first["raw_log"], "aé");
+        let second = text_page(text, first["next_offset"].as_u64().unwrap(), 2, None);
+        assert_eq!(second["raw_log"], "b");
+        assert_eq!(second["has_more"], false);
+        assert_eq!(text_page(text, 0, 2, Some(1))["raw_log"], "b");
+        assert_eq!(text_page(text, 99, 2, None)["raw_log"], "");
     }
 }
