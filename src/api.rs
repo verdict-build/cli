@@ -3,7 +3,7 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// Names of the environment variables that give the MCP metadata to a process
 /// that `verdict mcp` starts (the `verdict bench` process of `verdict_bench`).
@@ -11,6 +11,13 @@ const ENV_CLIENT: &str = "VERDICT_CLIENT";
 const ENV_MCP_SESSION: &str = "VERDICT_MCP_SESSION";
 const ENV_MCP_CLIENT: &str = "VERDICT_MCP_CLIENT";
 const ENV_MCP_TOOL: &str = "VERDICT_MCP_TOOL";
+
+/// A status poll does not use a connection that was idle for longer than this time.
+/// A network can drop an idle connection and not tell the client.
+const POLL_MAX_IDLE: Duration = Duration::from_secs(30);
+/// The time limit of a status poll on a connection that an earlier poll used. After this
+/// time the poll starts again on a new connection, with the usual time limit.
+const POLL_REUSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Keep only printable ASCII without spaces or control characters, and at most 64 characters.
 fn header_value(raw: &str) -> String {
@@ -94,6 +101,9 @@ pub struct ApiClient {
     pub bearer_token: Option<String>,
     /// Set when the requests come from the `verdict mcp` server.
     mcp: Option<McpMeta>,
+    /// The agent of the last good status poll, with its open connection, and the end time
+    /// of that poll. The clock is `SystemTime` because `Instant` can stop while a laptop sleeps.
+    poll_agent: Arc<Mutex<Option<(ureq::Agent, SystemTime)>>>,
 }
 
 impl ApiClient {
@@ -132,6 +142,7 @@ impl ApiClient {
             base_url: normalized,
             bearer_token: clean_token,
             mcp: McpMeta::from_env(),
+            poll_agent: Arc::default(),
         }
     }
 
@@ -155,6 +166,16 @@ impl ApiClient {
             .timeout(Duration::from_secs(60))
             .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
             .build()
+    }
+
+    /// Take the agent of the last good status poll, if its connection is not too old.
+    fn take_poll_agent(&self) -> Option<ureq::Agent> {
+        let mut kept = self.poll_agent.lock().unwrap_or_else(|e| e.into_inner());
+        let (agent, used) = kept.take()?;
+        // `elapsed` gives an error when the clock went back: then the age is not known.
+        used.elapsed()
+            .is_ok_and(|idle| idle < POLL_MAX_IDLE)
+            .then_some(agent)
     }
 
     fn build_request(&self, agent: &ureq::Agent, method: &str, path: &str) -> ureq::Request {
@@ -310,22 +331,36 @@ impl ApiClient {
 
     /// GET JSON with automatic backoff retries on transient network / 429 / 500 / 502 / 503 / 504
     /// or non-JSON gateway HTML responses.
+    ///
+    /// The status polls use this function, so it keeps the connection open for the next call.
+    /// Only a good reply keeps the connection. If a kept connection fails, the request starts
+    /// again immediately on a new connection, and this does not count as a retry.
     pub fn get_json_with_retry<Resp: DeserializeOwned>(
         &self,
         path: &str,
         max_retries: usize,
     ) -> Result<Resp, String> {
         self.validate_token()?;
-        let agent = self.agent();
         let mut attempt = 0usize;
         loop {
-            match self
+            let kept = self.take_poll_agent();
+            let reused = kept.is_some();
+            let agent = kept.unwrap_or_else(|| self.agent());
+            let mut req = self
                 .build_request(&agent, "GET", path)
-                .set("Accept", "application/json")
-                .call()
-            {
+                .set("Accept", "application/json");
+            if reused {
+                req = req.timeout(POLL_REUSE_TIMEOUT);
+            }
+            match req.call() {
+                Err(ureq::Error::Transport(_)) if reused => {}
                 Ok(resp) => match Self::parse_json_response(resp) {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        *self.poll_agent.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((agent, SystemTime::now()));
+                        return Ok(v);
+                    }
+                    Err(_) if reused => {}
                     Err(_) if attempt < max_retries => {
                         attempt += 1;
                         let delay_ms = (500u64.saturating_mul(attempt as u64)).min(4_000);
@@ -399,6 +434,9 @@ impl ApiClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn waitlist_answers_give_the_text_of_the_server() {
@@ -448,5 +486,108 @@ mod tests {
         let uuid = uuid::Uuid::parse_str(session.strip_prefix("ses_").unwrap()).unwrap();
         assert_eq!(uuid.get_version_num(), 7);
         assert_ne!(session, new_mcp_session());
+    }
+
+    /// What the test server does after its first reply on a connection.
+    #[derive(Clone, Copy, PartialEq)]
+    enum AfterReply {
+        KeepOpen,
+        Close,
+        /// Read the next requests but never answer them, as a dead connection does.
+        Silent,
+    }
+
+    /// A server that counts the connections it accepts.
+    fn counting_server(after: AfterReply) -> (ApiClient, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&connections);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                count.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || answer(stream, after));
+            }
+        });
+        (ApiClient::new(&url, None), connections)
+    }
+
+    fn answer(stream: TcpStream, after: AfterReply) {
+        let mut out = stream.try_clone().unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let mut replies = 0;
+        while let Some(Ok(line)) = lines.next() {
+            // The empty line is the end of a request: the test requests have no body
+            // that contains a line end.
+            if !line.is_empty() || (after == AfterReply::Silent && replies > 0) {
+                continue;
+            }
+            let reply = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+            out.write_all(reply.as_bytes()).unwrap();
+            replies += 1;
+            if after == AfterReply::Close {
+                return;
+            }
+        }
+    }
+
+    fn poll(api: &ApiClient) {
+        let v: serde_json::Value = api.get_json_with_retry("/v1/jobs/1", 0).unwrap();
+        assert_eq!(v["ok"], true);
+    }
+
+    #[test]
+    fn status_polls_share_one_connection() {
+        let (api, connections) = counting_server(AfterReply::KeepOpen);
+        for _ in 0..10 {
+            poll(&api);
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn status_polls_pass_when_the_server_closes_after_each_reply() {
+        let (api, connections) = counting_server(AfterReply::Close);
+        for _ in 0..10 {
+            poll(&api);
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 10);
+    }
+
+    #[test]
+    fn status_poll_leaves_a_dead_connection() {
+        let (api, connections) = counting_server(AfterReply::Silent);
+        poll(&api);
+        poll(&api);
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn writes_and_streams_open_their_own_connection() {
+        let (api, connections) = counting_server(AfterReply::KeepOpen);
+        poll(&api);
+        let _: serde_json::Value = api.post_json("/v1/jobs", &1).unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 2);
+        // Nobody reads this reply to its end, so no other request can use its connection.
+        let unread = api.get_stream("/v1/jobs/1/raw-logs/stream").unwrap();
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+        poll(&api);
+        drop(unread);
+        poll(&api);
+        assert_eq!(connections.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn status_poll_does_not_use_an_old_connection() {
+        let (api, connections) = counting_server(AfterReply::KeepOpen);
+        let hour = Duration::from_secs(3600);
+        let now = SystemTime::now();
+        // The laptop slept for an hour, then the clock went back an hour.
+        for (n, used) in [(2, now - hour), (3, now + hour)] {
+            poll(&api);
+            api.poll_agent.lock().unwrap().as_mut().unwrap().1 = used;
+            poll(&api);
+            assert_eq!(connections.load(Ordering::SeqCst), n);
+        }
     }
 }
