@@ -123,7 +123,7 @@ const SKILL_TTL_MS: u64 = 300_000;
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024; // 1 MiB cap against memory/echo abuse
 
-const SERVER_INSTRUCTIONS: &str = "Use `skill://verdict-benchmark/SKILL.md` for the bare-metal A/B benchmarking workflow, and `skill://verdict-benchmark-quality/SKILL.md` to check, fix or create the benchmark before a run. You can run benchmarks with `verdict_bench`, list recent runs with `verdict_runs`, and read structured verdicts with `verdict_results`. Billing is read-only for agents: when the credits are used, give the human the billing page link https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). All billing changes happen in the browser.";
+const SERVER_INSTRUCTIONS: &str = "Read `skill://verdict-benchmark/SKILL.md` before you run a benchmark, and `skill://verdict-benchmark-quality/SKILL.md` before you write or fix one. Start a run with `verdict_bench`, follow it with `verdict_status` and read it with `verdict_results`. Billing is read-only: when the credits are used, give the human this link: https://verdict.build/dashboard/billing.";
 
 fn truncate_echo(s: &str, max_chars: usize) -> String {
     let mut out = String::new();
@@ -166,7 +166,7 @@ fn validate_id_token<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err(format!("Invalid `{field}` identifier."));
+        return Err(format!("Invalid `{field}`: use only letters, digits, `_` and `-`."));
     }
     Ok(s)
 }
@@ -184,7 +184,7 @@ fn parse_share_include(raw: &str) -> Result<&'static str, String> {
             "symbols" => level = level.max(2),
             other => {
                 return Err(format!(
-                    "Invalid `include` value `{}`. Expected `none`, `runtime`, `symbols`, or `runtime,symbols`.",
+                    "Invalid `include` value `{}`. Use `none`, `runtime`, `symbols` or `runtime,symbols`.",
                     truncate_echo(other, 40)
                 ));
             }
@@ -292,7 +292,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
 }
 
 /// An agent must not raise the spend limit of its human. Billing is read-only here.
-const ADDITIONAL_USAGE_AGENT_NOTE: &str = "Do not try to change billing. Only the human changes additional usage, in the browser. Give the human this link: https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). On the Free plan, use `verdict_checkout` to give the human a link to subscribe.";
+const ADDITIONAL_USAGE_AGENT_NOTE: &str = "You cannot change billing. Give the human this link: https://verdict.build/dashboard/billing. On the Free plan, `verdict_checkout` gives a link to subscribe.";
 
 /// Add the note for agents to an error that tells the customer to change additional usage.
 fn with_additional_usage_note(msg: String) -> String {
@@ -305,23 +305,23 @@ fn with_additional_usage_note(msg: String) -> String {
 
 fn friendly_mcp_stop_reason(raw: &str) -> String {
     match raw.trim() {
-        "spend_cap_reached" => "Spend limit (`max_usd`) reached".into(),
+        "spend_cap_reached" => "Spending limit (`max_usd`) reached".into(),
         "out_of_credits" => format!(
-            "The credits are used, and additional usage is off or at its limit. {ADDITIONAL_USAGE_AGENT_NOTE}"
+            "Out of credits, and additional usage is off or at its limit. {ADDITIONAL_USAGE_AGENT_NOTE}"
         ),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "The run reached the run-duration limit of the plan. Call `verdict_plans` for the limits of each plan, and use `verdict_checkout` to give the human a link to subscribe."
+            "Time limit of the plan reached. `verdict_plans` shows the limits."
                 .into()
         }
-        "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
+        "worker_lost" => "Interrupted by an infrastructure issue (not charged, run it again)".into(),
         other
             if other.starts_with("create tmpfs workspace")
                 || other.starts_with("infra_error")
                 || (other.contains("git fetch") && other.contains("from bundle failed")) =>
         {
-            "Interrupted by an infrastructure issue (not charged; please retry)".into()
+            "Interrupted by an infrastructure issue (not charged, run it again)".into()
         }
         other => strip_ansi_mcp(other),
     }
@@ -431,7 +431,7 @@ fn sanitize_additional_usage(usage: &Value) -> Value {
         "in_payment_usd": usd("pending_microusd"),
         "failed_usd": usd("failed_microusd"),
         "headroom_usd": usd("headroom_microusd"),
-        "note": "Read-only for agents. Only the human changes additional usage, in the browser: https://verdict.build/dashboard/billing (`verdict plan manage`).",
+        "note": "Read-only. Only the human can change additional usage: https://verdict.build/dashboard/billing",
     })
 }
 
@@ -941,48 +941,48 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Run a bare-metal A/B benchmark comparing a baseline target against one or more candidate targets (git refs, `.`, or worktrees) and return the structured comparison.",
+            "Compare a baseline with one or more candidates on bare metal. Returns the run IDs at once: read the result with `verdict_results`. Uploads the code of both sides and uses credits, unless `local` is true.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
-                    "repo_path": {"type": "string", "description": "Absolute path to the git repository to benchmark."},
-                    "base": {"type": "string", "description": "Baseline target (git ref/commit, `.`, or worktree path)."},
+                    "repo_path": {"type": "string", "description": "Absolute path of the git repository."},
+                    "base": {"type": "string", "description": "Baseline: a git ref, `.` for the working tree, or the path of a git worktree."},
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "One or more candidate targets to compare against `base`."
+                        "description": "Candidates, in the same forms as `base`. Each one is a separate run."
                     },
-                    "build": {"type": "string", "description": "Optional build command override (runs once per target, not timed)."},
-                    "build_file": {"type": "string", "description": "Optional path to a local script/file whose contents are used as the build command (mutually exclusive with `build`)."},
-                    "bench": {"type": "string", "description": "Optional benchmark command override (fixed-work command)."},
-                    "bench_file": {"type": "string", "description": "Optional path to a local script/file whose contents are used as the benchmark command (mutually exclusive with `bench`)."},
+                    "build": {"type": "string", "description": "Build command. Runs once on each side, not timed. Default: from `verdict.toml`."},
+                    "build_file": {"type": "string", "description": "Path of a file that contains the build command. Do not set `build` too."},
+                    "bench": {"type": "string", "description": "Benchmark command to time. It must do the same work each time. Default: from `verdict.toml`."},
+                    "bench_file": {"type": "string", "description": "Path of a file that contains the benchmark command. Do not set `bench` too."},
                     "mounts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Optional external local paths to mount identically into both baseline & candidate trees (`<local-path>:<subdir>`, e.g. `../kvbench:_kvbench`)."
+                        "description": "Local files or folders to copy into both sides, as `<path>:<subdir>`. Example: `../kvbench:_kvbench`."
                     },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
-                        "description": "Optional environment variables for the build and the benchmark of each side, e.g. `{\"COUNT\": \"20\"}`. The report shows the values: do not pass secrets."
+                        "description": "Environment variables for the build and the benchmark. Example: `{\"COUNT\": \"20\"}`. The report shows the values: do not pass secrets."
                     },
-                    "repo": {"type": "string", "description": "Optional repository name for the run history (default: the folder name). Use a name of your own to find your runs with `verdict_runs(repo=...)`."},
-                    "full_commands": {"type": "boolean", "default": false, "description": "When true (with `wait: true`), return the full build and benchmark commands even when > 300 bytes."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of balanced A/B rounds (use 10+ for 99% confidence)."},
-                    "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical CPU cores per benchmark."},
-                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Hard total spend ceiling in USD for this entire benchmark."},
-                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Optional profiling to collect."},
-                    "local": {"type": "boolean", "description": "Run locally without uploading or spending credits (sanity check only; never claim speedups from local timings). Always blocks until both sides finish, also with `wait: false`: use `rounds: 1`."},
-                    "no_logs": {"type": "boolean", "description": "Do not store raw stdout/stderr logs on the server."},
-                    "log_retention": {"type": "string", "description": "Raw log retention (`0`/`none`, `24h`, `7d`, `never`)."},
-                    "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Optional wall-clock timeout in seconds (0 = disabled, or 10..=604800)."},
-                    "fail_on_regression": {"type": "boolean", "description": "Fail if any candidate is verified slower at 99% confidence (requires rounds >= 8)."},
-                    "all_symbols": {"type": "boolean", "default": false, "description": "When true (with `wait: true`), return every profiled symbol instead of the default high-signal subset."},
-                    "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Optional public share link disclosure level."},
-                    "build_cache": {"type": "boolean", "default": true, "description": "Use private per-repo build cache during build phase (default true; unmounted before timed benchmark)."},
-                    "wait": {"type": "boolean", "default": false, "description": "When false (default, recommended), submit the benchmark and return immediately with `run_id` so the MCP server does not block; poll `verdict_status` every 10 to 15 seconds and read `verdict_results` once finished. Set `wait: true` to block until completion: many clients stop a call after 60 seconds, and most 10-round runs take longer."}
+                    "repo": {"type": "string", "description": "Repository name in the run history. `verdict_runs` can filter by it. Default: the folder name."},
+                    "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`: return long build and benchmark commands in full."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of A/B rounds. Use 10 or more: with fewer than 8 there is no verdict. Default: from `verdict.toml`, or 1."},
+                    "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Physical cores for each run. Default: from `verdict.toml`, or 1."},
+                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "Spending limit in USD for the whole call, split equally across the candidates. Default: none."},
+                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Profile to collect. `symbols` includes `runtime`. Default: none."},
+                    "local": {"type": "boolean", "description": "Run on this machine: no upload and no cost. Use it to test the commands, with `rounds: 1`. The times are not a valid speed result. Always blocks until the run is finished, also with `wait: false`."},
+                    "no_logs": {"type": "boolean", "description": "Do not save the run log."},
+                    "log_retention": {"type": "string", "description": "How long to keep the run log: `0`, `24h`, `7d` or `never`. Default: set by the plan."},
+                    "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Time limit for each run in seconds: 10 to 604800, or 0 for none."},
+                    "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower at 99% confidence. Needs `wait: true` and at least 8 rounds."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`: return all profiled symbols, not only the top ones."},
+                    "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public share link that shows this profile. Needs `wait: true` and the same `profile`. For a link with timing only, use `verdict_share`."},
+                    "build_cache": {"type": "boolean", "default": true, "description": "Use the build cache of this repository."},
+                    "wait": {"type": "boolean", "default": false, "description": "`false` (default): return the run IDs at once, then call `verdict_status` every 10 to 15 seconds. `true`: block until the runs finish. Many clients stop a call after 60 seconds, which can cancel the run."}
                 },
                 "required": ["repo_path", "base", "candidates"]
             }),
@@ -990,30 +990,30 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent benchmark runs, their status, targets, cost, and report URLs. Returns `total`, `has_more`, and `next_cursor` when more runs exist.",
+            "List recent runs with status, cost and report URL. When `has_more` is true, pass `next_cursor` as `cursor` to get older runs.",
             READ_ONLY,
             json!({
                 "type": "object",
                 "properties": {
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum number of recent runs to return per page (default 20, max 500)."},
-                    "cursor": {"type": "integer", "minimum": 1, "description": "Optional `next_cursor` from a previous `verdict_runs` response to load older runs."},
-                    "repo": {"type": "string", "description": "Return only runs of this repository name."},
-                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only runs with this status."}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Number of runs to return. Default: 20."},
+                    "cursor": {"type": "integer", "minimum": 1, "description": "`next_cursor` of the previous answer."},
+                    "repo": {"type": "string", "description": "Only runs of this repository name."},
+                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Only runs with this status."}
                 }
             }),
         ),
         tool_def(
             "verdict_results",
             "Read Benchmark Result",
-            "Fetch the structured comparison result (verdict, speedup, 99% confidence range, baseline/candidate timings, optional profiling, and `checks`: problems that make the benchmark weak) for a completed run. When `checks` is not empty, do not trust the result: fix the benchmark first.",
+            "Read the result of a finished run: verdict, change, 99% interval, times and profile. When `checks` is not empty, the benchmark is weak: fix it before you trust the result.",
             READ_ONLY,
             json!({
                 "type": "object",
                 "properties": {
-                    "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                    "all_symbols": {"type": "boolean", "default": false, "description": "When true, return every profiled symbol instead of the default high-signal subset (top 20 by |delta|, top 15 shared, top 10 hottest, top 10 kernel [k])."},
-                    "full_commands": {"type": "boolean", "default": false, "description": "When true, include full `build_cmd` and `bench_cmd` scripts even when > 300 bytes."},
-                    "cases": {"type": "boolean", "default": false, "description": "When true, add `cases`: the paired comparison of each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Use it for a suite with several cases, where the main result can hide opposite changes."}
+                    "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "Return all profiled symbols, not only the top ones."},
+                    "full_commands": {"type": "boolean", "default": false, "description": "Return long build and benchmark commands in full."},
+                    "cases": {"type": "boolean", "default": false, "description": "Also compare each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Use it for a suite: the main result can hide opposite changes."}
                 },
                 "required": ["run_id"]
             }),
@@ -1021,29 +1021,29 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_status",
             "Check Run Status",
-            "Inspect live status, queue position, cost, and (when completed) the benchmark verdict for a run.",
+            "Check the progress, queue position and cost of a run. Call it every 10 to 15 seconds until `status` is `succeeded`, `failed` or `cancelled`.",
             READ_ONLY,
-            run_id("Run identifier (e.g. `run_9f0d39a5c5`)."),
+            run_id("Run ID, for example `run_9f0d39a5c5`."),
         ),
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Fetch raw build and benchmark logs (up to 2 GiB per run) or phase events. Select lines with `phase`, `side`, `round`, `grep` and `tail_lines`. Returns the full text when it fits in `max_bytes`; otherwise returns a byte range with `truncated: true`, `total_bytes`, `next_offset`, and the exact call for the next part. With a filter, the byte values count the selected text. For the numbers of each benchmark case, use `verdict_results(cases=true)`.",
+            "Read the build and benchmark output of a run, for example to find why it failed. Select lines with `phase`, `side`, `round`, `grep` and `tail_lines`. When `truncated` is true, `how_to_read_more` gives the next call. For the numbers of each case, use `verdict_results` with `cases: true`.",
             READ_ONLY,
             json!({
                 "type": "object",
                 "properties": {
-                    "run_id": {"type": "string", "description": "Run identifier (e.g. `run_9f0d39a5c5`)."},
-                    "offset": {"type": "integer", "minimum": 0, "description": "Byte offset to start reading from (default 0). Pass `next_offset` from a previous response to read the next chunk."},
-                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Maximum log bytes to return in this chunk (default 65536, max 2097152)."},
-                    "tail_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Optional: read the last N bytes of the log instead of reading forward from `offset`."},
-                    "phase": {"type": "string", "enum": ["build", "bench", "profile", "unpack"], "description": "Return only this phase."},
-                    "side": {"type": "string", "enum": ["baseline", "candidate"], "description": "Return only this side."},
-                    "round": {"type": "integer", "minimum": 1, "description": "Return only this round."},
-                    "grep": {"type": "string", "description": "Return only lines that contain this text (case-sensitive, not a regular expression), with the header of their section."},
-                    "tail_lines": {"type": "integer", "minimum": 1, "description": "Return only the last N selected lines."},
-                    "events": {"type": "boolean", "default": false, "description": "Return the phase events instead of the raw log."},
-                    "after": {"type": "integer", "minimum": 0, "description": "Event ID cursor from `next_after`. Selects the phase events."}
+                    "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
+                    "offset": {"type": "integer", "minimum": 0, "description": "Start byte: `next_offset` of the previous answer, with the same filters. Default: 0."},
+                    "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Maximum number of bytes to return. Default: 65536."},
+                    "tail_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Return this number of bytes from the end of the log. Replaces `offset` and `max_bytes`."},
+                    "phase": {"type": "string", "enum": ["build", "bench", "profile", "unpack"], "description": "Only this phase."},
+                    "side": {"type": "string", "enum": ["baseline", "candidate"], "description": "Only this side."},
+                    "round": {"type": "integer", "minimum": 1, "description": "Only this round."},
+                    "grep": {"type": "string", "description": "Only lines that contain this text. Case-sensitive, not a regular expression."},
+                    "tail_lines": {"type": "integer", "minimum": 1, "description": "Only this number of lines from the end of the selection."},
+                    "events": {"type": "boolean", "default": false, "description": "Return the phase events, not the output."},
+                    "after": {"type": "integer", "minimum": 0, "description": "`next_after` of the previous answer, to get the next events."}
                 },
                 "required": ["run_id"]
             }),
@@ -1051,26 +1051,26 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_cancel",
             "Cancel Benchmark Run",
-            "Cancel a queued or running benchmark immediately.",
+            "Cancel a queued or running run.",
             [false, true, true, false],
-            run_id("Run identifier to cancel."),
+            run_id("Run ID to cancel."),
         ),
         tool_def(
             "verdict_share",
             "Create Public Share Link",
-            "Create an independently revocable public share link and SVG summary card for a completed run.",
+            "Create a public share link and a summary image for a finished run. Anyone with the link can see the result.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
-                    "run_id": {"type": "string", "description": "Completed run identifier."},
+                    "run_id": {"type": "string", "description": "ID of a finished run."},
                     "include": {
                         "type": "string",
                         "enum": ["none", "runtime", "symbols", "runtime,symbols"],
-                        "description": "Optional extra profiling to include: `none` (timing only, default), `runtime`, `symbols`, or `runtime,symbols`. `symbols` includes `runtime`."
+                        "description": "Profile to show. `symbols` includes `runtime`. Default: `none`, timing only."
                     },
-                    "label": {"type": "string", "description": "Optional label for this share link."},
-                    "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the public share page and card."}
+                    "label": {"type": "string", "description": "Label for this link."},
+                    "hide_repo": {"type": "boolean", "default": false, "description": "Hide the repository name on the page and the image."}
                 },
                 "required": ["run_id"]
             }),
@@ -1078,12 +1078,12 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_share_revoke",
             "Revoke Public Share Link",
-            "Immediately revoke an existing public share link token.",
+            "Revoke a public share link.",
             [false, true, true, false],
             json!({
                 "type": "object",
                 "properties": {
-                    "token": {"type": "string", "description": "Share link token (e.g. `s_...`)."}
+                    "token": {"type": "string", "description": "Share link, or its token (`s_...`)."}
                 },
                 "required": ["token"]
             }),
@@ -1091,33 +1091,33 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_balance",
             "Check Compute Balance",
-            "Inspect the available Verdict credits in USD and core-minutes, the plan, the credit buckets (`free_monthly`, `plan_monthly`, `granted`) and the additional usage state. Additional usage is read-only for agents: only the human changes it.",
+            "Check the plan, the available credits and the additional usage. Read-only: only the human can change billing.",
             READ_ONLY,
             no_args(),
         ),
         tool_def(
             "verdict_plans",
             "List Plans & Limits",
-            "List all Verdict plans, limits, compute rates, and the user's current plan.",
+            "List the plans with prices and limits, and the current plan.",
             READ_ONLY,
             no_args(),
         ),
         tool_def(
             "verdict_subscription",
             "Check Subscription Status",
-            "Inspect the user's active plan and subscription renewal or cancellation state.",
+            "Check the status of the subscription, and if it ends with this billing period.",
             READ_ONLY,
             no_args(),
         ),
         tool_def(
             "verdict_checkout",
             "Create Checkout Link",
-            "Create a link for the human to subscribe to the `pro` or `max` plan in the browser. With a subscription, the link opens the billing page, where the human changes the plan. This tool never changes billing.",
+            "Create a link for the human to subscribe to `pro` or `max`, or to change an existing subscription. This tool does not charge or change anything.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
-                    "plan": {"type": "string", "enum": ["pro", "max"], "description": "Target plan."}
+                    "plan": {"type": "string", "enum": ["pro", "max"], "description": "Plan for the link."}
                 },
                 "required": ["plan"]
             }),
@@ -1158,7 +1158,7 @@ fn filtered_log_page(
     let limit_reached = resp.header("x-verdict-log-limit-reached") == Some("true");
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
-        .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+        .map_err(|e| format!("Could not read the full log: {e}"))?;
     let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
     page["log_limit_reached"] = json!(limit_reached);
@@ -1214,7 +1214,7 @@ fn dispatch_tool(
             .unwrap_or("");
         if raw.is_empty() {
             return Err(ToolDispatchErr::ToolError(
-                "`run_id` is required (e.g. `run_9f0d39a5c5`).".into(),
+                "`run_id` is required, for example `run_9f0d39a5c5`.".into(),
             ));
         }
         validate_id_token(raw, "run_id")
@@ -1231,11 +1231,11 @@ fn dispatch_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    ToolDispatchErr::ToolError("`repo_path` must be a non-empty directory path.".into())
+                    ToolDispatchErr::ToolError("`repo_path` is required.".into())
                 })?;
             if !std::path::Path::new(repo_path).is_dir() {
                 return Err(ToolDispatchErr::ToolError(format!(
-                    "`repo_path` does not exist or is not a directory: `{repo_path}`."
+                    "`repo_path`: `{repo_path}` is not a directory."
                 )));
             }
             let base = args
@@ -1243,31 +1243,31 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ToolDispatchErr::ToolError("`base` target is required.".into()))?;
+                .ok_or_else(|| ToolDispatchErr::ToolError("`base` is required.".into()))?;
             let cands_arr = args
                 .get("candidates")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
                     ToolDispatchErr::ToolError(
-                        "`candidates` must be a non-empty array of target strings.".into(),
+                        "`candidates` must have at least one item.".into(),
                     )
                 })?;
             let mut cands: Vec<String> = Vec::with_capacity(cands_arr.len());
             for v in cands_arr {
                 let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                     return Err(ToolDispatchErr::ToolError(
-                        "Every entry in `candidates` must be a non-empty string.".into(),
+                        "Each item in `candidates` must be a string that is not empty.".into(),
                     ));
                 };
                 cands.push(s.to_string());
             }
             if cands.is_empty() {
                 return Err(ToolDispatchErr::ToolError(
-                    "`candidates` must be a non-empty array of target strings.".into(),
+                    "`candidates` must have at least one item.".into(),
                 ));
             }
             let exe = std::env::current_exe().map_err(|e| {
-                ToolDispatchErr::ToolError(format!("Could not locate verdict binary: {e}"))
+                ToolDispatchErr::ToolError(format!("Could not find the `verdict` program: {e}"))
             })?;
             let mut cmd = Command::new(exe);
             cmd.current_dir(repo_path).arg("--json").arg("bench");
@@ -1279,7 +1279,7 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("build_file") {
                 let Some(p) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`build_file` must be a string path.".into()));
+                    return Err(ToolDispatchErr::ToolError("`build_file` must be a string.".into()));
                 };
                 cmd.arg("--build-file").arg(p);
             }
@@ -1291,20 +1291,20 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("bench_file") {
                 let Some(p) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`bench_file` must be a string path.".into()));
+                    return Err(ToolDispatchErr::ToolError("`bench_file` must be a string.".into()));
                 };
                 cmd.arg("--bench-file").arg(p);
             }
             if let Some(v) = args.get("mounts") {
                 let Some(arr) = v.as_array() else {
                     return Err(ToolDispatchErr::ToolError(
-                        "`mounts` must be an array of `<local-path>:<subdir>` strings.".into(),
+                        "`mounts` must be an array of `<path>:<subdir>` strings.".into(),
                     ));
                 };
                 for item in arr {
                     let Some(m) = item.as_str() else {
                         return Err(ToolDispatchErr::ToolError(
-                            "each item in `mounts` must be a `<local-path>:<subdir>` string.".into(),
+                            "Each item in `mounts` must be a `<path>:<subdir>` string.".into(),
                         ));
                     };
                     cmd.arg("--mount").arg(m);
@@ -1355,7 +1355,7 @@ fn dispatch_tool(
                 let Some(m) = v.as_f64().filter(|&x| x.is_finite() && x > 0.0 && x <= 100_000.0)
                 else {
                     return Err(ToolDispatchErr::ToolError(
-                        "`max_usd` must be a positive number between 0.000001 and 100000.".into(),
+                        "`max_usd` must be more than 0 and at most 100000.".into(),
                     ));
                 };
                 cmd.arg("--max-usd").arg(m.to_string());
@@ -1396,7 +1396,7 @@ fn dispatch_tool(
             if let Some(v) = args.get("log_retention") {
                 let Some(s) = v.as_str() else {
                     return Err(ToolDispatchErr::ToolError(
-                        "`log_retention` must be a string (e.g. `24h`, `7d`, `0`, `never`).".into(),
+                        "`log_retention` must be a string: `0`, `24h`, `7d` or `never`.".into(),
                     ));
                 };
                 cmd.arg("--log-retention").arg(s);
@@ -1407,7 +1407,7 @@ fn dispatch_tool(
                     .filter(|&n| n == 0 || (10..=604_800).contains(&n))
                 else {
                     return Err(ToolDispatchErr::ToolError(
-                        "`timeout` must be an integer: 0 (no timeout) or 10..=604800 seconds."
+                        "`timeout` must be 0 (no limit) or an integer between 10 and 604800."
                             .into(),
                     ));
                 };
@@ -1436,7 +1436,7 @@ fn dispatch_tool(
             // M-07: Never silently drop `fail_on_regression` or `share` when `wait: false`!
             if !wait_for_done && !is_local && (want_fail_on_reg || share_arg.is_some()) {
                 return Err(ToolDispatchErr::ToolError(
-                    "`fail_on_regression` and `share` require `wait: true` (asynchronous submission returns before results exist). Pass `wait: true`, or call `verdict_results` / `verdict_share` after completion.".into(),
+                    "`fail_on_regression` and `share` need `wait: true`. Or call `verdict_results` and `verdict_share` when the run is finished.".into(),
                 ));
             }
             if want_fail_on_reg {
@@ -1475,7 +1475,7 @@ fn dispatch_tool(
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let child = cmd.spawn().map_err(|e| {
-                ToolDispatchErr::ToolError(format!("Failed to launch benchmark: {e}"))
+                ToolDispatchErr::ToolError(format!("Could not start the benchmark: {e}"))
             })?;
             let child_pid = child.id();
             if let Some(map) = active_children {
@@ -1486,7 +1486,7 @@ fn dispatch_tool(
                 map.lock().unwrap().remove(req_key);
             }
             let out = out_res.map_err(|e| {
-                ToolDispatchErr::ToolError(format!("Failed while waiting for benchmark: {e}"))
+                ToolDispatchErr::ToolError(format!("Could not read the output of the benchmark: {e}"))
             })?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1527,13 +1527,13 @@ fn dispatch_tool(
                 return Err(ToolDispatchErr::ToolError(err_msg));
             }
             let mut val = serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
-                ToolDispatchErr::ToolError("Benchmark finished but returned non-JSON output.".into())
+                ToolDispatchErr::ToolError("The benchmark finished, but its output is not readable. Find the run with `verdict_runs`.".into())
             })?;
             if !wait_for_done && !is_local && let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "next".into(),
                     Value::String(
-                        "Run submitted asynchronously (wait=false). Poll `verdict_status` every 10 to 15 seconds and read `verdict_results` once completed."
+                        "Call `verdict_status` every 10 to 15 seconds. When the run is finished, call `verdict_results`."
                             .into(),
                     ),
                 );
@@ -1559,7 +1559,7 @@ fn dispatch_tool(
                         .filter(|&n| n >= 1)
                         .ok_or_else(|| {
                             ToolDispatchErr::ToolError(
-                                "`cursor` must be a positive integer from `next_cursor`.".into(),
+                                "`cursor` must be the `next_cursor` of a previous answer.".into(),
                             )
                         })?,
                 ),
@@ -1596,7 +1596,7 @@ fn dispatch_tool(
                     }
                 }
                 out["how_to_read_more"] = Value::String(format!(
-                    "Showing {} of {total} runs. Call `verdict_runs({call})` to load older runs.",
+                    "Showing {} of {total} runs. Call `verdict_runs({call})` for older runs.",
                     out["runs"].as_array().map_or(0, Vec::len)
                 ));
             }
@@ -1681,22 +1681,22 @@ fn dispatch_tool(
                         let msg = match st {
                             "queued" => match job["queue_position"].as_u64() {
                                 Some(pos) => format!(
-                                    "Run `{id}` is queued (position {pos}). Results will appear once it finishes."
+                                    "Run `{id}` is queued (position {pos}). Call `verdict_status` until it is finished."
                                 ),
                                 None => format!(
-                                    "Run `{id}` is queued. Results will appear once it finishes."
+                                    "Run `{id}` is queued. Call `verdict_status` until it is finished."
                                 ),
                             },
                             "running" | "terminating" => format!(
-                                "Run `{id}` is still running. Results will appear once it finishes."
+                                "Run `{id}` is not finished. Call `verdict_status` until it is finished."
                             ),
                             "failed" | "cancelled" => {
                                 let reason = friendly_mcp_stop_reason(
                                     job["status_reason"].as_str().unwrap_or("failed"),
                                 );
-                                format!("Run `{id}` ended with status `{st}` ({reason}) and has no result.")
+                                format!("Run `{id}` has no result ({st}: {reason}).")
                             }
-                            _ => format!("No result available yet for run `{id}`."),
+                            _ => format!("Run `{id}` has no result yet."),
                         };
                         Err(ToolDispatchErr::ToolError(msg))
                     }
@@ -1808,7 +1808,7 @@ fn dispatch_tool(
                         "run_id": id,
                         "status": st,
                         "already_finished": true,
-                        "message": format!("Run `{id}` already finished ({st}). Nothing to cancel.")
+                        "message": format!("Run `{id}` already finished ({st}).")
                     }));
                 }
             }
@@ -1856,7 +1856,7 @@ fn dispatch_tool(
             };
             if want_events && filter.is_active() {
                 return Err(ToolDispatchErr::ToolError(
-                    "`phase`, `side`, `round`, `grep` and `tail_lines` select lines of the raw log. Do not pass them with `events` or `after`."
+                    "`phase`, `side`, `round`, `grep` and `tail_lines` select lines of the output. Do not pass them with `events` or `after`."
                         .into(),
                 ));
             }
@@ -1932,29 +1932,29 @@ fn dispatch_tool(
                         let mut hints = Vec::new();
                         if returned_offset > 0 {
                             hints.push(format!(
-                                "Read from the beginning: `verdict_logs(run_id=\"{id}\"{same}, offset=0, max_bytes={max_bytes})`"
+                                "From the start: `verdict_logs(run_id=\"{id}\"{same}, offset=0, max_bytes={max_bytes})`"
                             ));
                         }
                         if let Some(next) = next_offset {
                             hints.push(format!(
-                                "Read the next chunk ({remaining_bytes} bytes remaining): `verdict_logs(run_id=\"{id}\"{same}, offset={next}, max_bytes={max_bytes})`"
+                                "Next part: `verdict_logs(run_id=\"{id}\"{same}, offset={next}, max_bytes={max_bytes})`"
                             ));
                         }
                         if has_more {
                             hints.push(format!(
-                                "Jump to the end: `verdict_logs(run_id=\"{id}\"{same}, tail_bytes={max_bytes})`"
+                                "End: `verdict_logs(run_id=\"{id}\"{same}, tail_bytes={max_bytes})`"
                             ));
                         }
                         hints.push(format!(
-                            "Stream the entire log without paging in the CLI: `verdict logs {id}`"
+                            "Full log in the CLI: `verdict logs {id}`"
                         ));
                         Some(format!(
-                            "PARTIAL LOG: this is only a part of the text (bytes {returned_offset}..{end_byte} of {total_bytes} total bytes; {remaining_bytes} bytes follow). {}",
+                            "Partial log: bytes {returned_offset}..{end_byte} of {total_bytes} ({remaining_bytes} bytes follow). {}",
                             hints.join(" | ")
                         ))
                     } else if log_limit_reached {
                         Some(
-                            "This run hit the 2 GiB (2,147,483,648 bytes) maximum log limit per benchmark run; output beyond 2 GiB was omitted."
+                            "The run reached the 2 GiB log limit. Later output was not saved."
                                 .into(),
                         )
                     } else {
@@ -1993,7 +1993,7 @@ fn dispatch_tool(
                 && let Some(next_after) = evs["next_after"].as_i64()
             {
                 evs["how_to_read_more"] = Value::String(format!(
-                    "PARTIAL EVENTS — more events exist. Call `verdict_logs(run_id=\"{id}\", after={next_after})` to fetch the next page."
+                    "More events exist. Call `verdict_logs(run_id=\"{id}\", after={next_after})` for the next events."
                 ));
             }
             Ok(evs)

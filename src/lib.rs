@@ -52,7 +52,7 @@ pub fn validate_log_phase(phase: &str) -> Result<(), String> {
     match phase.trim().to_ascii_lowercase().as_str() {
         "build" | "bench" | "round" | "rounds" | "profile" | "unpack" => Ok(()),
         _ => Err(format!(
-            "Invalid `--phase` `{phase}`. Expected `build`, `bench`, `profile`, or `unpack`."
+            "Invalid `--phase` `{phase}`. Use `build`, `bench`, `profile` or `unpack`."
         )),
     }
 }
@@ -62,7 +62,7 @@ pub fn validate_log_side(side: &str) -> Result<(), String> {
     match side.trim().to_ascii_lowercase().as_str() {
         "baseline" | "base" | "candidate" | "head" | "cand" => Ok(()),
         _ => Err(format!(
-            "Invalid `--side` `{side}`. Expected `baseline` or `candidate`."
+            "Invalid `--side` `{side}`. Use `baseline` or `candidate`."
         )),
     }
 }
@@ -83,24 +83,24 @@ pub fn format_cli_partial_log_notice(
         let end = offset.saturating_add(returned);
         let mut hints = Vec::new();
         if offset > 0 {
-            hints.push("Read from the beginning: `--offset 0`.".to_string());
+            hints.push("From the start: `--offset 0`.".to_string());
         }
         if let Some(next) = res["next_offset"].as_u64() {
             let remaining = total.saturating_sub(end);
             let limit = limit.unwrap_or(returned).max(1);
             hints.push(format!(
-                "Read the next chunk ({remaining} bytes remaining): `--offset {next} --max-bytes {limit}`."
+                "Next part ({remaining} bytes remaining): `--offset {next} --max-bytes {limit}`."
             ));
         }
-        hints.push(format!("Read the complete log: `verdict logs {run_id}`."));
+        hints.push(format!("Full log: `verdict logs {run_id}`."));
         parts.push(format!(
-            "PARTIAL LOG: showing bytes {offset}..{end} of {total} total bytes. {}",
+            "Partial log: bytes {offset}..{end} of {total}. {}",
             hints.join(" ")
         ));
     }
     if res["log_limit_reached"].as_bool().unwrap_or(false) {
         parts.push(
-            "This run reached the 2 GiB maximum log size per benchmark run; output beyond 2 GiB was not stored."
+            "The run reached the 2 GiB log limit. Later output was not saved."
                 .to_string(),
         );
     }
@@ -152,9 +152,9 @@ pub fn build_json(job: &Value) -> Option<Value> {
     });
     if let Some(hit) = hit {
         build["cache_note"] = json!(if hit {
-            "The run started with a saved cache of this repository."
+            "The run started with a saved cache of this repository. `base_ms` is 0 when the baseline build came from that cache."
         } else {
-            "The run started without a saved cache. The baseline builds first and the candidate can use its cache, so do not compare `base_ms` with `head_ms`."
+            "The run started without a saved cache. Do not compare `base_ms` with `head_ms`: the candidate can use files that the baseline build cached."
         });
     }
     Some(build)
@@ -361,7 +361,7 @@ pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {
     let mut out = String::new();
     for raw in vars {
         let (key, value) = raw.split_once('=').ok_or_else(|| {
-            format!("Invalid `--env {raw}`: expected `KEY=VALUE`.")
+            format!("Invalid `--env {raw}`: use `KEY=VALUE`.")
         })?;
         let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
@@ -387,7 +387,7 @@ pub fn fetch_cases(api: &api::ApiClient, run_id: &str) -> Result<Vec<Value>, Str
     loop {
         line.clear();
         let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
-            .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+            .map_err(|e| format!("Could not read the full log: {e}"))?;
         if n == 0 {
             return Ok(collector.finish());
         }
@@ -482,7 +482,7 @@ pub fn format_profiling_json(
 
     let rid = run_id.filter(|s| !s.is_empty()).unwrap_or("<run_id>");
     let notice = format!(
-        "Showing top {shown_len} of {total} symbols (union of top 20 by |delta|, top 15 shared symbols, top 10 hottest, and top 10 kernel [k] symbols). Pass `--all-symbols` (`verdict results {rid} --json --all-symbols` or MCP `verdict_results(run_id=\"{rid}\", all_symbols=true)`) to return all {total} symbols."
+        "Showing {shown_len} of {total} symbols: the largest changes and the hottest functions. For all, use `verdict results {rid} --json --all-symbols`, or `verdict_results` with `all_symbols: true`."
     );
     json!({
         "runtime": categories,
@@ -520,7 +520,7 @@ mod tests {
         assert!(text.contains("bytes 9488..10000 of 10000"));
         assert!(text.contains("`--offset 0`"));
         assert!(text.contains("`verdict logs run_abc`"));
-        assert!(!text.contains("offset=") && !text.contains("GET ") && !text.contains("next chunk"));
+        assert!(!text.contains("offset=") && !text.contains("GET ") && !text.contains("Next part"));
 
         let head = json!({"offset": 0, "returned_bytes": 1024, "total_bytes": 4096, "next_offset": 1024});
         let text = format_cli_partial_log_notice(&head, "run_abc", Some(1024)).unwrap();
@@ -529,7 +529,7 @@ mod tests {
 
         let full = json!({"offset": 0, "returned_bytes": 10, "total_bytes": 10, "log_limit_reached": true});
         let text = format_cli_partial_log_notice(&full, "run_abc", None).unwrap();
-        assert!(text.contains("2 GiB") && !text.contains("PARTIAL"));
+        assert!(text.contains("2 GiB") && !text.contains("Partial log"));
         let small = json!({"offset": 0, "returned_bytes": 10, "total_bytes": 10});
         assert!(format_cli_partial_log_notice(&small, "run_abc", None).is_none());
     }

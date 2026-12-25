@@ -153,7 +153,7 @@ impl ApiClient {
                 .all(|c| c.is_ascii_graphic() && !c.is_control())
         {
             return Err(
-                "Invalid API token (contains whitespace, quotes, or non-ASCII characters). Run `verdict login` or check `VERDICT_TOKEN`."
+                "Invalid API token: it contains a space or a special character. Check `VERDICT_TOKEN`, or run `verdict login`."
                     .into(),
             );
         }
@@ -211,7 +211,7 @@ impl ApiClient {
     fn handle_error(&self, err: ureq::Error) -> String {
         match err {
             ureq::Error::Status(401, _) => {
-                "Not signed in or session expired. Run `verdict login`.".into()
+                "Not signed in, or the token is not valid. Run `verdict login`, or check `VERDICT_TOKEN` if you set it.".into()
             }
             ureq::Error::Status(code, resp) => {
                 Self::status_message(code, &resp.into_string().unwrap_or_default())
@@ -221,7 +221,7 @@ impl ApiClient {
                 let lower = t.to_string().to_ascii_lowercase();
                 if lower.contains("timed out") || lower.contains("timeout") {
                     format!(
-                        "Could not reach Verdict ({host}): request timed out. Check your network and try again."
+                        "Could not reach Verdict ({host}): the request timed out. Check your network and try again."
                     )
                 } else {
                     format!(
@@ -242,7 +242,7 @@ impl ApiClient {
             }
             return msg.to_string();
         }
-        format!("Request failed (HTTP {code}). Please try again.")
+        format!("The request failed (HTTP {code}). Try again.")
     }
 
     /// Ask the server one time if the person approved the sign-in with `device_code`.
@@ -296,9 +296,9 @@ impl ApiClient {
         let mut buf = Vec::new();
         resp.into_reader()
             .read_to_end(&mut buf)
-            .map_err(|_| "Incomplete response from Verdict server.".to_string())?;
+            .map_err(|_| "The answer from Verdict was not complete. Try again.".to_string())?;
         serde_json::from_slice(&buf).map_err(|_| {
-            "Unexpected non-JSON response from Verdict server (transient proxy or gateway error)."
+            "Verdict sent an answer that the CLI cannot read. Try again."
                 .to_string()
         })
     }

@@ -31,28 +31,28 @@ const DEFAULT_API_URL: &str = "https://api.verdict.build";
     name = "verdict",
     version = CLI_VERSION,
     about = "Bare-metal benchmarks for humans and agents",
-    after_help = "For more information, visit https://verdict.build/docs"
+    after_help = "Docs: https://verdict.build/docs"
 )]
 struct Cli {
-    /// Override the Verdict API endpoint (for local dev or self-hosted deployments).
+    /// Override the API endpoint.
     #[arg(long, env = "VERDICT_API_URL", hide = true)]
     api_url: Option<String>,
-    /// Override the direct bundle upload endpoint.
+    /// Override the upload endpoint.
     #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
     worker_upload_url: Option<String>,
-    /// Run as if started in `<DIR>` (symmetric with MCP `repo_path`).
+    /// Run as if started in this directory.
     #[arg(short = 'C', long = "repo-path", value_name = "DIR", global = true)]
     repo_path: Option<PathBuf>,
-    /// API token (defaults to saved login from `verdict login`).
+    /// API token. Default: the token that `verdict login` saved.
     #[arg(long, env = "VERDICT_TOKEN", hide_env_values = true, global = true)]
     token: Option<String>,
-    /// Emit machine-readable JSON output (and JSON errors).
+    /// Print results and errors as JSON.
     #[arg(long, global = true)]
     json: bool,
-    /// Suppress progress output and non-essential messages.
+    /// Hide progress output.
     #[arg(short, long, global = true)]
     quiet: bool,
-    /// Disable ANSI color and terminal control sequences (also honors `NO_COLOR`).
+    /// Disable colors and terminal control sequences. The `NO_COLOR` variable does the same.
     #[arg(long, global = true)]
     no_color: bool,
 
@@ -63,304 +63,304 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Run a bare-metal A/B benchmark (`verdict bench <BASE> <CANDIDATE...>`).
+    /// Compare a baseline with one or more candidates on bare metal.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                                  Compare committed main vs uncommitted working tree\n  verdict bench main HEAD                               Compare committed main vs committed HEAD\n  verdict bench main feat/a feat/b                      Compare main against competing branches\n  verdict bench main ../wt-agent-1 ../wt-agent-2        Compare main against git worktrees (incl. uncommitted edits)\n  verdict bench ../wt-base ../wt-cand --profile runtime,symbols"
+        after_help = "Examples:\n  verdict bench main .                               Uncommitted changes against main\n  verdict bench main HEAD                            Current commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two git worktrees, with their uncommitted changes\n  verdict bench main . --rounds 10 --max-usd 0.25    Ten rounds, at most $0.25 in total\n  verdict bench main . --profile runtime,symbols     Timing and a profile"
     )]
     Bench {
-        /// Explicit baseline target: git ref/commit, `.` (working tree), or a git worktree path.
+        /// Baseline: a git ref, `.` for the working tree, or the path of a git worktree.
         #[arg(value_name = "BASE")]
         base: String,
-        /// One or more explicit candidate targets (git ref/commit, `.`, or worktree paths).
+        /// One or more candidates, in the same forms as the baseline.
         #[arg(value_name = "CANDIDATE", required = true)]
         candidates: Vec<String>,
-        /// Build command (runs once per target before timing, not timed).
+        /// Build command. Runs once on each side and is not timed. Default: `build` in `verdict.toml`.
         #[arg(long)]
         build: Option<String>,
-        /// Read the build command/script from a local file (avoids shell quote escaping).
+        /// Read the build command from a file.
         #[arg(long, value_name = "PATH", conflicts_with = "build")]
         build_file: Option<PathBuf>,
-        /// Benchmark command to time on each target (use a fixed-work command).
+        /// Benchmark command to time. It must do the same work each time. Default: `bench` in `verdict.toml`.
         #[arg(long)]
         bench: Option<String>,
-        /// Read the benchmark command/script from a local file (avoids shell quote escaping).
+        /// Read the benchmark command from a file.
         #[arg(long, value_name = "PATH", conflicts_with = "bench")]
         bench_file: Option<PathBuf>,
-        /// Mount an external local path into both baseline & candidate trees (`<local-path>:<subdir>`, repeatable).
+        /// Copy a local file or folder into both sides, as `<path>:<subdir>`. Repeatable.
         #[arg(long = "mount", value_name = "LOCAL_PATH:SUBDIR")]
         mounts: Vec<String>,
-        /// Set an environment variable for the build and the benchmark of each side (`KEY=VALUE`, repeatable). The report shows the values: do not pass secrets.
+        /// Set an environment variable for the build and the benchmark. Repeatable. The report shows the value: do not pass secrets.
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
-        /// Display name for this repository in run history (defaults to directory name).
+        /// Repository name in the run history. Default: the folder name.
         #[arg(long)]
         repo: Option<String>,
-        /// Physical CPU cores per benchmark (default: 1, or `cores` in `verdict.toml`).
+        /// Physical cores for each run. Default: `cores` in `verdict.toml`, or 1.
         #[arg(long)]
         cores: Option<u32>,
-        /// Optional wall-clock timeout in seconds (disabled by default; bounded by credits / --max-usd).
+        /// Stop a run after this many seconds. Default: `timeout` in `verdict.toml`, or no limit.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Extra profiling to collect on top of wall-clock timing: `runtime`, `symbols`, or `runtime,symbols`.
+        /// Also collect a profile: `runtime` or `runtime,symbols`.
         #[arg(long)]
         profile: Option<String>,
-        /// Hard total spend ceiling in USD for this benchmark command (e.g. `0.25`; split across candidates).
+        /// Spending limit in USD for the whole command, split equally across the candidates. Default: none.
         #[arg(long)]
         max_usd: Option<f64>,
-        /// Create a share link (optionally include profiling: `none`, `runtime`, `runtime,symbols`).
+        /// Create a public share link. To show a profile on it, add `runtime` or `runtime,symbols`.
         #[arg(long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
-        /// Run the exact build & benchmark locally without uploading or spending credits.
+        /// Run on this machine, with no upload and no cost. Use it to test the commands, not to measure speed.
         #[arg(long, visible_alias = "dry-run")]
         local: bool,
-        /// Submit the benchmark and return immediately with the run ID without waiting for completion.
+        /// Submit the run, print its ID and exit.
         #[arg(long, visible_alias = "no-wait")]
         detach: bool,
-        /// Number of balanced A/B rounds to run (default: 1, or `rounds` in `verdict.toml`).
+        /// Number of A/B rounds. A verdict needs at least 8. Default: `rounds` in `verdict.toml`, or 1.
         #[arg(long)]
         rounds: Option<u32>,
-        /// Raw stdout/stderr log retention (`0`/`none` = do not save, `24h`, `7d`, `never`).
+        /// How long to keep the run log: `0`, `24h`, `7d` or `never`. Default: `log_retention` in `verdict.toml`, or the default of your plan.
         #[arg(long)]
         log_retention: Option<String>,
-        /// Do not save raw stdout/stderr logs anywhere (shorthand for `--log-retention 0`).
+        /// Do not save the run log. Same as `--log-retention 0`.
         #[arg(long)]
         no_logs: bool,
-        /// Disable the private per-repo build cache for this run.
+        /// Do not use the build cache for this run.
         #[arg(long)]
         no_build_cache: bool,
-        /// Stream raw build & benchmark stdout/stderr output live as each step completes.
+        /// Show the build and benchmark output live.
         #[arg(long, short)]
         follow: bool,
-        /// Exit with non-zero status if any candidate is verified slower (99% confidence). Useful for CI PR gates.
+        /// Exit with code 3 if a candidate is slower at 99% confidence. Needs at least 8 rounds.
         #[arg(long)]
         fail_on_regression: bool,
-        /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
+        /// With `--json`, return all profiled symbols, not only the top ones.
         #[arg(long)]
         all_symbols: bool,
-        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 300 bytes.
+        /// With `--json`, return long build and benchmark commands in full.
         #[arg(long)]
         full_commands: bool,
     },
-    /// Initialize Verdict configuration for the current repository.
+    /// Create `verdict.toml` for this repository.
     Init {
-        /// Default baseline branch (auto-detected from repository when omitted).
+        /// Main branch of the repository. Default: detected from git.
         #[arg(long)]
         base: Option<String>,
-        /// Build command (runs once per target before timing, not timed).
+        /// Build command. Default: a suggestion for this project.
         #[arg(long)]
         build: Option<String>,
-        /// Benchmark command to time on each target.
+        /// Benchmark command. Default: a suggestion for this project.
         #[arg(long)]
         bench: Option<String>,
-        /// Physical CPU cores per benchmark.
+        /// Physical cores for each run.
         #[arg(long, default_value_t = 1)]
         cores: u32,
-        /// Overwrite an existing Verdict config file if one is already present.
+        /// Overwrite an existing config file.
         #[arg(long)]
         force: bool,
     },
-    /// View or modify repository settings (`verdict.toml`).
+    /// Show or change the settings in `verdict.toml`.
     #[command(
-        after_help = "Keys:\n  base           Default baseline ref (default: main)\n  build          Build command\n  bench          Benchmark command\n  cores          Physical cores per benchmark (default: 1)\n  rounds         Balanced A/B rounds per run (default: 1)\n  timeout        Optional wall-clock timeout in seconds (default: none)\n  log_retention  Raw log expiry (`0`, `24h`, `7d`, `never`)\n  exclude        Comma-separated patterns excluded from uploads\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set cores 4\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  base           Main branch. `verdict bench` does not use it: pass the baseline as an argument\n  build          Build command\n  bench          Benchmark command\n  cores          Physical cores for each run (default: 1)\n  rounds         A/B rounds for each run (default: 1)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep run logs: `0`, `24h`, `7d` or `never` (default: set by your plan)\n  build_cache    Use the build cache: `true` or `false` (default: true)\n  exclude        Files that are not uploaded. Edit this list in the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
         action: Option<ConfigCmd>,
     },
-    /// List recent benchmark runs and their Report links.
+    /// List your recent runs and their reports.
     #[command(visible_alias = "ls", visible_alias = "history")]
     Runs {
-        /// Maximum number of recent runs to show (paginates automatically; no 100-run cap).
+        /// Number of runs to show.
         #[arg(long, default_value_t = 20)]
         limit: u32,
-        /// Fetch and list every benchmark run in your account history.
+        /// Show all runs.
         #[arg(long)]
         all: bool,
-        /// Show only runs of this repository name.
+        /// Show only the runs of this repository.
         #[arg(long, value_name = "NAME")]
         repo: Option<String>,
-        /// Show only runs with this status (`queued`, `running`, `succeeded`, `failed`, `cancelled`).
+        /// Show only runs with this status: `queued`, `running`, `succeeded`, `failed` or `cancelled`.
         #[arg(long)]
         status: Option<String>,
     },
-    /// Show summary results for a completed run (pass `--json` for structured JSON).
+    /// Show the result of a finished run.
     Results {
-        /// Run ID (e.g. `run_9f0d39a5c5`).
+        /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
-        /// Return every profiled symbol in `--json` output (by default, runs with > 40 symbols show the top high-signal subset with `symbols_total` and `symbols_notice`).
+        /// With `--json`, return all profiled symbols, not only the top ones.
         #[arg(long)]
         all_symbols: bool,
-        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 300 bytes.
+        /// With `--json`, return long build and benchmark commands in full.
         #[arg(long)]
         full_commands: bool,
-        /// Compare each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Reads the run log.
+        /// Also compare each case that the benchmark printed (`go test -bench`, Criterion, Google Benchmark). Needs the run log.
         #[arg(long)]
         cases: bool,
     },
-    /// Inspect live status, queue position, progress, and cost for a run (symmetric with MCP `verdict_status`).
+    /// Show the status, queue position, progress and cost of a run.
     Status {
-        /// Run ID (e.g. `run_9f0d39a5c5`).
+        /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
     },
-    /// Wait for one or more detached runs to complete and print their results.
+    /// Wait until runs finish, then print their results.
     Wait {
-        /// One or more run IDs (e.g. `run_9f0d39a5c5`).
+        /// One or more run IDs.
         #[arg(required = true)]
         run_ids: Vec<String>,
-        /// Maximum seconds to wait before returning a timeout error.
+        /// Stop waiting after this many seconds. The runs continue.
         #[arg(long)]
         timeout: Option<u64>,
-        /// Return every profiled symbol in `--json` output.
+        /// With `--json`, return all profiled symbols, not only the top ones.
         #[arg(long)]
         all_symbols: bool,
-        /// Include full `build_cmd` and `bench_cmd` scripts in `--json` output even when > 300 bytes.
+        /// With `--json`, return long build and benchmark commands in full.
         #[arg(long)]
         full_commands: bool,
     },
-    /// View raw build & benchmark stdout/stderr logs for a run (or follow live if active).
+    /// Show the build and benchmark output of a run.
     Logs {
-        /// Run ID (e.g. `run_9f0d39a5c5`).
+        /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
-        /// Follow live output as steps complete until the run finishes.
+        /// Follow the output until the run finishes.
         #[arg(long, short)]
         follow: bool,
-        /// Show terse phase timeline milestones instead of raw stdout/stderr logs.
+        /// Show the phase events, not the output.
         #[arg(long)]
         events: bool,
-        /// Filter to one phase section (`build`, `bench`, `profile`, `unpack`).
+        /// Show only one phase: `build`, `bench`, `profile` or `unpack`.
         #[arg(long, visible_alias = "step")]
         phase: Option<String>,
-        /// Filter to one side (`baseline` or `candidate`).
+        /// Show only one side: `baseline` or `candidate`.
         #[arg(long)]
         side: Option<String>,
-        /// Filter to one measurement round number (e.g. `--round 1`).
+        /// Show only this round.
         #[arg(long)]
         round: Option<u32>,
-        /// Show only the last N matching lines.
+        /// Show only the last lines, after the other filters.
         #[arg(long, value_name = "LINES")]
         tail: Option<usize>,
-        /// Show only lines that contain this text (case-sensitive, not a regular expression).
+        /// Show only lines that contain this text. Case-sensitive, not a regular expression.
         #[arg(long, value_name = "TEXT")]
         grep: Option<String>,
-        /// Fetch only the last N bytes of the raw log directly from the server.
+        /// Show only the last bytes of the log.
         #[arg(long, value_name = "BYTES")]
         tail_bytes: Option<u64>,
-        /// Start reading at this byte offset in the raw log.
+        /// Start at this byte of the log.
         #[arg(long, value_name = "BYTES")]
         offset: Option<u64>,
-        /// Maximum bytes to fetch when using `--offset`.
+        /// Show at most this many bytes, from `--offset`.
         #[arg(long, value_name = "BYTES")]
         max_bytes: Option<u64>,
-        /// Omit the TLDR result summary at the end of logs.
+        /// Do not print the result after the log.
         #[arg(long)]
         no_summary: bool,
     },
-    /// Create, list, or revoke shareable report links + 1200x630 summary card SVGs.
+    /// Create, list or revoke the public share links of a run.
     Share {
-        /// Run ID (e.g. `run_9f0d39a5c5`). Required unless `--revoke` is passed.
+        /// Run ID, for example `run_9f0d39a5c5`. Not used with `--revoke`.
         run_id: Option<String>,
-        /// Optional extra profiling data to disclose (`none`, `runtime`, `runtime,symbols`).
+        /// Profile to show on the page: `none`, `runtime` or `runtime,symbols`.
         #[arg(long, default_value = "none")]
         include: String,
-        /// Optional human label for this share link.
+        /// Label for this link, shown by `--list`.
         #[arg(long)]
         label: Option<String>,
-        /// Hide the repository name on the public share page and card.
+        /// Hide the repository name on the public page and its image.
         #[arg(long)]
         hide_repo: bool,
-        /// List existing share links for `RUN_ID`.
+        /// List the share links of the run.
         #[arg(long)]
         list: bool,
-        /// Revoke an existing share link by token (e.g. `s_...`).
+        /// Revoke the share link with this token (`s_...`).
         #[arg(long, value_name = "TOKEN")]
         revoke: Option<String>,
     },
-    /// Cancel a queued or running benchmark job.
+    /// Cancel a queued or running run.
     Cancel {
-        /// Run ID (e.g. `run_9f0d39a5c5`).
+        /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
     },
-    /// Open the Verdict dashboard or a specific Report in your browser.
+    /// Open a report or the dashboard in your browser.
     Open {
-        /// Optional run ID (e.g. `run_9f0d39a5c5`). Opens the dashboard if omitted.
+        /// Run ID of the report. Default: open the dashboard.
         run_id: Option<String>,
     },
-    /// Sign in to Verdict via your browser.
+    /// Sign in with your browser.
     Login {
-        /// Print the sign-in URL without automatically opening a browser.
+        /// Print the link and do not open the browser.
         #[arg(long)]
         no_browser: bool,
     },
-    /// Show the currently signed-in Verdict account and plan.
+    /// Show your account, plan and credits.
     Whoami,
-    /// Sign out and remove saved Verdict credentials from this machine.
+    /// Sign out on this machine.
     Logout,
-    /// Show your available Verdict compute credits and plan.
+    /// Show your plan, credits and additional usage.
     Balance,
-    /// Compare all Verdict plans, limits, and pricing in a clean table.
+    /// Compare the plans: prices, credits and limits.
     Plans {
-        /// Render the comparison table as GitHub-flavored Markdown.
+        /// Print the table as Markdown.
         #[arg(long)]
         markdown: bool,
     },
-    /// Show your plan and additional usage. Billing changes happen in the browser.
+    /// Show your plan, or open the browser to change it.
     Plan {
         #[command(subcommand)]
         action: Option<PlanCmd>,
     },
-    /// Manage scoped API tokens for CI and coding agents.
+    /// Manage API tokens for CI and coding agents.
     Tokens {
         #[command(subcommand)]
         action: Option<TokensCmd>,
     },
-    /// Install or print the Verdict Agent Skill (Claude Code & agentskills.io).
+    /// Install, update or print the Verdict skills for coding agents.
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
     },
-    /// Run the authenticated stdio MCP server (exposes benchmark tools and the Agent Skill).
+    /// Run the MCP server on stdin and stdout, or add it to your AI clients.
     Mcp {
         #[command(subcommand)]
         action: Option<McpCmd>,
     },
-    /// Write a GitHub Actions PR benchmark workflow (`<repo-root>/.github/workflows/verdict.yml`).
+    /// Write `.github/workflows/verdict.yml`, which benchmarks each pull request.
     InitCi {
-        /// Optional spending cap in USD for each pull request run (no cap by default).
+        /// Spending limit in USD for each run of the workflow. Default: none.
         #[arg(long, value_name = "USD")]
         max_usd: Option<f64>,
-        /// Overwrite an existing workflow file if one is already present.
+        /// Overwrite an existing workflow file.
         #[arg(long)]
         force: bool,
     },
-    /// Run a local diagnostic check (auth, API connectivity, repo config, balance).
+    /// Check the API connection, the sign-in, the config and the installed skills.
     Doctor,
-    /// Update the Verdict CLI to the latest verified release.
+    /// Update the CLI to the latest release.
     #[command(visible_alias = "upgrade")]
     Update {
-        /// Check for updates without modifying the installed binary.
+        /// Check for an update and do not install it.
         #[arg(long)]
         check: bool,
-        /// Reinstall even if already on the latest version.
+        /// Install again if the version is current. Also overwrites skill files that you changed.
         #[arg(long)]
         force: bool,
-        /// Install a specific release tag (e.g. v0.1.0).
+        /// Install this release, for example `v0.1.0`.
         #[arg(long = "version", value_name = "TAG")]
         target_version: Option<String>,
-        /// Build and atomically install from a local git checkout instead of GitHub Releases.
+        /// Build and install from a local checkout of the CLI repository.
         #[arg(long, value_name = "DIR", num_args = 0..=1, require_equals = false)]
         from_source: Option<Option<PathBuf>>,
         /// Override the GitHub repository (owner/repo) used for releases.
         #[arg(long, hide = true)]
         repo: Option<String>,
     },
-    /// Generate shell completion scripts (`zsh`, `bash`, `fish`, `elvish`, `powershell`).
+    /// Print a completion script for your shell.
     Completions {
-        /// Target shell.
+        /// Shell name.
         shell: Shell,
     },
-    /// Generate or install the `man verdict` manual page.
+    /// Print or install the manual pages.
     Man {
-        /// Install `verdict.1` into your local manpath so `man verdict` works immediately.
+        /// Install the pages for `man verdict`.
         #[arg(long)]
         install: bool,
     },
@@ -368,47 +368,47 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// Print all current repository settings.
+    /// Show the settings.
     List,
-    /// Read a single setting (`base`, `build`, `bench`, `cores`, `rounds`, `timeout`, `log_retention`, `exclude`).
+    /// Show one setting.
     Get {
-        /// Setting key name.
+        /// Name of the setting. `verdict help config` lists the names.
         key: String,
     },
-    /// Set a repository setting and save `verdict.toml`.
+    /// Change a setting.
     Set {
-        /// Setting key name.
+        /// Name of the setting. `verdict help config` lists the names.
         key: String,
-        /// New value for the setting.
+        /// New value.
         value: String,
     },
-    /// Reset a setting back to its default value.
+    /// Reset a setting to its default.
     Unset {
-        /// Setting key name.
+        /// Name of the setting. `verdict help config` lists the names.
         key: String,
     },
-    /// Print the path to `verdict.toml`.
+    /// Print the path of the config file.
     Path,
 }
 
 #[derive(Subcommand)]
 enum PlanCmd {
-    /// Show your current plan and subscription status.
+    /// Show your plan, subscription and credits.
     Status,
-    /// Open the checkout for a paid plan (`pro` or `max`) in your browser.
+    /// Open the checkout for a paid plan in your browser.
     #[command(visible_alias = "upgrade", visible_alias = "switch")]
     Subscribe {
-        /// Target plan (`pro` or `max`).
+        /// `pro` or `max`.
         plan: String,
-        /// Print the checkout URL without automatically opening your browser.
+        /// Print the link and do not open the browser.
         #[arg(long)]
         no_browser: bool,
     },
-    /// Show additional usage (Pro and Max plans) and the link to change it.
+    /// Show your additional usage and its limit (Pro and Max).
     Usage,
-    /// Open the billing page in your browser to change your plan, subscription or additional usage.
+    /// Open the billing page in your browser.
     Manage {
-        /// Print the billing page URL without automatically opening your browser.
+        /// Print the link and do not open the browser.
         #[arg(long)]
         no_browser: bool,
     },
@@ -416,29 +416,29 @@ enum PlanCmd {
 
 #[derive(Subcommand)]
 enum TokensCmd {
-    /// List API tokens (active and revoked).
+    /// List your API tokens, also the revoked ones.
     List,
-    /// Create a new API token.
+    /// Create an API token.
     Create {
-        /// Human label for the token (e.g. `github-ci`, `claude-agent`).
+        /// Name of the token, for example `github-ci`.
         #[arg(long)]
         name: String,
     },
-    /// Revoke an API token by numeric ID.
+    /// Revoke an API token.
     Revoke {
-        /// Numeric token ID from `verdict tokens list`.
+        /// Token ID from `verdict tokens list`.
         id: i64,
     },
 }
 
 #[derive(Subcommand)]
 enum McpCmd {
-    /// Add the MCP server to the AI clients on this machine (Claude Code, Codex, Cursor).
+    /// Add the server to the AI clients on this machine: Claude Code, Codex and Cursor.
     Install {
-        /// Add the server to one client only: `claude`, `codex` or `cursor`.
+        /// Add it to one client only: `claude`, `codex` or `cursor`.
         #[arg(long)]
         client: Option<String>,
-        /// Print the configuration entry for another client. Changes nothing.
+        /// Print the configuration entry for another client and change nothing.
         #[arg(long)]
         print: bool,
     },
@@ -446,30 +446,30 @@ enum McpCmd {
 
 #[derive(Subcommand)]
 enum SkillCmd {
-    /// Install the `verdict-benchmark` and `verdict-benchmark-quality` skills for Claude Code and Agent Skills clients.
+    /// Install the skills for Claude Code and other agents.
     Install {
-        /// Install into the current repository root (`.agents/skills/` and `.claude/skills/`) instead of `~`.
+        /// Install into this repository, not into your home folder.
         #[arg(long)]
         project: bool,
-        /// Target client directories: `all` (default), `agents` (`.agents/skills`), or `claude` (`.claude/skills`).
+        /// Folders to install into: `all`, `agents` (`.agents/skills`) or `claude` (`.claude/skills`).
         #[arg(long, default_value = "all")]
         target: String,
-        /// Overwrite skill files that have local modifications.
+        /// Overwrite skill files that you changed.
         #[arg(long)]
         force: bool,
     },
-    /// Sync already-installed agent skill folders with this CLI's latest skills (auto-updates unmodified files; prompts on local edits).
+    /// Update the installed skills to the version of this CLI. Asks before it overwrites a file that you changed.
     Sync {
-        /// Overwrite skill files that have local modifications without prompting.
+        /// Overwrite files that you changed and do not ask.
         #[arg(long)]
         force: bool,
     },
-    /// Print an embedded skill file to stdout.
+    /// Print a skill file.
     Print {
-        /// Skill name: `verdict-benchmark` (default) or `verdict-benchmark-quality`.
+        /// Skill name: `verdict-benchmark` or `verdict-benchmark-quality`.
         #[arg(default_value = "verdict-benchmark")]
         name: String,
-        /// File inside the skill, such as `references/go.md` (default `SKILL.md`).
+        /// File in the skill, for example `references/go.md`.
         #[arg(default_value = "SKILL.md")]
         file: String,
     },
@@ -661,7 +661,7 @@ impl AdditionalUsage {
                 "Update your payment method and pay {} on the billing page. Run `verdict plan manage` to open it.",
                 fmt_usd(self.failed_microusd)
             ),
-            "on" => "No action is necessary. To change or turn off additional usage, run `verdict plan manage`."
+            "on" => "To change or turn off additional usage, run `verdict plan manage`."
                 .into(),
             "limit_reached" => "The payment is in progress. Try again in a minute.".into(),
             "payment_pending" => {
@@ -800,7 +800,7 @@ fn no_funds_hint(bal: &Value) -> String {
         );
     }
     match usage.state.as_str() {
-        "payment_pending" => "You reached your additional usage limit. The payment is in progress. Then turn additional usage on again on the billing page (`verdict plan manage`).".into(),
+        "payment_pending" => "You reached your additional usage limit. The payment is in progress. When it is done, turn additional usage on again on the billing page (`verdict plan manage`).".into(),
         "limit_reached" => "You reached your additional usage limit. The payment for the last block is in progress. Try again in a minute.".into(),
         _ if usage.available && usage.limit_usd > 0 => "You used the credits of this billing period. Additional usage is off. Turn it on on the billing page to continue (`verdict plan manage`).".into(),
         _ if usage.available => format!(
@@ -885,17 +885,17 @@ fn strip_terminal_escapes(raw: &str) -> String {
 
 fn parse_max_usd_microusd(usd: f64) -> Result<u64, String> {
     if !usd.is_finite() || usd <= 0.0 {
-        return Err("Invalid `--max-usd`: must be a positive dollar amount.".into());
+        return Err("Invalid `--max-usd`: use an amount of more than 0.".into());
     }
     if usd > 100_000.0 {
         return Err(
-            "Invalid `--max-usd`: maximum allowed spend cap is $100,000.00 (omit `--max-usd` for no cap)."
+            "Invalid `--max-usd`: the maximum is 100000. Omit the flag for no limit."
                 .into(),
         );
     }
     let micro = (usd * 1_000_000.0).round() as u64;
     if micro == 0 {
-        return Err("Invalid `--max-usd`: must be at least $0.000001.".into());
+        return Err("Invalid `--max-usd`: use at least 0.000001.".into());
     }
     Ok(micro)
 }
@@ -904,24 +904,24 @@ fn friendly_stop_reason(raw: &str) -> String {
     let clean = strip_terminal_escapes(raw);
     let trimmed = clean.trim();
     match trimmed {
-        "spend_cap_reached" => "Spend limit (`--max-usd`) reached".into(),
+        "spend_cap_reached" => "Spending limit (`--max-usd`) reached".into(),
         "out_of_credits" => {
-            "The credits are used (Pro and Max: `verdict plan usage`; Free: `verdict plan subscribe pro`)"
+            "Out of credits (see `verdict balance`)"
                 .into()
         }
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "The run reached the run-duration limit of your plan (`verdict plans` shows the limits of each plan)"
+            "Time limit of your plan reached (see `verdict plans`)"
                 .into()
         }
-        "worker_lost" => "Interrupted by an infrastructure issue (not charged; please retry)".into(),
+        "worker_lost" => "Interrupted by an infrastructure issue (not charged, run it again)".into(),
         other
             if other.starts_with("create tmpfs workspace")
                 || other.starts_with("infra_error")
                 || (other.contains("git fetch") && other.contains("from bundle failed")) =>
         {
-            "Interrupted by an infrastructure issue (not charged; please retry)".into()
+            "Interrupted by an infrastructure issue (not charged, run it again)".into()
         }
         other => other.replace('\r', " "),
     }
@@ -968,12 +968,12 @@ fn run(cli: Cli) -> Result<(), String> {
     if let Some(ref dir) = cli.repo_path {
         if !dir.is_dir() {
             return Err(format!(
-                "`-C` / `--repo-path` `{}` is not an existing directory.",
+                "`--repo-path`: `{}` is not a directory.",
                 dir.display()
             ));
         }
         std::env::set_current_dir(dir)
-            .map_err(|e| format!("Failed to change directory to `{}`: {e}", dir.display()))?;
+            .map_err(|e| format!("Could not open the directory `{}`: {e}", dir.display()))?;
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let repo_root = resolve_repo_root(&cwd);
@@ -986,12 +986,12 @@ fn run(cli: Cli) -> Result<(), String> {
             force,
         } => {
             if *cores == 0 {
-                return Err("Invalid `--cores 0`: must be at least 1.".into());
+                return Err("Invalid `--cores 0`: use at least 1.".into());
             }
             let (existing_path, exists) = resolve_config_path(&repo_root);
             if exists && !*force {
                 return Err(format!(
-                    "Config already exists at {}. Pass `--force` to overwrite, or edit with `verdict config set <key> <value>`.",
+                    "{} already exists. Change it with `verdict config set <key> <value>`, or pass `--force` to overwrite it.",
                     existing_path.display()
                 ));
             }
@@ -1049,7 +1049,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 ConfigCmd::List => {
                     let cfg = RepoConfig::load(&repo_root)?.ok_or_else(|| {
-                        "No Verdict config found in this repo. Run `verdict init` or `verdict config set <key> <value>`."
+                        "This repository has no `verdict.toml`. Run `verdict init` to create it."
                             .to_string()
                     })?;
                     if cli.json {
@@ -1081,7 +1081,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 ConfigCmd::Get { key } => {
                     let cfg = RepoConfig::load(&repo_root)?.ok_or_else(|| {
-                        "No Verdict config found in this repo. Run `verdict init` or `verdict config set <key> <value>`."
+                        "This repository has no `verdict.toml`. Run `verdict init` to create it."
                             .to_string()
                     })?;
                     let val = cfg.get_key(key)?;
@@ -1099,7 +1099,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     if key.trim().eq_ignore_ascii_case("exclude") {
                         let (cfg_path, _) = resolve_config_path(&repo_root);
                         return Err(format!(
-                            "`exclude` is a list of upload-exclusion patterns. Edit {} directly so you don't accidentally remove default secret exclusions (or run `verdict config unset exclude` to restore defaults).",
+                            "`exclude` is a list. Edit it in {}, or run `verdict config unset exclude` to restore the default.",
                             cfg_path.display()
                         ));
                     }
@@ -1200,7 +1200,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     _ => {}
                 }
             }
-            Err("Sign-in timed out. Please run `verdict login` again.".into())
+            Err("Sign-in timed out. Run `verdict login` again.".into())
         }
         Cmd::Whoami => {
             let as_json = cli.json;
@@ -1263,9 +1263,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap(),
                 );
             } else if removed && revoked {
-                safe_println("Signed out, revoked session token, and removed saved Verdict credentials.");
+                safe_println("Signed out.");
             } else if removed {
-                safe_println("Signed out and removed saved Verdict credentials (server token revocation skipped or offline).");
+                safe_println("Signed out on this machine. Verdict could not revoke the token on the server.");
             } else {
                 safe_println("Already signed out.");
             }
@@ -1280,7 +1280,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let as_json = cli.json;
             let (api, _) = resolve_client(&cli)?;
             if !*all && *limit == 0 {
-                return Err("Invalid `--limit 0`: must be at least 1 (or pass `--all`).".into());
+                return Err("Invalid `--limit 0`: use at least 1, or pass `--all`.".into());
             }
             let filters = verdict_cli::runs_filter_query(repo.as_deref(), status.as_deref())?;
             let target = if *all { usize::MAX } else { *limit as usize };
@@ -1333,7 +1333,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             if jobs.is_empty() {
-                println!("No benchmark runs yet. Start one with `verdict bench <BASE> <CANDIDATE>`.");
+                println!("No runs yet. Start one with `verdict bench <BASE> <CANDIDATE>`.");
                 return Ok(());
             }
             println!(
@@ -1354,12 +1354,12 @@ fn run(cli: Cli) -> Result<(), String> {
             if has_more_remaining {
                 if let Some(t) = total {
                     println!(
-                        "\nShowing {} of {t} runs. Pass `--limit {t}` or `--all` to list all runs.",
+                        "\nShowing {} of {t} runs. Pass `--all` to show all.",
                         jobs.len()
                     );
                 } else {
                     println!(
-                        "\nShowing {} runs (more exist). Pass `--all` to list all runs.",
+                        "\nShowing {} runs. Pass `--all` to show all.",
                         jobs.len()
                     );
                 }
@@ -1382,7 +1382,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     serde_json::to_string_pretty(&sanitize_run_json(&res)).unwrap()
                 );
             } else if matches!(status, "succeeded" | "failed") {
-                println!("Run {run_id} already finished ({status}); nothing to cancel.");
+                println!("Run {run_id} already finished ({status}).");
             } else {
                 println!("Run {run_id}: {status}");
             }
@@ -1433,7 +1433,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let tok = res["token"].as_str().unwrap_or("");
                         println!("Created token #{id} ({name}):");
                         println!("  {tok}");
-                        println!("\nSave this token now — it will not be shown again.");
+                        println!("\nSave this token now. Verdict does not show it again.");
                     }
                     Ok(())
                 }
@@ -1524,7 +1524,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 (
                                     false,
                                     format!(
-                                        "base branch `{}` not found in git repo ({})",
+                                        "the `base` branch `{}` does not exist ({})",
                                         c.base,
                                         cfg_path.display()
                                     ),
@@ -1541,17 +1541,17 @@ fn run(cli: Cli) -> Result<(), String> {
                                 )
                             }
                         }
-                        Ok(None) => (true, "none (run `verdict init` to create verdict.toml)".into()),
+                        Ok(None) => (true, "none (run `verdict init` to create it)".into()),
                         Err(e) => {
                             any_failed = true;
                             (false, e)
                         }
                     }
                 } else {
-                    (true, "none (run `verdict init` to create verdict.toml)".into())
+                    (true, "none (run `verdict init` to create it)".into())
                 }
             } else {
-                (true, "not inside a git repository".into())
+                (true, "not in a git repository".into())
             };
 
             // Check whether any installed Agent Skill file is stale compared to this CLI binary.
@@ -1605,7 +1605,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "git_repo": {
                                 "ok": is_git,
                                 "root": if is_git { Some(repo_root.display().to_string()) } else { None },
-                                "detail": if is_git { None } else { Some("Not inside a git repository (pass `-C <dir>` to target a repository).") },
+                                "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
                             },
                             "config": {"ok": cfg_ok, "detail": cfg_detail},
                             "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
@@ -1645,7 +1645,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     );
                 } else {
-                    println!("Git repo      not inside a git repository (pass `-C <dir>` to target one)");
+                    println!("Git repo      none (pass `-C <dir>` to select one)");
                 }
                 if skill_status == "warn" {
                     println!("Agent Skill   WARN ({skill_detail})");
@@ -1655,7 +1655,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if cli.json {
                     return Err(SILENT_JSON_FAIL.into());
                 }
-                return Err("One or more diagnostic checks failed.".into());
+                return Err("One or more checks failed.".into());
             }
             Ok(())
         }
@@ -1690,7 +1690,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let man = Man::new(cmd.clone()).date("2026-12-19");
             let mut buf: Vec<u8> = Vec::new();
             man.render(&mut buf)
-                .map_err(|e| format!("render man page: {e}"))?;
+                .map_err(|e| format!("Could not create the manual page: {e}"))?;
             if *install {
                 let man_dir = if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
                     && !xdg.trim().is_empty()
@@ -1701,16 +1701,16 @@ fn run(cli: Cli) -> Result<(), String> {
                         .ok()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
-                            "HOME environment variable is not set; cannot determine manpath."
+                            "`HOME` is not set, so there is no folder for the manual pages."
                                 .to_string()
                         })?;
                     PathBuf::from(home).join(".local/share/man/man1")
                 };
                 fs::create_dir_all(&man_dir)
-                    .map_err(|e| format!("mkdir {}: {e}", man_dir.display()))?;
+                    .map_err(|e| format!("Could not create `{}`: {e}", man_dir.display()))?;
                 let main_target = man_dir.join("verdict.1");
                 fs::write(&main_target, &buf)
-                    .map_err(|e| format!("write {}: {e}", main_target.display()))?;
+                    .map_err(|e| format!("Could not write `{}`: {e}", main_target.display()))?;
                 let mut count = 1usize;
                 for sub in cmd.get_subcommands() {
                     if sub.is_hide_set() {
@@ -1730,13 +1730,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 println!("Installed {count} man pages to {}", man_dir.display());
                 println!(
-                    "Run `man verdict` (or add `export MANPATH=\"{}:$MANPATH\"` to your shell profile).",
+                    "Run `man verdict`. If it finds no page, add `export MANPATH=\"{}:$MANPATH\"` to your shell profile.",
                     man_dir.parent().unwrap_or(&man_dir).display()
                 );
             } else {
                 io::stdout()
                     .write_all(&buf)
-                    .map_err(|e| format!("write stdout: {e}"))?;
+                    .map_err(|e| format!("Could not write the output: {e}"))?;
             }
             Ok(())
         }
@@ -1770,7 +1770,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     );
                 }
                 println!(
-                    "{:<19}${:.4} / physical core-min",
+                    "{:<19}${:.4} / core-min",
                     "Rate",
                     rate / 1_000_000.0
                 );
@@ -1894,7 +1894,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     println!("|{}|", fmt_row(r));
                 }
                 println!("+{sep}+");
-                println!("\nOne rate for all plans: $0.0025 for each physical core-minute. Queue time is free.");
+                println!("\nAll plans have the same rate, which `verdict balance` shows. Queue time is free.");
                 println!("Change your plan: `verdict plan subscribe <pro|max>`  ·  Additional usage (Pro and Max): `verdict plan usage`");
             }
             Ok(())
@@ -1920,7 +1920,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         "{:<19}{}",
                         "Subscription",
                         if cancel_end {
-                            "canceling at period end (`verdict plan manage` to keep it)"
+                            "ends with this billing period (`verdict plan manage` to keep it)"
                         } else {
                             status
                         }
@@ -2033,7 +2033,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (Some(s), _) => Some(s.clone()),
                 (None, Some(path)) => {
                     let raw = fs::read_to_string(path).map_err(|e| {
-                        format!("Failed to read `--build-file` `{}`: {e}", path.display())
+                        format!("Could not read `--build-file` `{}`: {e}", path.display())
                     })?;
                     Some(raw.trim_end().to_string())
                 }
@@ -2043,7 +2043,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (Some(s), _) => Some(s.clone()),
                 (None, Some(path)) => {
                     let raw = fs::read_to_string(path).map_err(|e| {
-                        format!("Failed to read `--bench-file` `{}`: {e}", path.display())
+                        format!("Could not read `--bench-file` `{}`: {e}", path.display())
                     })?;
                     if raw.trim().is_empty() {
                         return Err(format!(
@@ -2116,7 +2116,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         c
                     } else {
                         return Err(
-                            "No Verdict config found. Run `verdict init` or pass `--bench` (and optionally `--build`)."
+                            "There is no benchmark command. Run `verdict init` or pass `--bench`."
                                 .into(),
                         );
                     }
@@ -2125,11 +2125,11 @@ fn run(cli: Cli) -> Result<(), String> {
 
             // Syntax-only input validation (all plan/credit/quota rules are enforced exclusively by the API service)
             if cfg.base.trim().is_empty() {
-                return Err("Invalid BASE target: cannot be empty.".into());
+                return Err("The baseline is empty. Pass a git ref, `.` or the path of a git worktree.".into());
             }
             if cfg.bench.trim().is_empty() {
                 return Err(
-                    "Invalid configuration: `bench` command is empty. Set it with `verdict config set bench \"...\"` or pass `--bench`."
+                    "The benchmark command is empty. Set it with `verdict config set bench \"...\"` or pass `--bench`."
                         .into(),
                 );
             }
@@ -2141,20 +2141,20 @@ fn run(cli: Cli) -> Result<(), String> {
             let cfg = cfg;
             if cfg.rounds == 0 || cfg.rounds > 500 {
                 return Err(format!(
-                    "Invalid `--rounds {}`: must be between 1 and 500.",
+                    "Invalid `--rounds {}`: use 1 to 500.",
                     cfg.rounds
                 ));
             }
             let effective_rounds = cfg.rounds;
             if *fail_on_regression && effective_rounds < 8 {
                 return Err(format!(
-                    "`--fail-on-regression` requires at least 8 rounds for 99% confidence (got {effective_rounds}). Pass `--rounds 10`."
+                    "`--fail-on-regression` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
                 ));
             }
             let effective_timeout = cfg.timeout.unwrap_or(0);
             if effective_timeout > 604_800 {
                 return Err(format!(
-                    "Invalid `--timeout {effective_timeout}`: maximum is 604800 seconds (7 days), or 0 for no timeout."
+                    "Invalid `--timeout {effective_timeout}`: use 10 to 604800 seconds, or 0 for no limit."
                 ));
             }
             let effective_log_retention_sec: Option<i64> = if *no_logs {
@@ -2168,11 +2168,11 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             if effective_timeout > 0 && effective_timeout < 10 {
                 return Err(format!(
-                    "Invalid `--timeout {effective_timeout}`: must be 0 (no timeout) or at least 10 seconds."
+                    "Invalid `--timeout {effective_timeout}`: use 10 to 604800 seconds, or 0 for no limit."
                 ));
             }
             if cfg.cores == 0 {
-                return Err("Invalid `--cores 0`: must be at least 1.".into());
+                return Err("Invalid `--cores 0`: use at least 1.".into());
             }
             let profile_wire = match profile {
                 Some(p) => parse_profile_spec(p, false)?,
@@ -2196,7 +2196,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         "runtime"
                     };
                     return Err(format!(
-                        "Cannot `--share {needed}` without collecting it. Pass `--profile {needed}` as well."
+                        "`--share {needed}` needs that profile. Pass `--profile {needed}` too."
                     ));
                 }
             }
@@ -2205,11 +2205,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => None,
             };
             if *detach && *local {
-                return Err("`--detach` cannot be combined with `--local`.".into());
+                return Err("`--detach` does not work with `--local`.".into());
             }
             if *detach && (*fail_on_regression || share_wire.is_some()) {
                 return Err(
-                    "`--detach` cannot be combined with `--fail-on-regression` or `--share` (asynchronous submission exits before results exist). Remove `--detach`, or run `verdict results` / `verdict share` after completion."
+                    "`--detach` does not work with `--fail-on-regression` or `--share`. Remove `--detach`, or run `verdict results` or `verdict share` when the run is finished."
                         .into(),
                 );
             }
@@ -2233,7 +2233,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let min_total = count.saturating_mul(100);
                     if total < min_total {
                         return Err(format!(
-                            "`--max-usd` must be at least {} for {} candidate(s) ($0.0001 per candidate).",
+                            "`--max-usd` is too low. Use at least {} for {} candidate(s).",
                             fmt_usd(min_total as i64),
                             count
                         ));
@@ -2253,7 +2253,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if interactive {
                 for dup in &duplicate_candidates {
                     safe_eprintln(&format!(
-                        "⚠ Note        Duplicate candidate `{dup}` omitted (running once instead of twice)."
+                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs one time."
                     ));
                 }
             }
@@ -2311,7 +2311,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     && deduped_candidates.len() as u64 > max
                 {
                     return Err(format!(
-                        "Your {} plan supports up to {max} candidate{} per benchmark (requested {}). Split the candidates into smaller runs, or run `verdict plans` to compare the plans.",
+                        "Your {} plan supports up to {max} candidate{} in one command, not {}. Use fewer candidates, or run `verdict plans` to compare the plans.",
                         title_plan(plan),
                         if max == 1 { "" } else { "s" },
                         deduped_candidates.len()
@@ -2337,7 +2337,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let target_desc = if candidate_targets.len() == 1 {
                     candidate_targets[0].label().to_string()
                 } else {
-                    format!("{} competing candidates", candidate_targets.len())
+                    format!("{} candidates", candidate_targets.len())
                 };
                 let prof_desc = profile
                     .as_deref()
@@ -2448,7 +2448,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     {
                         let short = &art.base_commit_sha[..art.base_commit_sha.len().min(7)];
                         let note_line = format!(
-                            "⚠ Note        `{}` and `{label}` resolve to the same commit ({short}); use `.` to diff against uncommitted changes.",
+                            "⚠ Note        `{}` and `{label}` are the same commit ({short}). Use `.` to test your uncommitted changes.",
                             base_target.label()
                         );
                         safe_eprintln(&note_line);
@@ -2615,13 +2615,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     if prep.bundle_bytes.len() > MAX_BUNDLE_BYTES {
                         let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
                         return Err(format!(
-                            "Packaged bundle for `{}` is {mb:.1} MiB, which exceeds the 64 MiB upload limit. Exclude large build artifacts or datasets in `verdict.toml`.",
+                            "The packaged code of `{}` is {mb:.1} MiB. The upload limit is 64 MiB. Add large files to `exclude` in `verdict.toml`.",
                             prep.label
                         ));
                     }
                     if !*as_json && !prep.art.skipped_submodules.is_empty() {
                         eprintln!(
-                            "▸ Note        Git submodules are not bundled: {}",
+                            "▸ Note        Git submodules are not uploaded: {}",
                             prep.art.skipped_submodules.join(", ")
                         );
                     }
@@ -2654,7 +2654,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
                     if hits >= 2 || (!require_double_ctrlc && hits >= 1) {
                         if interactive {
-                            eprintln!("▸ Cancelling  Cancelling active run(s) before exit...");
+                            eprintln!("▸ Cancelling  stopping the active runs...");
                         }
                         for (_, jid) in &submitted {
                             let _ = api.post_json::<_, Value>(&format!("/v1/jobs/{jid}/cancel"), &json!({}));
@@ -2701,9 +2701,9 @@ fn run(cli: Cli) -> Result<(), String> {
                                 let _ = io::stderr().flush();
                             }
                         })?;
-                    let job_id = job["id"].as_str().ok_or("missing job id")?.to_string();
+                    let job_id = job["id"].as_str().ok_or("Verdict returned no run ID. Try again.")?.to_string();
                     if tty {
-                        eprint!("\r\x1b[2K▸ Uploading   bundle for {job_id}...");
+                        eprint!("\r\x1b[2K▸ Uploading   code for {job_id}...");
                         let _ = io::stderr().flush();
                     }
                     let upload_res = if let Some(ref u) = upload_url {
@@ -2722,7 +2722,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             eprint!("\r\x1b[2K");
                             let _ = io::stderr().flush();
                         }
-                        return Err(format!("Bundle upload failed (cancelled {job_id}): {e}"));
+                        return Err(format!("The code upload failed, so run {job_id} is cancelled. {e}"));
                     }
                     if interactive {
                         if tty {
@@ -2928,7 +2928,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                     Err(e) => {
                                         if let Ok(mut s) = state_bg.lock() {
                                             s.fatal_err = Some(format!(
-                                                "Lost connection while monitoring `{job_id}` ({e}). Your run is still active on Verdict — follow it with `verdict logs -f {job_id}` or inspect `verdict results {job_id}`."
+                                                "Lost connection while monitoring `{job_id}`. {e} The run continues: follow it with `verdict logs -f {job_id}`."
                                             ));
                                             s.dirty = true;
                                         }
@@ -2988,7 +2988,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         } else if keys.confirm_no {
                             warned_ctrlc = false;
                             sig_count.store(0, Ordering::SeqCst);
-                            log_view.print_notice("▸ Continuing  keeping run active...");
+                            log_view.print_notice("▸ Continuing  the run continues");
                         }
                     }
                     if user_detached {
@@ -3001,12 +3001,12 @@ fn run(cli: Cli) -> Result<(), String> {
                             .map(|(_, (_, jid))| jid.as_str())
                             .collect();
                         safe_eprintln(&format!(
-                            "✓ Detached    Keeping active run(s) running on Verdict: {}",
+                            "✓ Detached    These runs continue: {}",
                             active_ids.join(", ")
                         ));
                         if let Some(first) = active_ids.first() {
                             safe_eprintln(&format!(
-                                "              Inspect with `verdict logs -f {first}` or `verdict results {first}`."
+                                "              Follow with `verdict logs -f {first}`. Get the result with `verdict wait {first}`."
                             ));
                         }
                         return Ok(());
@@ -3020,7 +3020,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             log_view.set_visible(false);
                         }
                         log_view.print_notice(
-                            "⚠ Interrupt   Cancel active run(s)? Press [y] or Ctrl-C again to cancel, [d] to detach (keeps running), [n] to keep watching.",
+                            "⚠ Interrupt   Cancel the active runs? [y] or Ctrl-C: cancel · [d]: detach, the runs continue · [n]: keep watching",
                         );
                     } else if user_confirmed_cancel
                         || hits >= 2
@@ -3029,7 +3029,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         stop_poller.store(true, Ordering::Relaxed);
                         log_view.finish_before_summary();
                         if interactive {
-                            safe_eprintln("▸ Cancelling  Cancelling active run(s) before exit...");
+                            safe_eprintln("▸ Cancelling  stopping the active runs...");
                         }
                         let mut cancelled_ids = Vec::new();
                         for (i, (_, jid)) in submitted.iter().enumerate() {
@@ -3083,7 +3083,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 if interactive {
                                     let cpu = cur["worker_cpu_model"]
                                         .as_str()
-                                        .unwrap_or("isolated bare metal");
+                                        .unwrap_or("bare metal");
                                     let exec_line = if submitted.len() == 1 {
                                         format!("▸ Running on  {cpu}")
                                     } else {
@@ -3149,8 +3149,8 @@ fn run(cli: Cli) -> Result<(), String> {
                                             format!("▸ Queued      position in queue: {p}"),
                                         ),
                                         None => (
-                                            format!("{spin} Queued      waiting for bare-metal lane · {q_elapsed}"),
-                                            "▸ Queued      waiting for bare-metal lane".into(),
+                                            format!("{spin} Queued      waiting for a free machine · {q_elapsed}"),
+                                            "▸ Queued      waiting for a free machine".into(),
                                         ),
                                     };
                                     (tl, key, ntl)
@@ -3377,7 +3377,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             && raw_reason.contains("from bundle failed"));
                     if is_infra {
                         return Err(
-                            "Run interrupted by an infrastructure issue; you were not charged. Please retry."
+                            "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
                                 .into(),
                         );
                     }
@@ -3393,7 +3393,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         && item.job["log_retention_sec"].as_i64().unwrap_or(86_400) != 0;
                     if has_logs {
                         return Err(format!(
-                            "Run failed: {friendly}\nRun `verdict logs {run_id}` to inspect the full build and benchmark logs."
+                            "Run failed: {friendly}\nRun `verdict logs {run_id}` to see the output."
                         ));
                     }
                     return Err(format!("Run failed: {friendly}"));
@@ -3404,7 +3404,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     && r["verdict"]["verdict_label"].as_str() == Some("Slower")
                 {
                     return Err(format!(
-                        "Performance regression detected for `{}` (99% confidence slower).",
+                        "Performance regression detected. Slower at 99% confidence: `{}`.",
                         item.label
                     ));
                 }
@@ -3535,7 +3535,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .collect();
                 if !regressed.is_empty() {
                     return Err(format!(
-                        "Performance regression detected for: {} (99% confidence slower).",
+                        "Performance regression detected. Slower at 99% confidence: {}.",
                         regressed.join(", ")
                     ));
                 }
@@ -3606,26 +3606,26 @@ fn run(cli: Cli) -> Result<(), String> {
                         let st = job["status"].as_str().unwrap_or("unknown");
                         let msg = match st {
                             "awaiting_upload" => format!(
-                                "Run {run_id} is awaiting its code upload. Results appear once it finishes."
+                                "Run {run_id} waits for its code upload. Run `verdict wait {run_id}` to get the result."
                             ),
                             "queued" => match job["queue_position"].as_u64() {
                                 Some(pos) => format!(
-                                    "Run {run_id} is queued (position {pos}). Results appear once it finishes."
+                                    "Run {run_id} is queued (position {pos}). Run `verdict wait {run_id}` to get the result."
                                 ),
                                 None => format!(
-                                    "Run {run_id} is queued. Results appear once it finishes."
+                                    "Run {run_id} is queued. Run `verdict wait {run_id}` to get the result."
                                 ),
                             },
                             "running" | "terminating" => format!(
-                                "Run {run_id} is still running. Results appear once it finishes."
+                                "Run {run_id} is not finished. Run `verdict wait {run_id}` to get the result."
                             ),
                             "failed" | "cancelled" => {
                                 let reason = friendly_stop_reason(
                                     job["status_reason"].as_str().unwrap_or("failed"),
                                 );
-                                format!("Run {run_id} ended ({st}: {reason}) with no benchmark result.")
+                                format!("Run {run_id} has no result ({st}: {reason}).")
                             }
-                            _ => format!("No result available yet for run {run_id} (status: {st})."),
+                            _ => format!("Run {run_id} has no result yet (status: {st})."),
                         };
                         Err(msg)
                     }
@@ -3655,13 +3655,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 && (*list || run_id.is_some() || label.is_some() || *hide_repo || include != "none")
             {
                 return Err(
-                    "Conflicting arguments: `--revoke <TOKEN>` cannot be combined with `RUN_ID`, `--list`, `--include`, `--label`, or `--hide-repo`."
+                    "`--revoke` takes only a token. Remove the other arguments."
                         .into(),
                 );
             }
             if *list && (label.is_some() || *hide_repo || include != "none") {
                 return Err(
-                    "Conflicting arguments: `--list` cannot be combined with `--include`, `--label`, or `--hide-repo`."
+                    "`--list` does not work with `--include`, `--label` or `--hide-repo`."
                         .into(),
                 );
             }
@@ -3681,7 +3681,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             let rid = run_id.as_deref().ok_or_else(|| {
-                "Run ID is required (e.g. `verdict share run_...`, or pass `--revoke <TOKEN>`)."
+                "Pass a run ID, or `--revoke <TOKEN>`."
                     .to_string()
             })?;
             if !is_valid_run_id(rid) {
@@ -3866,7 +3866,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .map(|(_, r)| r.as_str())
                         .collect();
                     return Err(format!(
-                        "Timed out waiting for run(s): {}. They are still running; check with `verdict status <run_id>`.",
+                        "The time to wait is over. These runs continue: {}. Check them with `verdict status <run_id>`.",
                         pending.join(", ")
                     ));
                 }
@@ -4171,7 +4171,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                         "{sp} Queued · position #{p} · {el_s} · [q/d] detach"
                                     ),
                                     None => format!(
-                                        "{sp} Queued · waiting for bare-metal lane · {el_s} · [q/d] detach"
+                                        "{sp} Queued · waiting for a free machine · {el_s} · [q/d] detach"
                                     ),
                                 }
                             } else {
@@ -4197,7 +4197,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     drop(key_guard);
                     if detached {
                         safe_eprintln(&format!(
-                            "✓ Detached    {run_id} is still running on Verdict. Reattach with `verdict logs -f {run_id}`."
+                            "✓ Detached    {run_id} continues. Follow it with `verdict logs -f {run_id}`."
                         ));
                     } else {
                         let _ = poller.join();
@@ -4274,7 +4274,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut raw_bytes = Vec::new();
                         resp.into_reader()
                             .read_to_end(&mut raw_bytes)
-                            .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+                            .map_err(|e| format!("Could not read the full log: {e}"))?;
                         let clean_full = strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
                         let filtered = if has_section_or_line_filter {
                             filter.apply(&clean_full)
@@ -4310,7 +4310,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         loop {
                             let n = reader
                                 .read(&mut buf)
-                                .map_err(|e| format!("Failed while reading log stream: {e}"))?;
+                                .map_err(|e| format!("Could not read the full log: {e}"))?;
                             if n == 0 {
                                 break;
                             }
@@ -4541,7 +4541,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .is_ok_and(|o| o.status.success())
             {
                 return Err(
-                    "Not inside a git repository. Run `verdict init-ci` from inside a git repository."
+                    "Not in a git repository. Run `verdict init-ci` in the repository that you want to benchmark."
                         .into(),
                 );
             }
@@ -4573,7 +4573,7 @@ jobs:
                 let existing = fs::read_to_string(&wf).unwrap_or_default();
                 if existing != yaml {
                     return Err(format!(
-                        "Workflow already exists at {}. Pass `--force` to overwrite it.",
+                        "{} already exists. Pass `--force` to overwrite it.",
                         wf.display()
                     ));
                 }
@@ -4592,6 +4592,9 @@ jobs:
                 );
             } else {
                 println!("Wrote {}", wf.display());
+                println!(
+                    "Create a token with `verdict tokens create --name github-ci`. Save it in GitHub as the repository secret `VERDICT_TOKEN`."
+                );
             }
             Ok(())
         }
@@ -4637,9 +4640,9 @@ jobs:
                     println!("{}", serde_json::to_string_pretty(&report).unwrap());
                 } else if report.updated.is_empty() && report.skipped_modified.is_empty() {
                     if report.up_to_date.is_empty() {
-                        println!("No installed Verdict skill folders found. Run `verdict skill install` to install them.");
+                        println!("No Verdict skills are installed. Run `verdict skill install`.");
                     } else {
-                        println!("All installed Verdict agent skills are already up to date.");
+                        println!("The installed skills are up to date.");
                     }
                 }
                 Ok(())
@@ -4648,7 +4651,7 @@ jobs:
                 let names: Vec<&str> = mcp::SKILLS.iter().map(|s| s.name).collect();
                 let skill = mcp::skill(name).ok_or_else(|| {
                     format!(
-                        "Unknown skill `{name}` (expected one of: {}).",
+                        "Unknown skill `{name}`. Use one of: {}.",
                         names.join(", ")
                     )
                 })?;
@@ -4660,7 +4663,7 @@ jobs:
                     .ok_or_else(|| {
                         let files: Vec<&str> = skill.files.iter().map(|f| f.path).collect();
                         format!(
-                            "The `{name}` skill has no file `{file}` (files: {}).",
+                            "The skill `{name}` has no file `{file}`. Use one of: {}.",
                             files.join(", ")
                         )
                     })?;
@@ -4680,7 +4683,7 @@ jobs:
                         .is_ok_and(|o| o.status.success())
                     {
                         return Err(
-                            "`verdict skill install --project` must be run inside a git repository (omit `--project` to install globally in `$HOME`)."
+                            "`--project` needs a git repository. Omit it to install into your home folder."
                                 .into(),
                         );
                     }
@@ -4690,7 +4693,7 @@ jobs:
                         .ok()
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| {
-                            "HOME environment variable is not set; cannot determine skill install directory."
+                            "`HOME` is not set, so there is no folder for the skills."
                                 .to_string()
                         })?;
                     PathBuf::from(home)
@@ -4701,7 +4704,7 @@ jobs:
                     "all" => vec![".agents/skills", ".claude/skills"],
                     other => {
                         return Err(format!(
-                            "Invalid --target `{other}` (expected `all`, `agents`, or `claude`)."
+                            "Invalid `--target {other}`: use `all`, `agents` or `claude`."
                         ));
                     }
                 };
@@ -4766,12 +4769,12 @@ fn parse_profile_spec(raw: &str, allow_none: bool) -> Result<&'static str, Strin
             "symbols" => 2,
             other => {
                 let valid = if allow_none {
-                    "`none`, `runtime`, `symbols`, or `runtime,symbols`"
+                    "`none`, `runtime`, `symbols` or `runtime,symbols`"
                 } else {
-                    "`runtime`, `symbols`, or `runtime,symbols`"
+                    "`runtime`, `symbols` or `runtime,symbols`"
                 };
                 return Err(format!(
-                    "Invalid profiling option `{other}`. Expected {valid}."
+                    "Invalid profile `{other}`. Use {valid}."
                 ));
             }
         };
@@ -4782,7 +4785,7 @@ fn parse_profile_spec(raw: &str, allow_none: bool) -> Result<&'static str, Strin
         Some(1) => Ok("level1"),
         Some(_) => Ok("level2"),
         None => Err(
-            "Empty profiling value. Expected `runtime`, `symbols`, or `runtime,symbols`.".into(),
+            "The profile is empty. Use `runtime`, `symbols` or `runtime,symbols`.".into(),
         ),
     }
 }
@@ -5125,12 +5128,12 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Compiling inside the timed benchmark command (`cargo run`, `cargo build`, `go run`, `go test -bench`)
     if lower.contains("cargo run") || lower.contains("cargo build") {
         return Some(
-            "Your benchmark command compiles code during the timed phase; move compilation to `--build` (e.g. `cargo build --release`) and run the compiled binary in `--bench`.",
+            "The benchmark command also compiles. Compile in `--build` (`cargo build --release`) and run the binary in `--bench`.",
         );
     }
     if lower.contains("go run") || (lower.contains("go test") && lower.contains("-bench") && !lower.contains(" -c")) {
         return Some(
-            "Your Go benchmark compiles during the timed phase; move compilation to `--build` (`go test -c -o ./bench.bin .`) and run `./bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x` in `--bench`.",
+            "The benchmark command also compiles. Use `go test -c -o ./bench.bin .` in `--build` and `./bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x` in `--bench`.",
         );
     }
 
@@ -5152,7 +5155,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_ops {
             return Some(
-                "Go benchmarks run for a fixed 1s by default; add `-test.benchtime=10000x` (fixed ops) so runtime reflects actual speed.",
+                "Go runs each benchmark for a fixed time. Add `-test.benchtime=10000x`, so that both sides do the same work.",
             );
         }
     }
@@ -5160,14 +5163,14 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Rust `cargo bench` (Criterion adapts iterations to a fixed 5s measurement window)
     if lower.contains("cargo bench") {
         return Some(
-            "`cargo bench` (Criterion) compiles and adapts loops to a fixed time window; for wall-clock diffs, build in `--build` and run a fixed-iteration binary in `--bench`.",
+            "`cargo bench` compiles, and Criterion runs for a fixed time. Compile in `--build` and run a binary with a fixed number of iterations in `--bench`.",
         );
     }
 
     // Python `pytest-benchmark`
     if lower.contains("pytest") && lower.contains("benchmark") && !lower.contains("--benchmark-max-time=0") {
         return Some(
-            "`pytest-benchmark` calibrates rounds to a fixed time budget; use a fixed-work script (`python3 bench.py`) so runtime reflects actual speed.",
+            "`pytest-benchmark` runs for a fixed time by default. Use `benchmark.pedantic` or a script with a fixed number of iterations, so that both sides do the same work.",
         );
     }
 
@@ -5184,7 +5187,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_n {
             return Some(
-                "`python3 -m timeit` auto-scales loops to reach 0.2s; pass `-n 10000 -r 1` (fixed iterations) so runtime reflects actual speed.",
+                "`timeit` selects its own number of loops. Pass `-n 10000 -r 1`, so that both sides do the same work.",
             );
         }
     }
@@ -5196,7 +5199,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         || lower.contains("benchmark.js")
     {
         return Some(
-            "JS/TS microbenchmark harnesses (`vitest bench`, `tinybench`, `mitata`, `benchmark.js`) auto-scale loops to a fixed time window; run a fixed-iteration script so wall-clock time reflects actual speed.",
+            "This benchmark tool runs for a fixed time by default. Set a fixed number of iterations, so that both sides do the same work.",
         );
     }
 
@@ -5212,7 +5215,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
         });
         if !has_fixed_iters {
             return Some(
-                "Google Benchmark runs for a fixed duration by default; add `--benchmark_min_time=10000x` (fixed iterations) so runtime reflects actual speed.",
+                "Google Benchmark runs for a fixed time. Add `--benchmark_min_time=10000x`, so that both sides do the same work.",
             );
         }
     }
@@ -5220,7 +5223,7 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     // Java JMH without SingleShotTime (`-bm ss`)
     if (lower.contains("jmh") || lower.contains("benchmarks.jar")) && !lower.contains("-bm ss") {
         return Some(
-            "JMH runs for a fixed duration by default; use SingleShotTime (`-bm ss -bs 10000`) so runtime reflects actual speed.",
+            "JMH runs for a fixed time. Use `-bm ss -bs 10000`, so that both sides do the same work.",
         );
     }
 
@@ -5230,14 +5233,14 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
 fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) -> Option<String> {
     if completed_rounds <= 1 {
         return Some(
-            "Run with `--rounds 10` so Verdict can confirm this difference isn't random noise."
+            "One round cannot give a verdict. Run again with `--rounds 10`."
                 .into(),
         );
     }
     if label != "Faster" && label != "Slower" {
         if completed_rounds < 8 {
             return Some(
-                "Run with at least 8 rounds (e.g. `--rounds 10`) so Verdict has enough samples to tell real speedups from noise."
+                "A verdict needs at least 8 rounds. Run again with `--rounds 10`."
                     .into(),
             );
         }
@@ -5245,7 +5248,7 @@ fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) ->
         if width > 2.0 {
             let suggested = (completed_rounds.saturating_mul(2)).min(50);
             return Some(format!(
-                "The measured range is still wide; try `--rounds {suggested}` for a tighter result."
+                "The 99% interval is wide. Run again with `--rounds {suggested}`."
             ));
         }
     }
@@ -5844,11 +5847,11 @@ fn print_human_run_summary(
         let partial_reason = v["partial_reason"].as_str();
         footnote = match partial_reason {
             Some("spend_cap_reached") => Some(
-                "Stopped early at your `--max-usd` spend cap. Raise `--max-usd` to complete more rounds."
+                "The run reached `--max-usd` before the last round. Use a higher limit to complete all rounds."
                     .into(),
             ),
             Some("out_of_credits") => Some(
-                "Stopped early. The credits are used, and additional usage is off or at its limit. Run `verdict plan usage` (Pro and Max) or `verdict plan subscribe pro` (Free)."
+                "The credits ran out before the last round. Run `verdict balance` to see your plan and additional usage."
                     .into(),
             ),
             Some("user_cancelled" | "cancelled") => None,
@@ -5867,7 +5870,7 @@ fn print_human_run_summary(
             let tot_r = v["total_rounds"].as_u64().unwrap_or(0);
             let pct = (done_r * 100).checked_div(tot_r).unwrap_or(0);
             safe_println(&format!(
-                "{:<col_w$}{pct}% ({done_r}/{tot_r} balanced rounds · {})",
+                "{:<col_w$}{pct}% ({done_r}/{tot_r} rounds · {})",
                 "Progress",
                 friendly_stop_reason(reason)
             ));

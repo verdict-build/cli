@@ -49,6 +49,9 @@ const KNOWN_HISTORICAL_SKILL_HASHES: &[&str] = &[
     "be747d9e41f31ac0c08e947300ff2bccebe224c7b238b411b66f32c35fa0af7f",
     "ca0e686d2377a1c16d3e58337d01c7ac2d449289b7e46de0fb1ab02fa47fa93",
     "a7eff2b82759268cca74202e213fec9f10e3b0bf24b1e49540a55562d3481b4a",
+    // Released with v0.6.0 to v0.7.1
+    "6c41f176639091e3097ba80bd3d9e2fc67fe833a2996c3558fc43871b5d0f2a1",
+    "fcfb83f23ddc42031e11f4d70f71a6cf8de673ca439e28a8422db2f833b902d3",
 ];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -92,10 +95,10 @@ impl SkillManifest {
             return Ok(());
         };
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))
+        fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))
     }
 
     pub fn record_install(&mut self, dir: &Path, skill: &Skill) {
@@ -189,9 +192,9 @@ fn write_skill_files(dir: &Path, skill: &Skill) -> Result<(), String> {
     for file in skill.files {
         let dest = dir.join(file.path);
         if let Some(p) = dest.parent() {
-            fs::create_dir_all(p).map_err(|e| format!("mkdir {}: {e}", p.display()))?;
+            fs::create_dir_all(p).map_err(|e| format!("Could not create `{}`: {e}", p.display()))?;
         }
-        fs::write(&dest, file.text).map_err(|e| format!("write {}: {e}", dest.display()))?;
+        fs::write(&dest, file.text).map_err(|e| format!("Could not write `{}`: {e}", dest.display()))?;
     }
     Ok(())
 }
@@ -296,7 +299,7 @@ fn format_dir_list(dirs: &[String]) -> String {
         [a, b] => format!("{a} and {b}"),
         many => {
             let (init, last) = many.split_at(many.len() - 1);
-            format!("{}, and {}", init.join(", "), last[0])
+            format!("{} and {}", init.join(", "), last[0])
         }
     }
 }
@@ -339,7 +342,7 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                     true
                 } else if opts.interactive && !opts.as_json {
                     eprintln!(
-                        "\nLocal modifications detected in agent skill `{}` ({}):",
+                        "\nYou changed these files of the skill `{}` in {}:",
                         skill.name,
                         dir.display()
                     );
@@ -347,7 +350,7 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                         eprintln!("  • {}", p.display());
                     }
                     prompt_yes_no(&format!(
-                        "Update these skill files to Verdict v{CURRENT_VERSION} defaults? [y/N]: "
+                        "Replace them with the files of Verdict v{CURRENT_VERSION}? [y/N]: "
                     ))
                 } else {
                     false
@@ -367,10 +370,10 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                     let dir_s = dir.display().to_string();
                     if !opts.as_json {
                         if opts.interactive {
-                            eprintln!("Kept your local skill modifications in {dir_s}.");
+                            eprintln!("Kept your changes in {dir_s}.");
                         } else {
                             eprintln!(
-                                "Skipped modified agent skill `{}` in {dir_s} (run `verdict skill sync` interactively or pass `--force` to overwrite).",
+                                "Kept your changes to the skill `{}` in {dir_s}. To replace them, run `verdict skill sync --force`.",
                                 skill.name
                             );
                         }
@@ -387,7 +390,7 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                 && !paths.is_empty()
             {
                 println!(
-                    "Updated agent skill `{}` to v{CURRENT_VERSION} in {}",
+                    "Updated the skill `{}` to v{CURRENT_VERSION} in {}",
                     skill.name,
                     format_dir_list(paths)
                 );
@@ -428,18 +431,18 @@ pub fn install_skills(
         }
         if !modified_all.is_empty() {
             if interactive && !as_json {
-                eprintln!("Local modifications detected in installed agent skills:");
+                eprintln!("You changed these skill files:");
                 for p in &modified_all {
                     eprintln!("  • {}", p.display());
                 }
                 if !prompt_yes_no(&format!(
-                    "Update these skill files to Verdict v{CURRENT_VERSION} defaults? [y/N]: "
+                    "Replace them with the files of Verdict v{CURRENT_VERSION}? [y/N]: "
                 )) {
-                    return Err("Skill update cancelled; local modifications preserved.".into());
+                    return Err("Nothing was installed. Your changes stay.".into());
                 }
             } else {
                 return Err(format!(
-                    "Skill file at {} has local modifications. Pass `--force` to overwrite it.",
+                    "You changed `{}`. Pass `--force` to replace it.",
                     modified_all[0].display()
                 ));
             }
@@ -455,7 +458,7 @@ pub fn install_skills(
             let dir_s = dir.display().to_string();
             installed.push(dir_s.clone());
             if !as_json {
-                println!("Installed skill to {dir_s}");
+                println!("Installed {dir_s}");
             }
         }
     }
@@ -575,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             format_dir_list(&["/a".into(), "/b".into(), "/c".into()]),
-            "/a, /b, and /c"
+            "/a, /b and /c"
         );
     }
 }

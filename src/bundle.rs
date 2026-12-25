@@ -209,11 +209,11 @@ fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Str
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output().map_err(|e| format!("Failed to invoke git: {e}"))?;
+    let out = cmd.output().map_err(|e| format!("Could not run git: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if stderr.is_empty() {
-            return Err("Git operation failed.".into());
+            return Err("A git command failed with no message.".into());
         }
         return Err(stderr);
     }
@@ -248,7 +248,7 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
     let trimmed = raw.trim();
     let Some((src_raw, dst_raw)) = trimmed.rsplit_once(':') else {
         return Err(format!(
-            "Invalid `--mount {raw}`: expected `<local-path>:<subdir>` (e.g. `../kvbench:_kvbench`)."
+            "Invalid `--mount {raw}`: use `<path>:<subdir>`, for example `../kvbench:_kvbench`."
         ));
     };
     let src_s = src_raw.trim();
@@ -256,7 +256,7 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
     let dst_clean = dst_s.trim_matches('/');
     if src_s.is_empty() || dst_clean.is_empty() {
         return Err(format!(
-            "Invalid `--mount {raw}`: both `<local-path>` and `<subdir>` must be non-empty."
+            "Invalid `--mount {raw}`: use `<path>:<subdir>`, for example `../kvbench:_kvbench`."
         ));
     }
     if dst_raw.trim().starts_with('/')
@@ -265,7 +265,7 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
             .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git"))
     {
         return Err(format!(
-            "Invalid `--mount` destination `{dst_raw}`: must be a clean relative path inside the repository (no leading `/`, `..`, or `.git`)."
+            "Invalid `--mount` subdirectory `{dst_raw}`: use a relative path without `..` or `.git`."
         ));
     }
     let src_path = if Path::new(src_s).is_absolute() {
@@ -275,7 +275,7 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
     };
     if !src_path.exists() {
         return Err(format!(
-            "`--mount` source path `{src_s}` does not exist."
+            "`--mount`: `{src_s}` does not exist."
         ));
     }
     let canon = fs::canonicalize(&src_path).unwrap_or(src_path);
@@ -286,15 +286,15 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
 }
 
 fn collect_plain_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
-    for entry in fs::read_dir(cur).map_err(|e| format!("read {}: {e}", cur.display()))? {
-        let entry = entry.map_err(|e| format!("read dir entry: {e}"))?;
+    for entry in fs::read_dir(cur).map_err(|e| format!("Could not read `{}`: {e}", cur.display()))? {
+        let entry = entry.map_err(|e| format!("Could not read a folder: {e}"))?;
         let name = entry.file_name();
         if name == ".git" {
             continue;
         }
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)
-            .map_err(|e| format!("stat {}: {e}", path.display()))?;
+            .map_err(|e| format!("Could not read `{}`: {e}", path.display()))?;
         if meta.file_type().is_dir() {
             collect_plain_files(root, &path, out)?;
         } else if (meta.file_type().is_file() || meta.file_type().is_symlink())
@@ -335,7 +335,7 @@ fn stage_mounts_into_index(
     let mut added = 0usize;
     for m in mounts {
         let meta = fs::symlink_metadata(&m.source)
-            .map_err(|e| format!("stat mount `{}`: {e}", m.source.display()))?;
+            .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
         let pairs: Vec<(PathBuf, String)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
             vec![(m.source.clone(), m.dest_subdir.clone())]
         } else {
@@ -374,24 +374,24 @@ fn stage_mounts_into_index(
             let mode = file_git_mode(&abs_path);
             let blob_sha = if mode == "120000" {
                 let target = fs::read_link(&abs_path)
-                    .map_err(|e| format!("readlink {}: {e}", abs_path.display()))?;
+                    .map_err(|e| format!("Could not read `{}`: {e}", abs_path.display()))?;
                 let mut cmd = Command::new("git");
                 cmd.args(["hash-object", "-w", "--stdin"])
                     .current_dir(repo_root)
                     .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::piped());
-                let mut child = cmd.spawn().map_err(|e| format!("spawn git hash-object: {e}"))?;
+                let mut child = cmd.spawn().map_err(|e| format!("Could not run git: {e}"))?;
                 if let Some(mut stdin) = child.stdin.take() {
                     use std::io::Write;
                     let _ = stdin.write_all(target.to_string_lossy().as_bytes());
                 }
                 let out = child
                     .wait_with_output()
-                    .map_err(|e| format!("wait git hash-object: {e}"))?;
+                    .map_err(|e| format!("Could not run git: {e}"))?;
                 if !out.status.success() {
                     return Err(format!(
-                        "git hash-object failed for symlink {}: {}",
+                        "Could not add the symbolic link `{}`: {}",
                         abs_path.display(),
                         String::from_utf8_lossy(&out.stderr).trim()
                     ));
@@ -495,7 +495,7 @@ fn snapshot_git_ref(
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
     if git_out(repo_root, &["rev-parse", "--is-inside-work-tree"], &[]).is_err() {
         return Err(
-            "Not inside a git repository. Run `verdict bench` from inside a git repository."
+            "Not in a git repository. Run `verdict bench` in a repository, or pass its path with `--repo-path`."
                 .into(),
         );
     }
@@ -505,19 +505,19 @@ fn snapshot_git_ref(
             let lower = err.to_ascii_lowercase();
             if lower.contains("ambiguous") {
                 format!(
-                    "Git reference `{ref_spec}` is ambiguous (matches multiple commits or branches). Provide a longer commit SHA or full branch name."
+                    "`{ref_spec}` matches more than one commit or branch. Use a longer commit SHA or the full branch name."
                 )
             } else if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
                 format!(
-                    "Could not find `{ref_spec}` in this shallow git clone. Fetch full history (`git fetch --unshallow`) or fetch the target branch."
+                    "`{ref_spec}` is not in this shallow clone. Run `git fetch --unshallow`, or fetch the branch."
                 )
             } else if repo_root.join(ref_spec).is_dir() && !repo_root.join(ref_spec).join(".git").exists() {
                 format!(
-                    "`{ref_spec}` is a subdirectory, not a git worktree or branch. Pass a git branch/commit, `.`, or a git worktree path."
+                    "`{ref_spec}` is a folder, not a git worktree. Pass a git ref, `.` or the path of a git worktree."
                 )
             } else {
                 format!(
-                    "Could not find git commit or branch `{ref_spec}`. Verify it exists with `git branch -a` or `git log -1`."
+                    "Git has no commit or branch `{ref_spec}`. Run `git branch -a` to see the branches."
                 )
             }
         })?
@@ -714,7 +714,7 @@ pub fn create_clean_bundle_targets_with_mounts(
     drop(ref_guard);
 
     let bytes = fs::metadata(&abs_out)
-        .map_err(|e| format!("stat bundle: {e}"))?
+        .map_err(|e| format!("Could not read the packaged code: {e}"))?
         .len();
     Ok(BundleArtifact {
         bundle_path: abs_out,

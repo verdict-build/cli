@@ -42,7 +42,7 @@ impl TempWorkspace {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).map_err(|e| format!("create local workspace: {e}"))?;
+        fs::create_dir_all(&root).map_err(|e| format!("Could not create a temporary folder: {e}"))?;
         Ok(Self { root })
     }
 }
@@ -100,19 +100,19 @@ pub fn local_host_warning() -> Option<String> {
         other => other,
     };
     Some(format!(
-        "Running locally on {pretty_os} {arch}; Verdict bare-metal servers run Linux x86_64 (watch for OS- or arch-specific build flags)."
+        "This machine is {pretty_os} {arch}. Verdict runs your commands on Linux x86_64, where they can behave differently."
     ))
 }
 
 fn unpack_ref(bundle_path: &Path, ref_name: &str, dest_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("mkdir {}: {e}", dest_dir.display()))?;
+    fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create `{}`: {e}", dest_dir.display()))?;
     let st = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(dest_dir)
         .status()
-        .map_err(|e| format!("git init: {e}"))?;
+        .map_err(|e| format!("Could not run git: {e}"))?;
     if !st.success() {
-        return Err("git init local workspace failed".into());
+        return Err("Could not unpack the code: `git init` failed.".into());
     }
     let refspec = format!("{ref_name}:refs/verdict/target");
     let st_fetch = Command::new("git")
@@ -121,17 +121,17 @@ fn unpack_ref(bundle_path: &Path, ref_name: &str, dest_dir: &Path) -> Result<(),
         .arg(&refspec)
         .current_dir(dest_dir)
         .status()
-        .map_err(|e| format!("git fetch {ref_name}: {e}"))?;
+        .map_err(|e| format!("Could not run git: {e}"))?;
     if !st_fetch.success() {
-        return Err(format!("git fetch `{ref_name}` from bundle failed"));
+        return Err("Could not unpack the code: `git fetch` failed.".into());
     }
     let st_co = Command::new("git")
         .args(["checkout", "--quiet", "refs/verdict/target"])
         .current_dir(dest_dir)
         .status()
-        .map_err(|e| format!("git checkout {ref_name}: {e}"))?;
+        .map_err(|e| format!("Could not run git: {e}"))?;
     if !st_co.success() {
-        return Err(format!("git checkout `{ref_name}` failed"));
+        return Err("Could not unpack the code: `git checkout` failed.".into());
     }
     Ok(())
 }
@@ -175,13 +175,13 @@ where
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("spawn `{cmd_str}`: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start `{cmd_str}`: {e}"))?;
     let child_pid = child.id();
 
     let live_out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     const MAX_LOCAL_LOG_BYTES: usize = 2 * 1024 * 1024 * 1024;
     const LOG_LIMIT_MARKER: &str =
-        "\n... [run log limit reached: 2 GiB (2,147,483,648 bytes) per benchmark run; further output omitted] ...\n";
+        "\n... [log limit reached: 2 GiB. Later output was not saved.] ...\n";
 
     let live_stdout = std::sync::Arc::clone(&live_out);
     let stdout_handle = child.stdout.take().map(|mut pipe| {
@@ -278,7 +278,7 @@ where
                     .status();
             }
             let _ = waiter_handle.join();
-            return Err("Local benchmark exceeded `--timeout`.".into());
+            return Err("The local run reached `--timeout`.".into());
         }
         let (lock, cvar) = &*done_pair;
         let guard = lock.lock().unwrap();
@@ -324,7 +324,7 @@ where
         }
     };
 
-    let status = wait_res.map_err(|e| format!("wait `{cmd_str}`: {e}"))?;
+    let status = wait_res.map_err(|e| format!("`{cmd_str}` failed: {e}"))?;
     let out_txt = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -351,9 +351,9 @@ where
     }
     let primary = if !stderr.is_empty() { &stderr } else { &out_txt };
     if primary.trim().is_empty() {
-        return Err(format!("{log_title} failed: command `{cmd_str}` exited with {status}"));
+        return Err(format!("{log_title} failed: `{cmd_str}` ({status})"));
     }
-    Err(format!("{log_title} failed: command `{cmd_str}` failed ({status}):\n{primary}"))
+    Err(format!("{log_title} failed: `{cmd_str}` ({status}):\n{primary}"))
 }
 
 pub(crate) fn median(values: &[f64]) -> f64 {
@@ -520,14 +520,14 @@ where
 
     let ws = TempWorkspace::create(tag)?;
     let bundle_file = ws.root.join("repo.bundle");
-    fs::write(&bundle_file, bundle_bytes).map_err(|e| format!("write temp bundle: {e}"))?;
+    fs::write(&bundle_file, bundle_bytes).map_err(|e| format!("Could not write a temporary file: {e}"))?;
     let base_dir = ws.root.join("base_ws").join("repo");
     let cand_dir = ws.root.join("head_ws").join("repo");
 
     on_progress(&ProgressSnapshot {
         percent: 5,
         phase: "unpack",
-        message: "Unpacking repository into ephemeral workspace",
+        message: "Unpacking the code",
         elapsed: exec_start.elapsed(),
         tick,
     });
@@ -540,7 +540,7 @@ where
         build_cmd,
         12,
         "build",
-        "Building baseline benchmark binary",
+        "Building the baseline",
         "build (baseline)",
         follow_logs,
         deadline,
@@ -553,7 +553,7 @@ where
         build_cmd,
         18,
         "build",
-        "Building candidate benchmark binary",
+        "Building the candidate",
         "build (candidate)",
         follow_logs,
         deadline,

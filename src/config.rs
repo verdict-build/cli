@@ -106,7 +106,7 @@ pub fn default_exclude_patterns() -> Vec<String> {
 pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
     let t = raw.trim();
     if t.is_empty() {
-        return Err("Empty log retention value.".into());
+        return Err("The log retention is empty. Use `0`, `24h`, `7d` or `never`.".into());
     }
     let lower = t.to_ascii_lowercase();
     if matches!(lower.as_str(), "0" | "none" | "off" | "disable" | "disabled") {
@@ -117,7 +117,7 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
     }
     if t.ends_with('M') {
         return Err(
-            "Ambiguous `M` suffix in log retention (use `m` for minutes or `d` for days, e.g. `30d`)."
+            "`M` is not clear in a log retention. Use `m` for minutes or `d` for days."
                 .into(),
         );
     }
@@ -133,20 +133,20 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
         (s, 7 * 86_400i64)
     } else {
         return Err(format!(
-            "Invalid log retention `{raw}`. Use `0`/`none`, `24h`, `7d`, `30d`, or `never`."
+            "Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`."
         ));
     };
     let n: i64 = num_s.trim().parse().map_err(|_| {
-        format!("Invalid log retention `{raw}`. Use `0`/`none`, `24h`, `7d`, `30d`, or `never`.")
+        format!("Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`.")
     })?;
     if n <= 0 {
         return Err(format!(
-            "Invalid log retention `{raw}`: duration must be positive (or `0`/`none` to disable)."
+            "Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`."
         ));
     }
     n.checked_mul(mult)
         .filter(|&secs| secs <= 10 * 365 * 86_400)
-        .ok_or_else(|| format!("Invalid log retention `{raw}`: duration is too large."))
+        .ok_or_else(|| format!("Invalid log retention `{raw}`: the maximum is 10 years. Use `never` to keep the log."))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -216,18 +216,18 @@ impl RepoConfig {
         if !exists {
             return Ok(None);
         }
-        let raw = fs::read_to_string(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        let cfg: Self = toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", p.display()))?;
+        let raw = fs::read_to_string(&p).map_err(|e| format!("Could not read `{}`: {e}", p.display()))?;
+        let cfg: Self = toml::from_str(&raw).map_err(|e| format!("`{}` is not valid: {e}", p.display()))?;
         Ok(Some(cfg))
     }
 
     pub fn save(&self, repo_root: &Path) -> Result<PathBuf, String> {
         let (p, _) = resolve_config_path(repo_root);
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
-        fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+        let body = toml::to_string_pretty(self).map_err(|e| format!("Could not save the config: {e}"))?;
+        fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))?;
         Ok(p)
     }
 
@@ -303,11 +303,11 @@ impl RepoConfig {
             "log_retention" => Ok(self
                 .log_retention
                 .clone()
-                .unwrap_or_else(|| "plan default (24h Free / 7d Paid)".into())),
+                .unwrap_or_else(|| "plan default".into())),
             "build_cache" => Ok(self.build_cache.to_string()),
             "exclude" => Ok(self.exclude.join(",")),
             _ => Err(format!(
-                "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
+                "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
             )),
         }
     }
@@ -354,9 +354,9 @@ impl RepoConfig {
                     let n: u64 = value
                         .trim()
                         .parse()
-                        .map_err(|_| "`timeout` must be `none` or an integer between 10 and 604800 seconds.".to_string())?;
+                        .map_err(|_| "`timeout` must be 10 to 604800 seconds, or `none`.".to_string())?;
                     if !(10..=604_800).contains(&n) {
-                        return Err("`timeout` must be `none` (0) or between 10 and 604800 seconds (7 days).".into());
+                        return Err("`timeout` must be 10 to 604800 seconds, or `none`.".into());
                     }
                     self.timeout = Some(n);
                 }
@@ -377,13 +377,13 @@ impl RepoConfig {
             },
             "exclude" => {
                 return Err(
-                    "`exclude` cannot be overwritten with `config set`. Edit `verdict.toml` directly (or run `verdict config unset exclude` to restore defaults)."
+                    "`exclude` is a list. Edit it in `verdict.toml`, or run `verdict config unset exclude` to restore the default."
                         .into(),
                 );
             }
             _ => {
                 return Err(format!(
-                    "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, exclude."
+                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
                 ));
             }
         }
@@ -404,7 +404,7 @@ impl RepoConfig {
             "exclude" => self.exclude = default_exclude_patterns(),
             _ => {
                 return Err(format!(
-                    "Unknown config key `{key}`. Valid keys: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
+                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
                 ));
             }
         }
@@ -538,14 +538,14 @@ impl RepoConfig {
             }
         };
 
-        let base_in = read_prompt(&format!("Base branch to compare against [{def_base}]: "))?;
+        let base_in = read_prompt(&format!("Baseline branch [{def_base}]: "))?;
         let base = if base_in.is_empty() { def_base } else { base_in };
 
         let build = if let Some(b) = cli_build {
             b.to_string()
         } else {
             let build_in = read_prompt(&format!(
-                "Build command (optional; installs deps & compiles) [{def_build}]: "
+                "Build command, not timed [{def_build}]: "
             ))?;
             if build_in.is_empty() { def_build } else { build_in }
         };
@@ -557,7 +557,7 @@ impl RepoConfig {
             if bench_in.is_empty() { def_bench } else { bench_in }
         };
 
-        let cores_in = read_prompt("Physical cores per benchmark [1]: ")?;
+        let cores_in = read_prompt("Physical cores for each run [1]: ")?;
         let cores = if cores_in.is_empty() {
             1
         } else {
@@ -569,7 +569,7 @@ impl RepoConfig {
         };
 
         let cache_in = read_prompt(
-            "Enable private build cache for faster builds? (We never inspect your code; deletable anytime in your dashboard) [Y/n]: ",
+            "Use a build cache for faster builds? You can delete it in the dashboard. [Y/n]: ",
         )?;
         let build_cache = !matches!(cache_in.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0");
 
@@ -585,7 +585,7 @@ impl RepoConfig {
             exclude: default_exclude_patterns(),
         };
         let path = cfg.save(repo_root)?;
-        eprintln!("Saved Verdict config to {}", path.display());
+        eprintln!("Saved {}", path.display());
         Ok(cfg)
     }
 
@@ -605,7 +605,7 @@ pub fn credentials_path() -> Result<PathBuf, String> {
         .ok()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
-            "HOME environment variable is not set. Set HOME or VERDICT_CREDENTIALS.".to_string()
+            "`HOME` is not set. Set `HOME` or `VERDICT_CREDENTIALS`.".to_string()
         })?;
     Ok(PathBuf::from(home).join(".config/verdict/credentials.toml"))
 }
@@ -618,20 +618,20 @@ impl Credentials {
         }
         if p.is_dir() {
             return Err(format!(
-                "Credentials path `{}` is a directory. Remove it or set VERDICT_CREDENTIALS, then run `verdict login`.",
+                "The credentials path `{}` is a directory. Remove it or set `VERDICT_CREDENTIALS`, then run `verdict login`.",
                 p.display()
             ));
         }
         let raw = fs::read_to_string(&p).map_err(|_| {
             format!(
-                "Could not read credentials file `{}`. Run `verdict login` to repair it (or set VERDICT_TOKEN).",
+                "Could not read the credentials file `{}`. Run `verdict logout`, then `verdict login`.",
                 p.display()
             )
         })?;
         // Never print the raw TOML parse error (it can echo the user's API token!).
         let mut c: Self = toml::from_str(&raw).map_err(|_| {
             format!(
-                "Credentials file `{}` is malformed. Run `verdict login` to repair it (or set VERDICT_TOKEN).",
+                "The credentials file `{}` is not valid. Run `verdict logout`, then `verdict login`.",
                 p.display()
             )
         })?;
@@ -643,10 +643,10 @@ impl Credentials {
     pub fn save(&self) -> Result<PathBuf, String> {
         let p = credentials_path()?;
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).map_err(|e| format!("serialize creds: {e}"))?;
-        fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+        let body = toml::to_string_pretty(self).map_err(|e| format!("Could not save the credentials: {e}"))?;
+        fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -661,7 +661,7 @@ impl Credentials {
         if !p.exists() {
             return Ok(false);
         }
-        fs::remove_file(&p).map_err(|e| format!("remove {}: {e}", p.display()))?;
+        fs::remove_file(&p).map_err(|e| format!("Could not delete `{}`: {e}", p.display()))?;
         Ok(true)
     }
 }

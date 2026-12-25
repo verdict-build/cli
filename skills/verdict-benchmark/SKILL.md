@@ -1,105 +1,114 @@
 ---
 name: verdict-benchmark
-description: Run bare-metal A/B benchmarks and verify performance changes with the Verdict CLI (`verdict bench`) or MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`). Use when benchmarking code, verifying speedups or regressions across commits, branches, working trees, or git worktrees, or profiling runtime bottlenecks. Skip for ordinary feature work, bug fixes, or unit tests where performance is not being measured.
+description: Run bare-metal A/B benchmarks and verify performance changes with the Verdict CLI (`verdict bench`) or MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`). Use when benchmarking code, checking for a speedup or regression between commits, branches, working trees or git worktrees, or finding the cause of slow code with a profile. Skip for feature work, bug fixes and unit tests where performance is not measured.
 license: MIT
 ---
 
-# Verdict Bare-Metal Benchmarking
+# Benchmark with Verdict
 
-Use `verdict` to measure real wall-clock performance on isolated bare-metal Linux `x86_64` hosts instead of trusting noisy laptop or shared cloud VM timings.
+Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
 
-## Command Contract (CLI & MCP)
+When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
-`verdict bench` always takes an explicit `<BASE>` and one or more `<CANDIDATE>` targets (no implicit defaults):
+## Set up
+
+1. Run `verdict doctor --json` to check the sign-in, the config and the credits.
+2. If you are not signed in, ask the user to run `verdict login` or to set `VERDICT_TOKEN`.
+3. If the repository has no `verdict.toml` (look also in `.verdict/` and `.config/`), run `verdict init --build "<command>" --bench "<command>"`.
+4. Before the first remote run, and when you change `build` or `bench`, follow the `verdict-benchmark-quality` skill (`verdict skill print verdict-benchmark-quality`).
+
+Rules for the two commands:
+
+- `build` is not timed. Compile, install and download here. It must work with an empty cache.
+- `bench` is timed from start to exit. It must do a fixed amount of work and must not use the network.
+- Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen.
+- `fsync` in the checkout (`/work`) and in `/tmp` does real filesystem work, but the storage is in memory and faster than a physical disk. In `/dev/shm`, `fsync` does nothing.
+- Do not assume tool versions. Print them in `build` and read them in the log.
+
+## Run a comparison
 
 ```bash
-verdict bench main .                                  # committed main vs uncommitted working tree
-verdict bench 9f6aa4d 2a4b545 --rounds 10             # commit SHA vs commit SHA (99% confidence)
-verdict bench main feat/a feat/b --rounds 10          # multi-branch bake-off (ranked fastest first)
-verdict bench main ../wt-agent-1 ../wt-agent-2        # compare git worktrees (incl. uncommitted edits)
-verdict bench origin/main HEAD --rounds 10 --fail-on-regression --json  # CI regression gate
-verdict -C /path/to/repo bench main . --mount ../ext-bench:_bench --build-file build.sh --bench-file bench.sh
+verdict bench main . --local --rounds 1    # do both sides build and exit 0? No upload, no cost
+verdict bench main . --rounds 1 --json     # remote probe: how long is a round?
+verdict bench main . --rounds 10 --json    # the measurement
 ```
 
-- **Config & targeting:** Initialize once per repo if `.verdict/verdict.toml` (or `.config/verdict.toml` / `verdict.toml`) does not exist (`verdict init` writes `base`, `build`, `bench`, `cores`, `rounds`, and `exclude`). `build` is optional; pass `--build` / `--bench` (or `--build-file <path>` / `--bench-file <path>` to avoid shell quote escaping) / `--cores` / `--rounds` inline to override per run. Pass `-C <dir>` / `--repo-path <dir>` to target any repository without `cd`. Note: `-C` changes the working directory first, so relative `--mount`, `--build-file`, and `--bench-file` paths resolve relative to `-C` (or pass absolute paths).
-- **Scripts:** `build` and `bench` run with `bash -c` from the root of the checkout. A shebang line has no effect, and errors do not stop the script by default: start a script with `set -euo pipefail`.
-- **Parameters (`--env KEY=VALUE`, repeatable; MCP: `env: {"KEY": "VALUE"}`):** Sets an environment variable for the build and the benchmark of both sides, for example `--env COUNT=20`. Use it to change the work in a round without a second script. The report shows the values: never pass a secret.
-- **External benchmark harnesses (`--mount`):** When the benchmark suite lives in a sibling/private repository or has local edits, pass `--mount <local-path>:<subdir>` (repeatable; MCP: `mounts: ["../ext:_ext"]`). Verdict stages the mounted files identically into both baseline and candidate trees inside the bundle (honoring `.gitignore` and secret exclusions, zero mutation to either repo).
-- **Auth for agents & CI:** Set `VERDICT_TOKEN` (create a token via `verdict tokens create --name agent`) or run `verdict login` once. Pass `--max-usd <amount>` on `verdict bench` to cap the total spend of the entire benchmark command (split evenly across candidates in multi-candidate runs). Check setup with `verdict doctor --json`.
-- **MCP tools (recommended in sandboxed/auto-reviewed harnesses):** To connect the server, ask the user to run `verdict mcp install` (Claude Code, Codex, Cursor) or `verdict mcp install --print` (the entry for another client), then to restart the client. When `verdict mcp` is connected, prefer the structured MCP tools (`verdict_bench`, `verdict_runs`, `verdict_results`, `verdict_status`, `verdict_logs`, `verdict_cancel`, `verdict_share`, `verdict_share_revoke`, `verdict_balance`, `verdict_plans`, `verdict_subscription`, `verdict_checkout`) over shell commands — structured tool calls avoid shell sandbox and pipe/redirection approval prompts. No tool changes billing.
-  - `verdict_bench` supports `repo_path`, `base`, `candidates`, `build`, `build_file`, `bench`, `bench_file`, `mounts`, `env`, `repo`, `rounds`, `cores`, `max_usd`, `profile`, `local`, `no_logs`, `log_retention`, `timeout`, `fail_on_regression`, `all_symbols`, `full_commands`, `share`, `build_cache`, and `wait` (**default `false`**, recommended: returns `run_id` immediately without blocking the MCP server — poll `verdict_status` every 10 to 15 seconds and read `verdict_results`; pass `wait: true` only when your client permits calls longer than 60 seconds). `local: true` always blocks. Every tool refuses an unknown argument.
+Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 seconds, change the amount of work and probe again. Local time does not predict remote time. The default is 1 round, which gives no verdict.
 
-## Critical Invariants
+A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
 
-Follow these strictly — violating them silently invalidates measurements or wastes compute:
+- `--env KEY=VALUE` sets a variable for `build` and `bench` on both sides, for example the amount of work.
+- `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both sides.
+- `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
+- If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
-1. **The benchmark decides the quality of the result. Check it with the `verdict-benchmark-quality` skill.**
-   Verdict times the full `--bench` process end-to-end. A benchmark must do fixed work, never run for a fixed time, and never compile, install or download inside `--bench`. Move those steps into `--build`. A weak benchmark gives a weak result: say so plainly instead of reporting its numbers as reliable.
-   - Before the first remote run in a repository, when you write or change a `--build` / `--bench` command, or when a result looks wrong, follow the `verdict-benchmark-quality` skill (`verdict skill print verdict-benchmark-quality`). It has the quality criteria and a reference file for each language with exact fixed-work settings for each harness (Go `testing`, Criterion, Divan, Google Benchmark, JMH, BenchmarkDotNet, pytest-benchmark, pyperf, Vitest bench, PHPBench and others).
-   - Keep the project's own harness when it is good, and use its fixed-iteration settings. Add a fixed-loop script or binary only when the harness has no fixed-work mode.
+## Wait for the result
 
-2. **Sanity-check locally before spending remote compute; confirm real claims with `--rounds 10`.**
-   - When writing or changing a `--build` / `--bench` command, run `--local --rounds 1` first (free, no upload). `--local` runs on the local host (with background noise) and is strictly for verifying commands compile and exit 0 — **never claim a speedup or regression from `--local`**. For `fsync`-heavy workloads on macOS APFS (where `F_FULLFSYNC` is ~50× slower than Linux), use `--rounds 1` and reduced iteration counts for the local smoke check.
-   - **Then probe the round time remotely: `--rounds 1`, before the 10-round run.** Local time does not predict remote time, above all for `fsync`-heavy work. Read `baseline.median_ms`: if a round is not 1 to 5 seconds, change the fixed work and probe again. This costs one round, not ten.
-   - `--local` cannot test Linux-only paths such as `/dev/shm` on macOS. Take the path from a variable (`--env BENCH_DIR=/dev/shm`), use another value locally, and let the remote probe test the Linux path.
-   - Default `--rounds` is `1` (directional check only). **Never claim a verified speedup or regression from fewer than 8 rounds.** Run at least `--rounds 10` on bare metal (minimum 8 paired rounds are required for 99% confidence and for `--fail-on-regression`).
-   - **Suites with several cases:** The main result is the time of the full process, setup included. It can hide a large gain in one case and a loss in another. Read each case with `verdict results <run_id> --cases --json` (MCP: `verdict_results(run_id, cases: true)`): it adds `cases`, with a paired 99% range and verdict for each case that `go test -bench`, Criterion or Google Benchmark printed. For another harness, read `verdict logs <run_id> --phase bench --round 1`.
-   - **Noise floor:** `verdict bench <base> <base> --rounds 10` shows the smallest change that the benchmark can detect.
+If your shell stops `verdict bench` before it ends, the run can be cancelled. When your shell has a time limit, detach:
 
-3. **Know the remote machine.** Runs execute in an isolated Linux `x86_64` VM on bare metal.
+```bash
+verdict bench main . --rounds 10 --detach --json   # returns run_id
+verdict wait <run_id> --json                       # prints the result
+```
 
-   | Topic | Fact |
-   |---|---|
-   | `/work`, `/tmp`, `$TMPDIR` | ext4 on a RAM-backed encrypted drive, separate for each side. `fsync()` does real filesystem work. Use them for durability benchmarks. |
-   | `/dev/shm` | `tmpfs`. `fsync()` does nothing. Use it only to leave out the filesystem on purpose. |
-   | Network | Available in `build`. Off in the timed `bench` rounds. |
-   | Toolchains | Do not assume a version. Print versions in `build` and read them with `verdict logs <run_id> --phase build`. Install or pin a version in `build` when needed. |
-   | CPU name | `hardware.cpu` is the real CPU. Tools inside the VM can print a generic name. |
-   | Build times | `build.cache_hit` tells if the run started with a saved cache of this repository. Without one, the baseline builds first and fills the cache for the candidate, so `base_ms` is much larger than `head_ms`. This is not a compile-time speedup. Runs that you submit together do not share a new cache. |
-   | Charges | A failed build or round is charged for the compute it used. An infrastructure failure is not charged. |
+With several candidates, `--detach` returns the IDs in `runs`. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
 
-4. **Compare versions with different APIs through an adapter.** When the current benchmark does not compile against the old version, keep one benchmark and select a small adapter for each side in `build`. Test the source for the API, for example `if grep -q 'func (db \*DB) Batch' db.go; then cp _bench/new.go.txt _bench/adapter.go; else cp _bench/old.go.txt _bench/adapter.go; fi`. Print the selected adapter, and read it back with `verdict logs <run_id> --phase build`. The adapters must do the same work, and the report must name each difference that stays.
+To find a lost run ID, use `verdict runs --json`. If other agents use the same account, name your runs with `verdict bench --repo <name>` and filter with `verdict runs --repo <name>`.
 
-5. **Keep agent context clean and handle long runs cleanly.**
-   - Use `--json` in autonomous optimization loops and avoid `--follow` unless debugging a failure. Avoid piping networked CLI commands into `python3` or redirecting to `/tmp`: use built-in flags like `verdict logs <id> --phase build --side baseline`, `--round 1`, `--grep <text>`, `--tail 100`, or `--tail-bytes 65536` (MCP: `phase`, `side`, `round`, `grep`, `tail_lines`, `tail_bytes`).
-   - **CLI `--detach` + `verdict wait` pattern** (recommended when launching parallel runs or when your shell tool has a short timeout):
-     ```bash
-     RUN_ID=$(verdict bench main . --rounds 10 --profile runtime,symbols --detach --json | jq -r '.run_id')
-     verdict wait "$RUN_ID" --json       # blocks until complete and prints the full structured results JSON (one ID: the result object; more IDs: {"results": [...]})
-     ```
-     You can also poll manually with `verdict status <run_id> --json` and fetch with `verdict results <run_id> --json`.
-   - `--max-usd <amount>` caps the total spend of the entire benchmark. Tell the user about it, and use it when the user wants a cap. Verdict sets no cap by default.
-   - If a CLI call is interrupted or times out while waiting, check `verdict runs --json` / MCP `verdict_runs` to find the `run_id` (other agents can use the same account: filter with `--repo <name>` and `--status running`, and give your runs their own name with `verdict bench --repo <name>`), then `verdict status <run_id> --json`, `verdict results <run_id> --json`, or `verdict cancel <run_id>`.
+## Decide
 
-6. **Respect privacy and share controls.**
-   - Upload exclusions live in `.verdict/verdict.toml` under `exclude` (edit the file directly; `verdict config set exclude` is refused). Mandatory default secret exclusions (`.env*`, keys, `.npmrc`, `.aws`, `.ssh`, etc.) are always merged automatically even when `exclude` is customized. A `!` pattern (for example `"!/.env"`) uploads a path that another pattern excludes; add one only when the user confirms the file holds no secrets. Maximum packaged git bundle size is **64 MiB**.
-   - **Logs & retention:** Combined `stdout`/`stderr` across an entire benchmark run is stored as it arrives (logs from before a crash are kept) up to **2 GiB** total per run (with an explicit marker if 2 GiB is reached; no per-round or hidden truncation). Retention precedence: per-run flag (`--log-retention` / `--no-logs`) → `log_retention` in `verdict.toml` → plan default (`raw_log_retention` in `verdict plans --json`). Pass `--no-logs` (`no_logs: true`) to disable raw log storage completely. Stream the entire log without paging via `verdict logs <run_id>`, or fetch byte slices in MCP with `verdict_logs(run_id, offset, max_bytes)` / `verdict_logs(run_id, tail_bytes)`.
-   - **`report_url` is private:** only the signed-in account that started the run can open it. It is safe to give to that user. Other people need a share link. `report_access` in the JSON tells `private` or `public`.
-   - **Share links (`verdict share` / `verdict_share`) are public URLs** containing repo name, refs, bench command, and selected profiling level. Pass `--hide-repo` (`hide_repo: true`) to mask the repository name on public shares/cards. Manage links with `verdict share <run_id> --list` and `verdict share --revoke <token>` (`verdict_share_revoke`).
-   - **Private build cache (best-effort LRU):** Enabled by default (`build_cache = true` in `.verdict/verdict.toml`; pass `--no-build-cache` or `build_cache: false` to bypass). Best-effort per-repo LRU caches (size-limited; may be evicted at any time) cover `sccache`, `CARGO_HOME`, `GOCACHE`, `GOMODCACHE`, `ccache`, `npm`/`uv`/`pip`, `/cache/.docker`, and 2h compiled baseline snapshots. Unmounted before `--bench` on native `--build` + `--bench` runs; every run must still succeed from a cold start. Clear anytime from `/dashboard/caches`.
+Read the JSON in this order. With several candidates, each entry in `results` has these fields.
 
-## Interpreting Results
+1. `status` must be `succeeded`. If not, go to "Handle a failure".
+2. `checks` must be empty. Each entry is a problem in the run data, with a `fix`. Do not trust the verdict: tell the user the problem, fix the benchmark and run it again. Exception: `profile_missing` does not affect the timing.
+3. `comparison.verdict` gives the action:
 
-Check `status` first (`"succeeded"` vs `"failed"` / `"cancelled"` / `stopped_early: true`):
-- **If `status != "succeeded"`:** Never keep a crashing candidate. Inspect `status_reason` and call `verdict logs <run_id>` / `verdict_logs` before retrying.
-- **JSON shape:**
-  - Single candidate: top-level `{ run_id, status, cost_usd, baseline, candidate, comparison, profiling, checks, report_url }`.
-  - Multiple candidates (`2+`): top-level `{ baseline: "<ref>", results: [ { candidate_label, run_id, status, status_reason?, cost_usd, baseline, candidate, comparison, checks, report_url } ] }`.
-- **Check `checks` before the verdict.** Each entry is `{ id, criterion, title, detail, fix }`: a problem that Verdict found in the run data, such as a cold first round, one round that sets the interval, or a profile that cannot see the work. When `checks` is not empty, the benchmark is weak and the result can be wrong. Do not report the verdict as reliable. Tell the user each problem in plain words, fix the benchmark first with the `verdict-benchmark-quality` skill (`criterion` is the row of its Criteria table), then run the comparison again. The human output starts with the same warning.
-- **Field signs:** `comparison.delta_pct < 0` and `comparison.speedup_ratio > 1.0` mean the candidate is **faster** than baseline (`delta_pct > 0` means slower).
-- **Verdict rules:**
-  - **`comparison.confidence_99 == null` (`comparison.verdict == null`, `< 8` completed rounds):** Directional signal only; re-run with `--rounds 10` before concluding.
-  - **`comparison.verdict == "Faster"`** (entire 99% paired log-ratio CI is `< 0%`) -> **Keep.** Report speedup ratio, `delta_pct`, and 99% range.
-  - **`comparison.verdict == "Slower"`** (entire 99% paired log-ratio CI is `> 0%`) -> **Revert** or profile with `--profile runtime` / `--profile runtime,symbols`.
-  - **`comparison.verdict == "No difference"`** (`0%` lies inside a 99% CI that is 2 points wide or less) -> The two sides are equivalent. More rounds are not necessary.
-  - **`comparison.verdict == "Inconclusive"`** (`0%` lies inside a wider 99% CI) -> Re-run with more rounds (`--rounds 20`) or increase fixed work per round.
+| Verdict | 99% range | Action |
+| --- | --- | --- |
+| `Faster` | All below 0% | Keep the change |
+| `Slower` | All above 0% | Revert it, or find the cause with a profile |
+| `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
+| `Inconclusive` | Contains 0%, wider | Use `--rounds 20`, or do more work in each round |
+| `null` | None: fewer than 8 rounds | Make no claim. Run 10 rounds |
 
-## Profiling, CI & Utility Commands
+A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
 
-- **Profiling:**
-  - `--profile runtime` — median `user_compute`, `kernel_io`, and `wait_idle` breakdown collected on timed rounds. Use it to split root causes immediately: a `user_compute` delta points to algorithmic/CPU work, a `kernel_io` delta points to syscalls/VFS/sync I/O (e.g. `fsync`, `pwrite64`, `mmap`), and a `wait_idle` delta points to lock contention, sleep, or blocking I/O.
-  - `--profile runtime,symbols` — collects all observed symbol bottleneck deltas (userspace `[.]` and kernel `[k]` frames) via a dedicated post-timing `perf` pass so sampling never perturbs timed rounds. By default, JSON outputs (`verdict bench --json`, `verdict results --json`, `verdict wait --json`, MCP `verdict_results`) return a high-signal bounded view (union of top 20 by `|delta|`, top 15 shared symbols present on both sides, top 10 hottest, and top 10 kernel `[k]` symbols, with `symbols_total` / `symbols_truncated` / `symbols_notice`); pass `--all-symbols` (MCP: `all_symbols: true`) to return every symbol in the receipt. When packages or functions are renamed between revisions, look past `-100%`/`+100%` rename pairs to compare the moved function's before/after milliseconds directly. A row with `change: "new"` has a zero baseline and no percentage; `change: "gone"` has a zero candidate. The profile takes about one sample for each millisecond of CPU time in one pass, so do not draw conclusions from a function with only a few milliseconds. The log gives the sample count of each side: `verdict logs <run_id> --phase profile`.
-- **CI regression gates & exit codes:** `verdict init-ci` generates a GitHub Actions workflow using `--rounds 10 --fail-on-regression --json` (add `--max-usd <USD>` to `init-ci` only if the user wants a cap). Exit codes: `0` = ok, `1` = build/bench/auth error, `2` = CLI usage, `3` = regression detected (`--fail-on-regression`), `4` = stopped early / infra / monitoring disconnect, `130` = cancelled by user. A failed MCP candidate does not hide the others: each row in `results` has its own `status`. JSON errors include `"error_code"`.
-- **Logs, detach & interactive controls:** `verdict bench --detach` submits and returns `run_id` immediately; during interactive `verdict bench`, press **`f`** to toggle live logs, and on `Ctrl-C` press **`y`** (or 2nd Ctrl-C) to cancel, **`d`** to detach, or **`n`** to keep watching. Inspect live status with `verdict status <run_id> --json`, fetch full logs with `verdict logs <run_id>`, and read results with `verdict results <run_id> --json`.
-- **Billing & account:** `verdict balance --json`, `verdict plans --json`, `verdict plan`, `verdict plan usage`, `verdict plan manage` (opens the billing page), `verdict doctor --json`, `verdict whoami`, `verdict runs --json`, `verdict status <run_id> --json`, `verdict cancel <run_id>`.
-- **Plans & additional usage:** Plans set the included credits, the maximum cores and candidates, the maximum run duration and the compute rate. Read the current values with `verdict plans --json` and the user's credits with `verdict balance`; never assume them. Paid plans can add optional additional usage after the credits are used. Billing is read-only for agents: all billing changes happen in the browser. Never try to turn on additional usage or raise its limit. When a run stops for `out_of_credits`, give the human the billing page link https://verdict.build/dashboard/billing (or ask the human to run `verdict plan manage`). On a plan without additional usage, show the human the plans (`verdict plans`) and let them choose.
+- The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. Read each case with `verdict results <run_id> --cases --json` (`go test -bench`, Criterion and Google Benchmark).
+- Do not compare `build.base_ms` with `build.head_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
+
+## Find the cause
+
+Add `--profile runtime,symbols` to a comparison.
+
+- `profiling.runtime` splits the time. More `user_compute` points to the code, more `kernel_io` to system calls, and more `wait_idle` to locks, sleeps or blocking I/O.
+- `profiling.symbols` lists the time of each function on both sides. `[k]` marks a kernel function. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
+- A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
+- Draw no conclusion from a function with only a few milliseconds.
+- If `symbols_truncated` is true, `--all-symbols` returns every row.
+
+## Handle a failure
+
+Read `status_reason`, then the part of the log that you need:
+
+```bash
+verdict logs <run_id> --phase build --side candidate --tail 100
+verdict logs <run_id> --phase bench --round 1 --grep error
+```
+
+A failed build or round costs credits, so do not retry without a change. An infrastructure failure is not charged: run it again.
+
+With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `verdict bench`:
+
+- 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
+- 3: `--fail-on-regression` found a slower candidate.
+- 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`.
+
+`verdict wait` exits with 1 if a run did not succeed.
+
+## Protect the user
+
+- Secrets: a remote run uploads the files of both sides. For `.` and worktrees, this includes untracked files that Git does not ignore. Verdict leaves out common secret files, such as `.env` and private keys. A `!` pattern in `exclude` (`verdict.toml`) uploads such a file: add one only when the user confirms that it holds no secret. The report shows commands and `--env` values, so never put a secret there.
+- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, and use it when they want a limit. The candidates share it evenly.
+- Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
+- Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`.
+- CI: when the user wants a check on each pull request, run `verdict init-ci`. They add the `VERDICT_TOKEN` secret themselves.

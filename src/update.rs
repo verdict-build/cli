@@ -48,12 +48,12 @@ impl InstallMeta {
 
     pub fn save(&self) -> Result<(), String> {
         let p = Self::path()
-            .ok_or_else(|| "HOME is not set; cannot save install metadata.".to_string())?;
+            .ok_or_else(|| "`HOME` is not set.".to_string())?;
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))
+        fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))
     }
 }
 
@@ -64,7 +64,7 @@ pub fn platform_asset_name() -> Result<&'static str, String> {
         ("linux", "x86_64") => Ok("verdict-linux-x86_64"),
         ("linux", "aarch64") => Ok("verdict-linux-arm64"),
         (os, arch) => Err(format!(
-            "Unsupported platform `{os}/{arch}` for prebuilt releases. Use `verdict update --from-source`."
+            "There is no release for `{os}/{arch}`. Use `verdict update --from-source <DIR>`."
         )),
     }
 }
@@ -147,12 +147,12 @@ fn fetch_bytes(agent: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
     let resp = agent
         .get(url)
         .call()
-        .map_err(|e| format!("download failed: {e}"))?;
+        .map_err(|e| format!("The download failed: {e}"))?;
     let mut buf = Vec::new();
     resp.into_reader()
         .take(100 * 1024 * 1024)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("read download: {e}"))?;
+        .map_err(|e| format!("The download failed: {e}"))?;
     Ok(buf)
 }
 
@@ -166,17 +166,17 @@ pub fn is_homebrew_managed(exe: &Path) -> bool {
 pub fn atomic_replace_binary(target_exe: &Path, new_bytes: &[u8]) -> Result<String, String> {
     let parent = target_exe
         .parent()
-        .ok_or_else(|| format!("cannot determine directory of {}", target_exe.display()))?;
+        .ok_or_else(|| format!("Could not find the folder of `{}`.", target_exe.display()))?;
     let tmp_name = format!(".verdict-update-{}.tmp", std::process::id());
     let tmp_path = parent.join(tmp_name);
     fs::write(&tmp_path, new_bytes)
-        .map_err(|e| format!("write staging binary {}: {e}", tmp_path.display()))?;
+        .map_err(|e| format!("Could not write `{}`: {e}", tmp_path.display()))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod staging binary: {e}"))?;
+            .map_err(|e| format!("Could not make the new version executable: {e}"))?;
     }
 
     // Smoke-check the staged binary before swapping!
@@ -186,20 +186,20 @@ pub fn atomic_replace_binary(target_exe: &Path, new_bytes: &[u8]) -> Result<Stri
         Ok(out) => {
             let _ = fs::remove_file(&tmp_path);
             return Err(format!(
-                "downloaded binary failed self-check: {}",
+                "The new version does not start on this machine. The old version stays. {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ));
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("downloaded binary could not execute: {e}"));
+            return Err(format!("The new version does not start on this machine. The old version stays. {e}"));
         }
     };
 
     fs::rename(&tmp_path, target_exe).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!(
-            "install failed (cannot replace {}; check write permissions): {e}",
+            "Could not replace `{}`. Check the write permissions: {e}",
             target_exe.display()
         )
     })?;
@@ -253,14 +253,14 @@ fn sync_skills_with_new_binary(
 fn format_update_network_err(err: ureq::Error) -> String {
     match err {
         ureq::Error::Status(code, _) => {
-            format!("Release server returned HTTP {code}. Please try again later.")
+            format!("The release server returned HTTP {code}. Try again later.")
         }
         ureq::Error::Transport(t) => {
             let msg = t.to_string().to_ascii_lowercase();
             if msg.contains("timed out") || msg.contains("timeout") {
-                "Timed out reaching the release server. Check your network and try again.".into()
+                "The request to the release server timed out. Check your network and try again.".into()
             } else {
-                "Cannot reach the release server. Check your network and try again.".into()
+                "Could not reach the release server. Check your network and try again.".into()
             }
         }
     }
@@ -269,7 +269,7 @@ fn format_update_network_err(err: ureq::Error) -> String {
 fn check_target_writable(target_exe: &Path) -> Result<(), String> {
     let parent = target_exe
         .parent()
-        .ok_or_else(|| format!("Cannot determine install directory of {}", target_exe.display()))?;
+        .ok_or_else(|| format!("Could not find the folder of `{}`.", target_exe.display()))?;
     let probe = parent.join(format!(".verdict-write-check-{}", std::process::id()));
     match fs::write(&probe, b"") {
         Ok(()) => {
@@ -277,7 +277,7 @@ fn check_target_writable(target_exe: &Path) -> Result<(), String> {
             Ok(())
         }
         Err(_) => Err(format!(
-            "Install directory `{}` is not writable. Re-run with `sudo` or reinstall to a writable directory using `VERDICT_INSTALL_DIR`.",
+            "You cannot write to `{}`. Run the command again with `sudo`, or reinstall with `VERDICT_INSTALL_DIR` set to another folder.",
             parent.display()
         )),
     }
@@ -286,12 +286,12 @@ fn check_target_writable(target_exe: &Path) -> Result<(), String> {
 pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     let current_exe = std::env::current_exe()
         .and_then(fs::canonicalize)
-        .map_err(|e| format!("locate current executable: {e}"))?;
+        .map_err(|e| format!("Could not find the `verdict` program: {e}"))?;
 
     let homebrew = opts.from_source.is_none() && is_homebrew_managed(&current_exe);
     if homebrew && !opts.check_only {
         return Err(
-            "verdict is managed by Homebrew. Run `brew upgrade verdict-build/tap/verdict && verdict skill sync` to update."
+            "Homebrew manages this CLI. Run `brew upgrade verdict-build/tap/verdict && verdict skill sync`."
                 .into(),
         );
     }
@@ -333,18 +333,18 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     let manifest: ReleaseManifest = match agent.get(&manifest_url).call() {
         Ok(resp) => resp
             .into_json()
-            .map_err(|e| format!("Invalid release manifest: {e}"))?,
+            .map_err(|e| format!("The release data is not valid: {e}"))?,
         Err(ureq::Error::Status(404, _)) => {
             if let Some(ref ver) = opts.target_version {
-                return Err(format!("No published release found for version `{ver}`."));
+                return Err(format!("There is no release `{ver}`."));
             }
             if meta.source_dir.is_some() {
                 return Err(
-                    "No published release found. Run `verdict update --from-source` to update from your local checkout."
+                    "There is no release. Run `verdict update --from-source` to build from your checkout."
                         .into(),
                 );
             }
-            return Err("No published release found.".into());
+            return Err("There is no release.".into());
         }
         Err(e) => return Err(format_update_network_err(e)),
     };
@@ -399,9 +399,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else if skill_report.updated.is_empty() && skill_report.skipped_modified.is_empty() {
-            println!("Already up to date (verdict v{CURRENT_VERSION}).");
+            println!("Already up to date (v{CURRENT_VERSION}).");
         } else {
-            println!("CLI is already up to date (verdict v{CURRENT_VERSION}).");
+            println!("The CLI is up to date (v{CURRENT_VERSION}).");
         }
         return Ok(());
     }
@@ -414,7 +414,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
         let sums_bytes = fetch_bytes(&agent, &format!("{base_download}/SHA256SUMS.txt"))?;
         let sums_text = String::from_utf8_lossy(&sums_bytes);
         let sha = lookup_expected_sha256(&sums_text, asset_name)
-            .ok_or_else(|| format!("Checksum for `{asset_name}` not found in SHA256SUMS.txt"))?;
+            .ok_or_else(|| format!("The release has no checksum for `{asset_name}`. Nothing was installed."))?;
         (format!("{base_download}/{asset_name}"), sha)
     };
 
@@ -425,7 +425,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     let actual_sha = sha256_hex(&bin_bytes);
     if actual_sha != expected_sha {
         return Err(format!(
-            "SHA-256 verification failed for `{asset_name}` (expected {expected_sha}, got {actual_sha}). Aborting update."
+            "The checksum of `{asset_name}` is wrong (expected {expected_sha}, got {actual_sha}). Nothing was installed."
         ));
     }
 
@@ -469,7 +469,7 @@ fn resolve_source_manifest(repo_dir: &Path) -> Result<(PathBuf, PathBuf), String
         return Ok((standalone, repo_dir.join("target")));
     }
     Err(format!(
-        "No Verdict CLI Cargo.toml found in `{}`.",
+        "`{}` is not a checkout of the Verdict CLI.",
         repo_dir.display()
     ))
 }
@@ -487,7 +487,7 @@ fn update_from_source(
         .or_else(|| std::env::var("VERDICT_SOURCE_DIR").ok().map(PathBuf::from))
         .or_else(|| meta.source_dir.as_deref().map(PathBuf::from))
         .ok_or_else(|| {
-            "Specify the source checkout once via `verdict update --from-source /path/to/verdict`."
+            "Pass the path of the CLI checkout: `verdict update --from-source <DIR>`."
                 .to_string()
         })?;
     let (manifest, target_dir) = resolve_source_manifest(&repo_dir)?;
@@ -513,10 +513,10 @@ fn update_from_source(
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else if differs {
-            println!("Source checkout at {} is at commit {checkout_sha} (installed: {GIT_SHA}).", repo_dir.display());
+            println!("The checkout {} is at commit {checkout_sha}. The installed CLI is {GIT_SHA}.", repo_dir.display());
             println!("Run `verdict update --from-source {}` to rebuild and install.", repo_dir.display());
         } else {
-            println!("Installed binary ({GIT_SHA}) already matches source checkout ({checkout_sha}).");
+            println!("The installed CLI ({GIT_SHA}) is up to date with the checkout ({checkout_sha}).");
         }
         return Ok(());
     }
@@ -524,21 +524,21 @@ fn update_from_source(
     check_target_writable(current_exe)?;
 
     if !as_json {
-        eprintln!("Building verdict from {}...", repo_dir.display());
+        eprintln!("Building {}...", repo_dir.display());
     }
     let status = Command::new("cargo")
         .args(["build", "--release", "--manifest-path"])
         .arg(&manifest)
         .env("CARGO_TARGET_DIR", &target_dir)
         .status()
-        .map_err(|e| format!("failed to run cargo: {e}"))?;
+        .map_err(|e| format!("Could not run `cargo`: {e}"))?;
     if !status.success() {
-        return Err("cargo build --release failed".into());
+        return Err("`cargo build --release` failed.".into());
     }
 
     let built_bin = target_dir.join("release/verdict");
     let bytes = fs::read(&built_bin)
-        .map_err(|e| format!("read built binary {}: {e}", built_bin.display()))?;
+        .map_err(|e| format!("Could not read `{}`: {e}", built_bin.display()))?;
     skills::snapshot_current_installed_skills(repo_root);
     let ver_line = atomic_replace_binary(current_exe, &bytes)?;
 
