@@ -137,8 +137,13 @@ fn median(xs: &[f64]) -> f64 {
 }
 
 /// The text inside a `=== ... ===` header line of the run log.
+///
+/// Programs also print lines of this form (pytest prints `=== 5 passed ===`). Only a line that
+/// starts with the name of a section of a run is a header; all other lines are program output.
 pub fn section_header(line: &str) -> Option<&str> {
-    line.trim().strip_prefix("=== ")?.strip_suffix(" ===")
+    let inner = line.trim().strip_prefix("=== ")?.strip_suffix(" ===")?;
+    let first = inner.split([' ', '(']).next().unwrap_or("").to_ascii_lowercase();
+    matches!(first.as_str(), "build" | "round" | "profile" | "unpack").then_some(inner)
 }
 
 /// `round 3/10 (candidate)` -> round 3, candidate.
@@ -272,5 +277,14 @@ mod tests {
     #[test]
     fn output_without_known_cases_gives_an_empty_list() {
         assert!(collect("=== round 1/1 (baseline) ===\nhello 1 2 3\n").is_empty());
+    }
+
+    #[test]
+    fn a_program_line_with_equals_signs_is_not_a_section_header() {
+        assert_eq!(super::section_header("=== round 2/10 (candidate) ==="), Some("round 2/10 (candidate)"));
+        assert_eq!(super::section_header("=== build (baseline) FAILED ==="), Some("build (baseline) FAILED"));
+        assert_eq!(super::section_header("=== profile ==="), Some("profile"));
+        assert_eq!(super::section_header("=== 5 passed in 0.12s ==="), None);
+        assert_eq!(super::section_header("=== RUN   TestParse ==="), None);
     }
 }
