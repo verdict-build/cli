@@ -220,9 +220,24 @@ pub struct BundleArtifact {
     pub head_ref_in_bundle: String,
 }
 
+/// The object folders of the submodules whose files go into the upload. Git reads their objects
+/// from there, so the CLI does not copy a submodule into the repository.
+fn submodule_object_dirs() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(Default::default)
+}
+
 fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(repo);
+    let alternates: Vec<String> = submodule_object_dirs()
+        .lock()
+        .map(|dirs| dirs.iter().cloned().collect())
+        .unwrap_or_default();
+    if !alternates.is_empty() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates.join(sep));
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -235,6 +250,50 @@ fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Str
         return Err(stderr);
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Replaces each submodule entry of the index `idx` with the files of that submodule, so that
+/// the upload follows git also for submodules. `work_dir` is the checkout that holds the
+/// submodule folders. A submodule that is not checked out, or that does not have the commit,
+/// stays as an entry without files. Submodules inside submodules are handled the same way.
+fn inline_submodules(work_dir: &Path, idx: &str) -> Result<(), String> {
+    let env = [("GIT_INDEX_FILE", idx)];
+    let mut left_alone: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let staged = git_out(work_dir, &["ls-files", "--stage", "-z"], &env)?;
+        let links: Vec<(String, String)> = staged
+            .split('\0')
+            .filter_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let sha = meta.strip_prefix("160000 ")?.split(' ').next()?;
+                Some((sha.to_string(), path.to_string()))
+            })
+            .filter(|(_, path)| !left_alone.contains(path))
+            .collect();
+        if links.is_empty() {
+            return Ok(());
+        }
+        for (sha, path) in links {
+            let sub_dir = work_dir.join(&path);
+            let objects = if sub_dir.join(".git").exists() {
+                git_out(&sub_dir, &["rev-parse", "--path-format=absolute", "--git-path", "objects"], &[]).ok()
+            } else {
+                None
+            };
+            let has_commit = objects.is_some()
+                && git_out(&sub_dir, &["cat-file", "-e", &format!("{sha}^{{tree}}")], &[]).is_ok();
+            let Some(objects) = objects.filter(|_| has_commit) else {
+                left_alone.insert(path);
+                continue;
+            };
+            if let Ok(mut dirs) = submodule_object_dirs().lock() {
+                dirs.insert(objects.trim().to_string());
+            }
+            git_out(work_dir, &["update-index", "--force-remove", "--", &path], &env)?;
+            let prefix = format!("--prefix={path}/");
+            git_out(work_dir, &["read-tree", &prefix, &sha], &env)?;
+        }
+    }
 }
 
 fn make_orphan_commit(repo: &Path, tree_sha: &str, msg: &str) -> Result<String, String> {
@@ -497,6 +556,39 @@ fn snapshot_worktree(
         }
     }
 
+    // The files of each checked-out submodule, at the commit that the submodule has checked out.
+    // A submodule that is not checked out keeps the commit that the repository records.
+    let submodules = git_out(wt_dir, &["ls-files", "--stage", "-z"], &[])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            let sha = meta.strip_prefix("160000 ")?.split(' ').next()?;
+            Some((sha.to_string(), path.to_string()))
+        })
+        .filter(|(_, path)| !is_excluded_path(path, exclude_patterns))
+        .collect::<Vec<(String, String)>>();
+    let mut res = Ok(());
+    for (recorded, path) in &submodules {
+        let sub_dir = wt_dir.join(path);
+        let head = if sub_dir.join(".git").exists() {
+            git_out(&sub_dir, &["rev-parse", "HEAD"], &[]).ok()
+        } else {
+            None
+        };
+        let sha = head.as_deref().map(str::trim).unwrap_or(recorded);
+        let cacheinfo = format!("160000,{sha},{path}");
+        res = git_out(wt_dir, &["update-index", "--add", "--cacheinfo", &cacheinfo], &[("GIT_INDEX_FILE", &idx_str)]).map(|_| ());
+        if res.is_err() {
+            break;
+        }
+    }
+    let res = res.and_then(|()| inline_submodules(wt_dir, &idx_str));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_idx);
+        res?;
+    }
+
     let mounted_count = stage_mounts_into_index(wt_dir, &idx_str, mounts, exclude_patterns, &mut excluded_set)?;
     let tree_res = git_out(wt_dir, &["write-tree"], &[("GIT_INDEX_FILE", &idx_str)]);
     let _ = fs::remove_file(&tmp_idx);
@@ -563,6 +655,11 @@ fn snapshot_git_ref(
         &["read-tree", &real_sha],
         &[("GIT_INDEX_FILE", &idx_str)],
     ) {
+        let _ = fs::remove_file(&tmp_idx);
+        return Err(e);
+    }
+
+    if let Err(e) = inline_submodules(repo_root, &idx_str) {
         let _ = fs::remove_file(&tmp_idx);
         return Err(e);
     }
@@ -701,19 +798,17 @@ pub fn create_clean_bundle_targets_with_mounts(
     let skipped_denied = excluded_set.len();
     // Preserve the complete list of excluded files — never silently truncate to 20.
     let excluded_samples: Vec<String> = excluded_set.into_iter().collect();
-    // Detect git submodules (gitlink mode 160000) so the user knows they are not bundled.
-    let skipped_submodules: Vec<String> = git_out(repo_root, &["ls-files", "--stage"], &[])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
+    // The submodules whose files are not in the upload (not checked out, or the commit is not
+    // there), so that the user knows.
+    let mut skipped_submodules: BTreeSet<String> = BTreeSet::new();
+    for commit in [&base_orphan, &head_orphan] {
+        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", commit], &[]).unwrap_or_default();
+        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
             let (meta, path) = line.split_once('\t')?;
-            if meta.starts_with("160000 ") {
-                Some(path.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
+            meta.starts_with("160000 ").then(|| path.to_string())
+        }));
+    }
+    let skipped_submodules: Vec<String> = skipped_submodules.into_iter().collect();
 
     // Per-run unique snapshot refs eliminate concurrent `verdict bench` races in the same repo!
     let base_ref = format!("refs/verdict/snap-{nonce}-base");
@@ -839,6 +934,42 @@ mod tests {
         assert_eq!(names(&excluded), [".env.local", "node_modules/pkg/index.js"]);
         assert_eq!(included, 6);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_upload_has_the_files_of_a_checked_out_submodule() {
+        let tmp = std::env::temp_dir().join(format!("verdict-submodule-{}", super::unique_run_nonce()));
+        let (lib, app) = (tmp.join("lib"), tmp.join("app"));
+        for dir in [&lib, &app] {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+        }
+        fs::write(lib.join("lib.c"), "int one(void) { return 1; }\n").unwrap();
+        git(&lib, &["add", "-A"]);
+        git(&lib, &["commit", "-q", "-m", "lib"]);
+        fs::write(app.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        let lib_url = lib.to_string_lossy().to_string();
+        git(&app, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &lib_url, "vendor/lib"]);
+        // A second submodule that is not checked out stays as an entry without files.
+        git(&app, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/gone"]);
+        git(&app, &["add", "main.c"]);
+        git(&app, &["commit", "-q", "-m", "app"]);
+
+        for target in [super::DiffTarget::GitRef("HEAD".into()), super::parse_diff_target(&app, &app, ".")] {
+            let out = tmp.join("out.bundle");
+            let art = super::create_clean_bundle_targets(&app, &target, &target, &[], &out).unwrap();
+            assert_eq!(art.skipped_submodules, vec!["vendor/gone".to_string()]);
+            let check = tmp.join("check");
+            let _ = fs::remove_dir_all(&check);
+            fs::create_dir_all(&check).unwrap();
+            git(&check, &["init", "-q"]);
+            let bundle = out.to_string_lossy().to_string();
+            git(&check, &["fetch", "-q", &bundle, &format!("{}:refs/heads/got", art.head_ref_in_bundle)]);
+            git(&check, &["checkout", "-q", "got"]);
+            assert!(check.join("vendor/lib/lib.c").is_file(), "the submodule file is in the upload");
+            assert!(check.join("main.c").is_file());
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

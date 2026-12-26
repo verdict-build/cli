@@ -2620,7 +2620,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     if !*as_json && !prep.art.skipped_submodules.is_empty() {
                         eprintln!(
-                            "▸ Note        Git submodules are not bundled: {}",
+                            "▸ Note        Git submodules with no files in the upload (not checked out): {}",
                             prep.art.skipped_submodules.join(", ")
                         );
                     }
