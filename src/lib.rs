@@ -601,6 +601,13 @@ mod tests {
     }
 
     #[test]
+    fn a_program_line_with_equals_signs_stays_in_its_section() {
+        let raw = "=== build (baseline) ===\ncc main.c\n=== round 1/1 (baseline) ===\nstart\n=== 5 passed in 0.12s ===\nend\n";
+        let bench = LogFilter { phase: Some("bench".into()), ..Default::default() };
+        assert_eq!(bench.apply(raw), "=== round 1/1 (baseline) ===\nstart\n=== 5 passed in 0.12s ===\nend\n");
+    }
+
+    #[test]
     fn filter_log_sections_selects_phase_side_round_and_tail() {
         let log = "\
 === build (baseline) ===
