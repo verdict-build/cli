@@ -12,6 +12,10 @@
 Flag notes:
 
 - Each `/` part of `-test.bench` matches one level of sub-benchmark: `'^BenchmarkParse$/^large$'`.
+- Anchor each pattern with `^` and `$`. A pattern without anchors also matches longer names. A pattern that matches nothing still prints `PASS`: check that the output has a result line.
+- One `-test.benchtime=<N>x` applies to all selected cases. Cases can differ by a factor of 1000. Read `ns/op` of each case from a small first run, then run cases of a similar cost together or give each case its own count.
+- Setup before `b.ResetTimer()` or in a parent benchmark is not in `ns/op`, but it is in the round time.
+- Build with `-trimpath` (`go test -trimpath -c`). The two versions are in different folders, and without it the second build reuses little of the build cache.
 - One `N` applies to every matched case. Select only the main case, or run two binaries with two `N` values.
 - Empty run: the same command with `-test.benchtime=1x`, or with `-test.bench='^$'` (skips setup too).
 - A test binary that you start directly has no timeout. `-test.benchmem` is optional and does not change the timing much.
