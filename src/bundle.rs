@@ -182,6 +182,23 @@ fn pattern_matches(raw_pat: &str, norm: &str, segs: &[&str]) -> bool {
     }
 }
 
+/// The patterns for files that git does not track: the secret patterns, and the `!` patterns of
+/// the user, which upload a path that a secret pattern excludes.
+fn untracked_secret_patterns(exclude_patterns: &[String]) -> Vec<String> {
+    let mut pats = crate::config::default_secret_patterns();
+    pats.extend(exclude_patterns.iter().filter(|p| p.trim().starts_with('!')).cloned());
+    pats
+}
+
+/// The files of `dir` that git does not track and does not ignore.
+fn untracked_files(dir: &Path) -> Result<std::collections::HashSet<String>, String> {
+    Ok(git_out(dir, &["ls-files", "--others", "--exclude-standard", "-z"], &[])?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// Legacy helper checking the default exclude list from `config::default_exclude_patterns()`.
 pub fn is_denied_path(rel_path: &str) -> bool {
     is_excluded_path(rel_path, &crate::config::default_exclude_patterns())
@@ -336,10 +353,14 @@ fn stage_mounts_into_index(
     for m in mounts {
         let meta = fs::symlink_metadata(&m.source)
             .map_err(|e| format!("stat mount `{}`: {e}", m.source.display()))?;
-        let pairs: Vec<(PathBuf, String)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
-            vec![(m.source.clone(), m.dest_subdir.clone())]
+        // The third value is true for a file that git does not track. A file that the user names
+        // itself is uploaded. In a directory without git, no file is tracked.
+        let pairs: Vec<(PathBuf, String, bool)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            vec![(m.source.clone(), m.dest_subdir.clone(), false)]
         } else {
-            let rels: Vec<String> = if m.source.join(".git").exists() {
+            let in_git = m.source.join(".git").exists();
+            let untracked = if in_git { Some(untracked_files(&m.source)?) } else { None };
+            let rels: Vec<String> = if in_git {
                 git_out(
                     &m.source,
                     &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -361,13 +382,17 @@ fn stage_mounts_into_index(
                     let keep = fs::symlink_metadata(&abs)
                         .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
                         .unwrap_or(false);
-                    keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir)))
+                    let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
+                    keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
                 })
                 .collect()
         };
 
-        for (abs_path, dest_rel) in pairs {
-            if is_excluded_path(&dest_rel, exclude_patterns) {
+        let secret_patterns = untracked_secret_patterns(exclude_patterns);
+        for (abs_path, dest_rel, not_tracked) in pairs {
+            if is_excluded_path(&dest_rel, exclude_patterns)
+                || (not_tracked && is_excluded_path(&dest_rel, &secret_patterns))
+            {
                 excluded_set.insert(dest_rel);
                 continue;
             }
@@ -416,8 +441,8 @@ fn stage_mounts_into_index(
 }
 
 /// Snapshot a working tree / git worktree directory into an orphan root commit (zero parent history!)
-/// without modifying the directory's real git index or HEAD. Preserves tracked symlinks and strictly
-/// strips `exclude_patterns`. Returns `(orphan_commit_sha, source_head_sha, included_files, skipped_denied, samples)`.
+/// without modifying the directory's real git index or HEAD. Preserves tracked symlinks, strips
+/// `exclude_patterns`, and strips files that git does not track and that match a secret pattern. Returns `(orphan_commit_sha, source_head_sha, included_files, skipped_denied, samples)`.
 fn snapshot_worktree(
     wt_dir: &Path,
     nonce: &str,
@@ -435,10 +460,15 @@ fn snapshot_worktree(
         ],
         &[],
     )?;
+    // The upload follows git. The secret patterns apply only to files that git does not track.
+    let untracked = untracked_files(wt_dir)?;
+    let secret_patterns = untracked_secret_patterns(exclude_patterns);
     let mut keep: Vec<String> = Vec::new();
     let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     for entry in raw_files.split('\0').filter(|s| !s.is_empty()) {
-        if is_excluded_path(entry, exclude_patterns) {
+        if is_excluded_path(entry, exclude_patterns)
+            || (untracked.contains(entry) && is_excluded_path(entry, &secret_patterns))
+        {
             excluded_set.insert(entry.to_string());
             continue;
         }
@@ -484,8 +514,8 @@ fn snapshot_worktree(
     Ok((snap_commit, source_head, is_dirty, keep.len() + mounted_count, excluded_set))
 }
 
-/// Snapshot a committed git ref into a filtered orphan root commit (zero parent history,
-/// applying `exclude_patterns` so committed secrets and junk never upload!).
+/// Snapshot a committed git ref into a filtered orphan root commit (zero parent history).
+/// Each file of the commit is uploaded, except the paths that match `exclude_patterns`.
 fn snapshot_git_ref(
     repo_root: &Path,
     ref_spec: &str,
@@ -757,9 +787,77 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn the_upload_follows_git_and_keeps_local_secret_files_back() {
+        let root = std::env::temp_dir().join(format!("verdict-follow-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        git(&root, &["init", "-q"]);
+        for (path, text) in [
+            (".npmrc", "legacy-peer-deps=true\n"),
+            ("signingkey.pem", "public key\n"),
+            (".env", "MODE=test\n"),
+            ("node_modules/pkg/index.js", "x\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+        git(&root, &["add", "-A", "-f"]);
+        git(&root, &["commit", "-q", "-m", "one"]);
+        // New files that git does not track yet.
+        fs::write(root.join("new.c"), "int x;\n").unwrap();
+        fs::write(root.join("local.key"), "private\n").unwrap();
+        fs::write(root.join(".env.local"), "TOKEN=1\n").unwrap();
+
+        let patterns = crate::config::default_exclude_patterns();
+        let names = |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+
+        let (_, _, _, included, excluded) = super::snapshot_git_ref(&root, "HEAD", "t1", &patterns, &[]).unwrap();
+        assert_eq!(names(&excluded), ["node_modules/pkg/index.js"]);
+        assert_eq!(included, 4);
+
+        let (_, _, _, included, excluded) = super::snapshot_worktree(&root, "t2", &patterns, &[]).unwrap();
+        assert_eq!(names(&excluded), [".env.local", "local.key", "node_modules/pkg/index.js"]);
+        assert_eq!(included, 5);
+
+        // A `!` pattern uploads a file that git does not track and that a secret pattern holds back.
+        let mut allow = patterns.clone();
+        allow.push("!local.key".into());
+        let (_, _, _, included, excluded) = super::snapshot_worktree(&root, "t3", &allow, &[]).unwrap();
+        assert_eq!(names(&excluded), [".env.local", "node_modules/pkg/index.js"]);
+        assert_eq!(included, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_with_the_old_secret_list_follows_git() {
+        let empty = std::env::temp_dir().join(format!("verdict-no-config-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let mut cfg = crate::config::RepoConfig::load_or_default(&empty).unwrap();
+        let _ = fs::remove_dir_all(&empty);
+        cfg.exclude = crate::config::default_secret_patterns();
+        cfg.exclude.extend(["node_modules".to_string(), "data".to_string()]);
+        assert_eq!(cfg.effective_exclude_patterns(), ["node_modules", "data"]);
+        // A list that the user wrote stays as it is.
+        cfg.exclude = vec!["*.pem".into(), "data".into()];
+        assert_eq!(cfg.effective_exclude_patterns(), ["*.pem", "data"]);
+    }
+
     #[test]
     fn allow_patterns_upload_only_the_named_paths() {
-        let mut pats = crate::config::default_exclude_patterns();
+        let mut pats = crate::config::default_secret_patterns();
         assert!(is_excluded_path(".env", &pats));
         assert!(is_excluded_path("app/.env", &pats));
         assert!(!is_excluded_path(".env.example", &pats));

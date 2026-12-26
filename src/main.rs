@@ -1099,7 +1099,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     if key.trim().eq_ignore_ascii_case("exclude") {
                         let (cfg_path, _) = resolve_config_path(&repo_root);
                         return Err(format!(
-                            "`exclude` is a list of upload-exclusion patterns. Edit {} directly so you don't accidentally remove default secret exclusions (or run `verdict config unset exclude` to restore defaults).",
+                            "`exclude` is a list of upload-exclusion patterns. Edit {} directly (or run `verdict config unset exclude` to restore the default list).",
                             cfg_path.display()
                         ));
                     }
