@@ -285,6 +285,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         "report_access": "private",
         "sha256_seal": r["sha256_seal"],
     });
+    crate::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_mcp_command_field(&mut out, "bench_cmd", bc, full_commands);
     }

@@ -300,6 +300,57 @@ pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String 
     }
 }
 
+/// The names of the hardware counts that a run can have for each round of each side.
+const ROUND_COUNTS: [&str; 3] = ["instructions", "cycles", "branch_misses"];
+
+/// Adds the hardware counts of each round to the two sides of a result, if the run has them:
+/// the instructions, the CPU cycles and the branch misses that the benchmark ran.
+pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value) {
+    for (side, prefix) in [("baseline", "base"), ("candidate", "head")] {
+        for name in ROUND_COUNTS {
+            if let Some(list) = verdict[format!("{prefix}_{name}")]
+                .as_array()
+                .filter(|list| !list.is_empty())
+            {
+                out[side][name] = serde_json::Value::Array(list.clone());
+            }
+        }
+    }
+}
+
+fn median_count(list: &serde_json::Value) -> Option<f64> {
+    let mut values: Vec<f64> = list.as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    Some(if n % 2 == 1 { values[n / 2] } else { 0.5 * (values[n / 2 - 1] + values[n / 2]) })
+}
+
+fn fmt_count(n: f64) -> String {
+    if n >= 1e9 {
+        format!("{:.2} billion", n / 1e9)
+    } else if n >= 1e6 {
+        format!("{:.1} million", n / 1e6)
+    } else {
+        format!("{n:.0}")
+    }
+}
+
+/// The instruction counts of the two sides in one line, such as
+/// `30.01 billion → 29.10 billion (-3.03%)`. `None` if the run has no counts.
+/// The count shows the work that the benchmark did. It does not change with the machine.
+pub fn instructions_summary(verdict: &serde_json::Value) -> Option<String> {
+    let base = median_count(&verdict["base_instructions"])?;
+    let head = median_count(&verdict["head_instructions"])?;
+    if base <= 0.0 {
+        return None;
+    }
+    let delta = (head - base) / base * 100.0;
+    Some(format!("{} → {} ({delta:+.2}%)", fmt_count(base), fmt_count(head)))
+}
+
 /// `2026-12-24T21:31:00Z` for a Unix time in seconds.
 pub fn iso_utc(unix_sec: i64) -> String {
     let z = unix_sec.div_euclid(86_400) + 719_468;
@@ -729,5 +780,31 @@ BenchA 11 ns/op
         let (full, meta2) = format_command_field(&big, true);
         assert_eq!(full, big);
         assert!(meta2.is_none());
+    }
+}
+
+#[cfg(test)]
+mod round_count_tests {
+    use super::{add_round_counts, instructions_summary};
+    use serde_json::json;
+
+    #[test]
+    fn a_result_gets_the_counts_only_if_the_run_has_them() {
+        let verdict = json!({
+            "base_instructions": [30_000_000_000u64, 30_020_000_000u64, 30_010_000_000u64],
+            "head_instructions": [29_100_000_000u64, 29_100_000_000u64, 29_100_000_000u64],
+            "base_cycles": [],
+        });
+        let mut out = json!({"baseline": {"ref": "a"}, "candidate": {"ref": "b"}});
+        add_round_counts(&mut out, &verdict);
+        assert_eq!(out["baseline"]["instructions"][1], 30_020_000_000u64);
+        assert_eq!(out["candidate"]["instructions"].as_array().unwrap().len(), 3);
+        assert!(out["baseline"].get("cycles").is_none());
+        assert!(out["candidate"].get("branch_misses").is_none());
+        assert_eq!(
+            instructions_summary(&verdict).as_deref(),
+            Some("30.01 billion → 29.10 billion (-3.03%)")
+        );
+        assert_eq!(instructions_summary(&json!({})), None);
     }
 }

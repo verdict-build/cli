@@ -4969,6 +4969,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         "checks": bench_checks(r),
         "sha256_seal": r["sha256_seal"],
     });
+    verdict_cli::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_command_field(&mut out, "bench_cmd", bc, full_commands);
     }
@@ -5888,6 +5889,9 @@ fn print_human_run_summary(
             fmt_duration_ms(base_ms)
         ));
         safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+        if let Some(line) = verdict_cli::instructions_summary(v) {
+            safe_println(&format!("{:<col_w$}{line}", "Instructions"));
+        }
 
         if let Some(cats) = r["categories"].as_array().filter(|a| !a.is_empty()) {
             let mut parts: Vec<String> = Vec::new();
