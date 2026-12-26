@@ -2609,13 +2609,12 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
 
-                // Pre-check 64 MiB bundle limit BEFORE creating any server job (prevents orphan runs).
-                const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+                // Check the upload limit before the service makes a job, so that no job stays without code.
                 for prep in &prepared {
-                    if prep.bundle_bytes.len() > MAX_BUNDLE_BYTES {
+                    if prep.bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
                         let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
                         return Err(format!(
-                            "Packaged bundle for `{}` is {mb:.1} MiB, which exceeds the 64 MiB upload limit. Exclude large build artifacts or datasets in `verdict.toml`.",
+                            "Packaged bundle for `{}` is {mb:.1} MiB, which exceeds the 2 GiB upload limit. Exclude large build artifacts or datasets in `verdict.toml`.",
                             prep.label
                         ));
                     }
@@ -2710,7 +2709,18 @@ fn run(cli: Cli) -> Result<(), String> {
                         let up = ApiClient::new(u, None);
                         up.put_bytes(&format!("/upload/{job_id}"), &prep.bundle_bytes)
                     } else {
-                        api.put_bytes(&format!("/v1/jobs/{job_id}/bundle"), &prep.bundle_bytes)
+                        let progress = |done: usize, total: usize| {
+                            if tty {
+                                let mib = |bytes: usize| bytes / (1024 * 1024);
+                                eprint!(
+                                    "\r\x1b[2K▸ Uploading   bundle for {job_id}... {} of {} MiB",
+                                    mib(done),
+                                    mib(total)
+                                );
+                                let _ = io::stderr().flush();
+                            }
+                        };
+                        api.put_bundle(&job_id, &prep.bundle_bytes, &progress)
                     };
                     if let Err(e) = upload_res {
                         // Immediately cancel the server job so failed uploads never leave orphan queued runs!
