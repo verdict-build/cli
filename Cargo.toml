@@ -1,6 +1,6 @@
 [package]
 name = "verdict-cli"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 license = "MIT"
 description = "Bare-metal benchmarks for humans and agents"
