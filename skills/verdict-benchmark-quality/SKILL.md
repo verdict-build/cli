@@ -39,7 +39,7 @@ Criteria 1 to 7 are required. A benchmark that fails one of them is weak. [refer
 
 **Upload and both sides:**
 
-- Verdict does not upload files that look like secrets, even when Git tracks them: `.env`, `.env.*` (but not `.env.example`), keys, certificates and some tool configs such as `.npmrc` and `.yarnrc.yml` (the `exclude` setting has the list). If the project needs such a file and it holds no secrets, add a `!` pattern to `exclude` in `.verdict/verdict.toml`, for example `"!/.env"`. Ask the user first.
+- The upload follows Git: Verdict uploads each file that Git tracks, and no file that Git ignores. A new file that Git does not track yet is uploaded with the working tree, except a file that looks like a secret: `.env`, `.env.*` (but not `.env.example`), keys, certificates and some tool configs such as `.npmrc` and `.yarnrc.yml`. If the project needs such a new file and it holds no secrets, commit it or add a `!` pattern to `exclude` in `.verdict/verdict.toml`, for example `"!/.env"`. Ask the user first.
 - Each side runs its own copy of the benchmark. A new benchmark exists only in the candidate until it is merged: merge it first, or compare a worktree of the baseline that has a copy of it. Do not change the benchmark and the code in one comparison. When one benchmark cannot compile against both versions, select an adapter in `build` (see the `verdict-benchmark` skill).
 - Make sure that the benchmark loads the code built from this checkout, not a copy installed on the system.
 
