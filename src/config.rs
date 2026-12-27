@@ -97,7 +97,10 @@ pub fn default_secret_patterns() -> Vec<String> {
 /// The default `exclude` list: folders of installed packages and build output. They apply to
 /// each file, also to a file that git tracks.
 pub fn default_exclude_patterns() -> Vec<String> {
-    ["node_modules", "/target", ".venv", "/venv", "__pycache__"].into_iter().map(String::from).collect()
+    ["node_modules", "/target", ".venv", "/venv", "__pycache__"]
+        .into_iter()
+        .map(String::from)
+        .collect()
 }
 
 /// Validate a human log-retention spec (`0`/`none`/`off`, `never`/`forever`/`permanent`,
@@ -108,16 +111,21 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
         return Err("The log retention is empty. Use `0`, `24h`, `7d` or `never`.".into());
     }
     let lower = t.to_ascii_lowercase();
-    if matches!(lower.as_str(), "0" | "none" | "off" | "disable" | "disabled") {
+    if matches!(
+        lower.as_str(),
+        "0" | "none" | "off" | "disable" | "disabled"
+    ) {
         return Ok(0);
     }
-    if matches!(lower.as_str(), "never" | "forever" | "permanent" | "infinite") {
+    if matches!(
+        lower.as_str(),
+        "never" | "forever" | "permanent" | "infinite"
+    ) {
         return Ok(-1);
     }
     if t.ends_with('M') {
         return Err(
-            "`M` is not clear in a log retention. Use `m` for minutes or `d` for days."
-                .into(),
+            "`M` is not clear in a log retention. Use `m` for minutes or `d` for days.".into(),
         );
     }
     let (num_s, mult) = if let Some(s) = lower.strip_suffix('s') {
@@ -135,9 +143,10 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
             "Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`."
         ));
     };
-    let n: i64 = num_s.trim().parse().map_err(|_| {
-        format!("Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`.")
-    })?;
+    let n: i64 = num_s
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`."))?;
     if n <= 0 {
         return Err(format!(
             "Invalid log retention `{raw}`. Use `0`, `24h`, `7d` or `never`."
@@ -161,7 +170,11 @@ pub struct RepoConfig {
     pub cores: u32,
     #[serde(default = "default_rounds")]
     pub rounds: u32,
-    #[serde(default, alias = "timeout_sec", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "timeout_sec",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_retention: Option<String>,
@@ -186,7 +199,12 @@ impl RepoConfig {
         let has = |pat: &String| self.exclude.iter().any(|e| e.eq_ignore_ascii_case(pat));
         if secrets.iter().all(has) {
             let is_secret = |e: &String| secrets.iter().any(|pat| pat.eq_ignore_ascii_case(e));
-            return self.exclude.iter().filter(|e| !is_secret(e)).cloned().collect();
+            return self
+                .exclude
+                .iter()
+                .filter(|e| !is_secret(e))
+                .cloned()
+                .collect();
         }
         self.exclude.clone()
     }
@@ -218,17 +236,21 @@ impl RepoConfig {
         if !exists {
             return Ok(None);
         }
-        let raw = fs::read_to_string(&p).map_err(|e| format!("Could not read `{}`: {e}", p.display()))?;
-        let cfg: Self = toml::from_str(&raw).map_err(|e| format!("`{}` is not valid: {e}", p.display()))?;
+        let raw =
+            fs::read_to_string(&p).map_err(|e| format!("Could not read `{}`: {e}", p.display()))?;
+        let cfg: Self =
+            toml::from_str(&raw).map_err(|e| format!("`{}` is not valid: {e}", p.display()))?;
         Ok(Some(cfg))
     }
 
     pub fn save(&self, repo_root: &Path) -> Result<PathBuf, String> {
         let (p, _) = resolve_config_path(repo_root);
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).map_err(|e| format!("Could not save the config: {e}"))?;
+        let body =
+            toml::to_string_pretty(self).map_err(|e| format!("Could not save the config: {e}"))?;
         fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))?;
         Ok(p)
     }
@@ -353,8 +375,9 @@ impl RepoConfig {
                 if matches!(value.trim(), "" | "0" | "none" | "off") {
                     self.timeout = None;
                 } else {
-                    let n = crate::parse_seconds(value)
-                        .map_err(|_| "`timeout` must be 10 to 604800 seconds, or `none`.".to_string())?;
+                    let n = crate::parse_seconds(value).map_err(|_| {
+                        "`timeout` must be 10 to 604800 seconds, or `none`.".to_string()
+                    })?;
                     if !(10..=604_800).contains(&n) {
                         return Err("`timeout` must be 10 to 604800 seconds, or `none`.".into());
                     }
@@ -426,9 +449,10 @@ impl RepoConfig {
                         "cd {pkg} && ./verdict_bench.bin -test.bench=. -test.run=^$ -test.benchtime=10000x"
                     ),
                 ),
-                None if go_dir_has_main(repo_root) => {
-                    ("go build -o ./verdict_bench.bin .".into(), "./verdict_bench.bin".into())
-                }
+                None if go_dir_has_main(repo_root) => (
+                    "go build -o ./verdict_bench.bin .".into(),
+                    "./verdict_bench.bin".into(),
+                ),
                 None => ("go build ./...".into(), "./bench".into()),
             }
         } else if repo_root.join("Cargo.toml").exists() {
@@ -475,24 +499,27 @@ impl RepoConfig {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v.get("scripts")?.get("bench").cloned())
                 .is_some();
-            let install = if repo_root.join("bun.lock").exists() || repo_root.join("bun.lockb").exists() {
-                "bun install --frozen-lockfile"
-            } else if repo_root.join("pnpm-lock.yaml").exists() {
-                "pnpm install --frozen-lockfile"
-            } else if repo_root.join("yarn.lock").exists() {
-                "yarn install --frozen-lockfile"
-            } else if repo_root.join("package-lock.json").exists() {
-                "npm ci"
-            } else {
-                "npm install"
-            };
+            let install =
+                if repo_root.join("bun.lock").exists() || repo_root.join("bun.lockb").exists() {
+                    "bun install --frozen-lockfile"
+                } else if repo_root.join("pnpm-lock.yaml").exists() {
+                    "pnpm install --frozen-lockfile"
+                } else if repo_root.join("yarn.lock").exists() {
+                    "yarn install --frozen-lockfile"
+                } else if repo_root.join("package-lock.json").exists() {
+                    "npm ci"
+                } else {
+                    "npm install"
+                };
             let bench = if has_bench_script {
                 "npm run bench"
             } else {
                 "node bench.js"
             };
             (install.into(), bench.into())
-        } else if repo_root.join("pyproject.toml").exists() || repo_root.join("requirements.txt").exists() {
+        } else if repo_root.join("pyproject.toml").exists()
+            || repo_root.join("requirements.txt").exists()
+        {
             let build = if repo_root.join("requirements.txt").exists() {
                 "python3 -m venv .venv && .venv/bin/pip install -q -r requirements.txt"
             } else {
@@ -501,13 +528,22 @@ impl RepoConfig {
             (build.into(), ".venv/bin/python3 bench.py".into())
         } else if repo_root.join("CMakeLists.txt").exists() {
             (
-                "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel".into(),
+                "cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel"
+                    .into(),
                 "./build/bench".into(),
             )
         } else if repo_root.join("pom.xml").exists() {
-            ("mvn -q -DskipTests package".into(), "java -jar target/benchmarks.jar".into())
-        } else if repo_root.join("build.gradle").exists() || repo_root.join("build.gradle.kts").exists() {
-            ("./gradlew -q build -x test".into(), "./gradlew -q run".into())
+            (
+                "mvn -q -DskipTests package".into(),
+                "java -jar target/benchmarks.jar".into(),
+            )
+        } else if repo_root.join("build.gradle").exists()
+            || repo_root.join("build.gradle.kts").exists()
+        {
+            (
+                "./gradlew -q build -x test".into(),
+                "./gradlew -q run".into(),
+            )
         } else if repo_root.join("Makefile").exists() {
             ("make".into(), "./bench".into())
         } else {
@@ -539,22 +575,32 @@ impl RepoConfig {
         };
 
         let base_in = read_prompt(&format!("Baseline branch [{def_base}]: "))?;
-        let base = if base_in.is_empty() { def_base } else { base_in };
+        let base = if base_in.is_empty() {
+            def_base
+        } else {
+            base_in
+        };
 
         let build = if let Some(b) = cli_build {
             b.to_string()
         } else {
-            let build_in = read_prompt(&format!(
-                "Build command, not timed [{def_build}]: "
-            ))?;
-            if build_in.is_empty() { def_build } else { build_in }
+            let build_in = read_prompt(&format!("Build command, not timed [{def_build}]: "))?;
+            if build_in.is_empty() {
+                def_build
+            } else {
+                build_in
+            }
         };
 
         let bench = if let Some(b) = cli_bench {
             b.to_string()
         } else {
             let bench_in = read_prompt(&format!("Benchmark command [{def_bench}]: "))?;
-            if bench_in.is_empty() { def_bench } else { bench_in }
+            if bench_in.is_empty() {
+                def_bench
+            } else {
+                bench_in
+            }
         };
 
         let cores_in = read_prompt("Physical cores for each run [1]: ")?;
@@ -571,7 +617,10 @@ impl RepoConfig {
         let cache_in = read_prompt(
             "Use a build cache for faster builds? You can delete it in the dashboard. [Y/n]: ",
         )?;
-        let build_cache = !matches!(cache_in.to_ascii_lowercase().as_str(), "n" | "no" | "false" | "0");
+        let build_cache = !matches!(
+            cache_in.to_ascii_lowercase().as_str(),
+            "n" | "no" | "false" | "0"
+        );
 
         let cfg = Self {
             base,
@@ -604,9 +653,7 @@ pub fn credentials_path() -> Result<PathBuf, String> {
     let home = std::env::var("HOME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            "`HOME` is not set. Set `HOME` or `VERDICT_CREDENTIALS`.".to_string()
-        })?;
+        .ok_or_else(|| "`HOME` is not set. Set `HOME` or `VERDICT_CREDENTIALS`.".to_string())?;
     Ok(PathBuf::from(home).join(".config/verdict/credentials.toml"))
 }
 
@@ -643,9 +690,11 @@ impl Credentials {
     pub fn save(&self) -> Result<PathBuf, String> {
         let p = credentials_path()?;
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
-        let body = toml::to_string_pretty(self).map_err(|e| format!("Could not save the credentials: {e}"))?;
+        let body = toml::to_string_pretty(self)
+            .map_err(|e| format!("Could not save the credentials: {e}"))?;
         fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))?;
         #[cfg(unix)]
         {
@@ -677,7 +726,11 @@ fn go_benchmark_package(repo_root: &Path) -> Option<String> {
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().ends_with("_test.go"))
             .filter_map(|e| fs::read_to_string(e.path()).ok())
-            .map(|text| text.lines().filter(|l| l.starts_with("func Benchmark")).count())
+            .map(|text| {
+                text.lines()
+                    .filter(|l| l.starts_with("func Benchmark"))
+                    .count()
+            })
             .sum()
     }
     fn walk(dir: &Path, rel: &str, depth: usize, best: &mut Option<(usize, String)>) {
@@ -699,12 +752,17 @@ fn go_benchmark_package(repo_root: &Path) -> Option<String> {
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|name| {
-                !name.starts_with('.') && !matches!(name.as_str(), "vendor" | "testdata" | "node_modules")
+                !name.starts_with('.')
+                    && !matches!(name.as_str(), "vendor" | "testdata" | "node_modules")
             })
             .collect();
         subdirs.sort();
         for name in subdirs {
-            let child_rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let child_rel = if rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel}/{name}")
+            };
             walk(&dir.join(&name), &child_rel, depth - 1, best);
         }
     }
@@ -739,21 +797,43 @@ mod tests {
         fs::create_dir_all(&pkg).unwrap();
         fs::write(root.join("go.mod"), "module example.com/m\n").unwrap();
         fs::write(root.join("lib.go"), "package m\n").unwrap();
-        fs::write(root.join("lib_test.go"), "package m\nfunc TestA(t *testing.T) {}\n").unwrap();
-        fs::write(root.join("vendor/x/x_test.go"), "package x\nfunc BenchmarkX(b *testing.B) {}\nfunc BenchmarkY(b *testing.B) {}\n").unwrap();
-        fs::write(pkg.join("p_test.go"), "package parse\nfunc BenchmarkParse(b *testing.B) {}\n").unwrap();
+        fs::write(
+            root.join("lib_test.go"),
+            "package m\nfunc TestA(t *testing.T) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/x/x_test.go"),
+            "package x\nfunc BenchmarkX(b *testing.B) {}\nfunc BenchmarkY(b *testing.B) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("p_test.go"),
+            "package parse\nfunc BenchmarkParse(b *testing.B) {}\n",
+        )
+        .unwrap();
         let (build, bench) = RepoConfig::suggest_defaults(&root);
-        assert_eq!(build, "go test -c -o ./internal/parse/verdict_bench.bin ./internal/parse");
+        assert_eq!(
+            build,
+            "go test -c -o ./internal/parse/verdict_bench.bin ./internal/parse"
+        );
         assert!(bench.starts_with("cd internal/parse && ./verdict_bench.bin -test.bench=. "));
 
-        fs::write(root.join("lib_test.go"), "package m\nfunc BenchmarkRoot(b *testing.B) {}\n").unwrap();
+        fs::write(
+            root.join("lib_test.go"),
+            "package m\nfunc BenchmarkRoot(b *testing.B) {}\n",
+        )
+        .unwrap();
         let (build, _) = RepoConfig::suggest_defaults(&root);
         assert_eq!(build, "go test -c -o ./verdict_bench.bin .");
 
         fs::write(root.join("lib_test.go"), "package m\n").unwrap();
         fs::write(pkg.join("p_test.go"), "package parse\n").unwrap();
         let (build, bench) = RepoConfig::suggest_defaults(&root);
-        assert_eq!((build.as_str(), bench.as_str()), ("go build ./...", "./bench"));
+        assert_eq!(
+            (build.as_str(), bench.as_str()),
+            ("go build ./...", "./bench")
+        );
         fs::write(root.join("main.go"), "package main\nfunc main() {}\n").unwrap();
         let (build, _) = RepoConfig::suggest_defaults(&root);
         assert_eq!(build, "go build -o ./verdict_bench.bin .");

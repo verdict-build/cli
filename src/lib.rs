@@ -4,8 +4,8 @@ pub mod api;
 pub mod bundle;
 pub mod case_lines;
 pub mod cases;
-pub mod details;
 pub mod config;
+pub mod details;
 pub mod local_run;
 pub mod mcp;
 pub mod mcp_install;
@@ -29,10 +29,7 @@ const INLINE_CMD_PREVIEW_BYTES: usize = 120;
 /// Format `build_cmd` or `bench_cmd` for JSON output. Short commands (`<= 300` bytes) or
 /// `--full-commands` are returned verbatim. Long commands return an explicit preview plus
 /// byte length and SHA-256 so callers can verify identity without blowing out context.
-pub fn format_command_field(
-    cmd: &str,
-    full_commands: bool,
-) -> (String, Option<(usize, String)>) {
+pub fn format_command_field(cmd: &str, full_commands: bool) -> (String, Option<(usize, String)>) {
     if full_commands || cmd.len() <= INLINE_CMD_MAX_BYTES {
         return (cmd.to_string(), None);
     }
@@ -101,10 +98,7 @@ pub fn format_cli_partial_log_notice(
         ));
     }
     if res["log_limit_reached"].as_bool().unwrap_or(false) {
-        parts.push(
-            "The run reached the 2 GiB log limit. Later output was not saved."
-                .to_string(),
-        );
+        parts.push("The run reached the 2 GiB log limit. Later output was not saved.".to_string());
     }
     (!parts.is_empty()).then(|| parts.join(" "))
 }
@@ -123,7 +117,11 @@ impl EventDedup {
             return false;
         }
         let msg = event["message"].as_str().unwrap_or("");
-        if self.last.as_ref().is_some_and(|(p, m)| p == phase && m == msg) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|(p, m)| p == phase && m == msg)
+        {
             return true;
         }
         self.last = Some((phase.to_string(), msg.to_string()));
@@ -294,8 +292,14 @@ pub fn parse_seconds(raw: &str) -> Result<u64, String> {
         "d" => 86_400,
         _ => 0,
     };
-    let seconds = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).filter(|_| scale > 0);
-    seconds.ok_or_else(|| format!("`{raw}` is not a time. Use seconds, or a unit: `90`, `90s`, `20m`, `2h`"))
+    let seconds = digits
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(scale))
+        .filter(|_| scale > 0);
+    seconds.ok_or_else(|| {
+        format!("`{raw}` is not a time. Use seconds, or a unit: `90`, `90s`, `20m`, `2h`")
+    })
 }
 
 fn mark_zero_sides(entries: &Value) -> Value {
@@ -348,13 +352,21 @@ pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value
 }
 
 fn median_count(list: &serde_json::Value) -> Option<f64> {
-    let mut values: Vec<f64> = list.as_array()?.iter().filter_map(serde_json::Value::as_f64).collect();
+    let mut values: Vec<f64> = list
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_f64)
+        .collect();
     if values.is_empty() {
         return None;
     }
     values.sort_by(f64::total_cmp);
     let n = values.len();
-    Some(if n % 2 == 1 { values[n / 2] } else { 0.5 * (values[n / 2 - 1] + values[n / 2]) })
+    Some(if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        0.5 * (values[n / 2 - 1] + values[n / 2])
+    })
 }
 
 fn fmt_count(n: f64) -> String {
@@ -377,7 +389,11 @@ pub fn instructions_summary(verdict: &serde_json::Value) -> Option<String> {
         return None;
     }
     let delta = (head - base) / base * 100.0;
-    Some(format!("{} → {} ({delta:+.2}%)", fmt_count(base), fmt_count(head)))
+    Some(format!(
+        "{} → {} ({delta:+.2}%)",
+        fmt_count(base),
+        fmt_count(head)
+    ))
 }
 
 /// `2026-12-24T21:31:00Z` for a Unix time in seconds.
@@ -440,9 +456,9 @@ pub fn run_error(run_id: &str, err: String) -> String {
 pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {
     let mut out = String::new();
     for raw in vars {
-        let (key, value) = raw.split_once('=').ok_or_else(|| {
-            format!("Invalid `--env {raw}`: use `KEY=VALUE`.")
-        })?;
+        let (key, value) = raw
+            .split_once('=')
+            .ok_or_else(|| format!("Invalid `--env {raw}`: use `KEY=VALUE`."))?;
         let valid = key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
             && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
@@ -450,7 +466,10 @@ pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {
                 "Invalid `--env` name `{key}`: use letters, digits and `_`, and do not start with a digit."
             ));
         }
-        out.push_str(&format!("export {key}='{}'\n", value.replace('\'', "'\\''")));
+        out.push_str(&format!(
+            "export {key}='{}'\n",
+            value.replace('\'', "'\\''")
+        ));
     }
     out.push_str(cmd);
     Ok(out)
@@ -539,21 +558,32 @@ fn profiling_json(
     let is_shared = |v: &Value| -> bool {
         v["base_ms"].as_f64().unwrap_or(0.0) > 0.0 && v["head_ms"].as_f64().unwrap_or(0.0) > 0.0
     };
-    let is_kernel = |v: &Value| -> bool {
-        v["symbol"].as_str().is_some_and(|s| s.starts_with("[k] "))
-    };
+    let is_kernel =
+        |v: &Value| -> bool { v["symbol"].as_str().is_some_and(|s| s.starts_with("[k] ")) };
 
     let mut by_delta: Vec<usize> = (0..total).collect();
-    by_delta.sort_by(|&a, &b| delta_abs(&arr[b]).total_cmp(&delta_abs(&arr[a])).then(a.cmp(&b)));
+    by_delta.sort_by(|&a, &b| {
+        delta_abs(&arr[b])
+            .total_cmp(&delta_abs(&arr[a]))
+            .then(a.cmp(&b))
+    });
 
     let mut by_shared: Vec<usize> = (0..total).filter(|&i| is_shared(&arr[i])).collect();
-    by_shared.sort_by(|&a, &b| delta_abs(&arr[b]).total_cmp(&delta_abs(&arr[a])).then(a.cmp(&b)));
+    by_shared.sort_by(|&a, &b| {
+        delta_abs(&arr[b])
+            .total_cmp(&delta_abs(&arr[a]))
+            .then(a.cmp(&b))
+    });
 
     let mut by_hot: Vec<usize> = (0..total).collect();
     by_hot.sort_by(|&a, &b| max_ms(&arr[b]).total_cmp(&max_ms(&arr[a])).then(a.cmp(&b)));
 
     let mut by_kernel: Vec<usize> = (0..total).filter(|&i| is_kernel(&arr[i])).collect();
-    by_kernel.sort_by(|&a, &b| delta_abs(&arr[b]).total_cmp(&delta_abs(&arr[a])).then(a.cmp(&b)));
+    by_kernel.sort_by(|&a, &b| {
+        delta_abs(&arr[b])
+            .total_cmp(&delta_abs(&arr[a]))
+            .then(a.cmp(&b))
+    });
 
     let mut picked = BTreeSet::new();
     for i in by_delta.into_iter().take(20) {
@@ -570,7 +600,11 @@ fn profiling_json(
     }
 
     let mut ordered: Vec<usize> = picked.into_iter().collect();
-    ordered.sort_by(|&a, &b| delta_abs(&arr[b]).total_cmp(&delta_abs(&arr[a])).then(a.cmp(&b)));
+    ordered.sort_by(|&a, &b| {
+        delta_abs(&arr[b])
+            .total_cmp(&delta_abs(&arr[a]))
+            .then(a.cmp(&b))
+    });
     let shown: Vec<Value> = ordered.into_iter().map(|i| arr[i].clone()).collect();
     let shown_len = shown.len();
 
@@ -594,15 +628,25 @@ mod tests {
 
     #[test]
     fn log_phase_and_side_accept_only_known_values() {
-        for p in ["build", "bench", "round", "rounds", "profile", "unpack", " Build "] {
+        for p in [
+            "build", "bench", "round", "rounds", "profile", "unpack", " Build ",
+        ] {
             assert!(validate_log_phase(p).is_ok(), "{p}");
         }
         for s in ["baseline", "base", "candidate", "head", "cand", "HEAD"] {
             assert!(validate_log_side(s).is_ok(), "{s}");
         }
-        assert!(validate_log_phase("bogus").unwrap_err().starts_with("Invalid `--phase` `bogus`"));
+        assert!(
+            validate_log_phase("bogus")
+                .unwrap_err()
+                .starts_with("Invalid `--phase` `bogus`")
+        );
         assert!(validate_log_phase("").is_err());
-        assert!(validate_log_side("left").unwrap_err().starts_with("Invalid `--side` `left`"));
+        assert!(
+            validate_log_side("left")
+                .unwrap_err()
+                .starts_with("Invalid `--side` `left`")
+        );
     }
 
     #[test]
@@ -616,7 +660,8 @@ mod tests {
         assert!(text.contains("`verdict logs run_abc`"));
         assert!(!text.contains("offset=") && !text.contains("GET ") && !text.contains("Next part"));
 
-        let head = json!({"offset": 0, "returned_bytes": 1024, "total_bytes": 4096, "next_offset": 1024});
+        let head =
+            json!({"offset": 0, "returned_bytes": 1024, "total_bytes": 4096, "next_offset": 1024});
         let text = format_cli_partial_log_notice(&head, "run_abc", Some(1024)).unwrap();
         assert!(text.contains("(3072 bytes remaining): `--offset 1024 --max-bytes 1024`"));
         assert!(!text.contains("`--offset 0`"));
@@ -697,8 +742,14 @@ mod tests {
     #[test]
     fn a_program_line_with_equals_signs_stays_in_its_section() {
         let raw = "=== build (baseline) ===\ncc main.c\n=== round 1/1 (baseline) ===\nstart\n=== 5 passed in 0.12s ===\nend\n";
-        let bench = LogFilter { phase: Some("bench".into()), ..Default::default() };
-        assert_eq!(bench.apply(raw), "=== round 1/1 (baseline) ===\nstart\n=== 5 passed in 0.12s ===\nend\n");
+        let bench = LogFilter {
+            phase: Some("bench".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            bench.apply(raw),
+            "=== round 1/1 (baseline) ===\nstart\n=== 5 passed in 0.12s ===\nend\n"
+        );
     }
 
     #[test]
@@ -717,16 +768,17 @@ BenchA 8 ns/op
 === round 2/2 (baseline) ===
 BenchA 11 ns/op
 ";
-        let filter = |phase: Option<&str>, side: Option<&str>, round, tail_lines, grep: Option<&str>| {
-            LogFilter {
-                phase: phase.map(Into::into),
-                side: side.map(Into::into),
-                round,
-                tail_lines,
-                grep: grep.map(Into::into),
-            }
-            .apply(log)
-        };
+        let filter =
+            |phase: Option<&str>, side: Option<&str>, round, tail_lines, grep: Option<&str>| {
+                LogFilter {
+                    phase: phase.map(Into::into),
+                    side: side.map(Into::into),
+                    round,
+                    tail_lines,
+                    grep: grep.map(Into::into),
+                }
+                .apply(log)
+            };
         let b_base = filter(Some("build"), Some("baseline"), None, None, None);
         assert!(b_base.contains("go version go1.27"));
         assert!(!b_base.contains("built head"));
@@ -746,7 +798,10 @@ BenchA 11 ns/op
             filter(None, None, None, None, Some("BenchB")),
             "=== round 1/2 (baseline) ===\nBenchB 20 ns/op\n"
         );
-        let bad = LogFilter { phase: Some("bnech".into()), ..Default::default() };
+        let bad = LogFilter {
+            phase: Some("bnech".into()),
+            ..Default::default()
+        };
         assert!(bad.validate().is_err());
     }
 
@@ -764,10 +819,25 @@ BenchA 11 ns/op
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
         let cold = build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false})).unwrap();
-        assert!(cold["cache_note"].as_str().unwrap().contains("without a saved cache"));
+        assert!(
+            cold["cache_note"]
+                .as_str()
+                .unwrap()
+                .contains("without a saved cache")
+        );
         let warm = build_json(&json!({"build_cache_hit": true})).unwrap();
-        assert!(warm["cache_note"].as_str().unwrap().contains("with a saved cache"));
-        assert!(build_json(&json!({"build_base_ms": 5})).unwrap().get("cache_note").is_none());
+        assert!(
+            warm["cache_note"]
+                .as_str()
+                .unwrap()
+                .contains("with a saved cache")
+        );
+        assert!(
+            build_json(&json!({"build_base_ms": 5}))
+                .unwrap()
+                .get("cache_note")
+                .is_none()
+        );
     }
 
     #[test]
@@ -812,7 +882,11 @@ BenchA 11 ns/op
     fn skill_text_has_no_token_that_a_client_replaces() {
         for skill in mcp::SKILLS {
             let md = skill.md().as_bytes();
-            assert!(!md.windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit()), "{}", skill.name);
+            assert!(
+                !md.windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit()),
+                "{}",
+                skill.name
+            );
             assert!(!skill.md().contains("$ARGUMENTS"), "{}", skill.name);
         }
     }
@@ -851,7 +925,10 @@ mod round_count_tests {
         let mut out = json!({"baseline": {"ref": "a"}, "candidate": {"ref": "b"}});
         add_round_counts(&mut out, &verdict);
         assert_eq!(out["baseline"]["instructions"][1], 30_020_000_000u64);
-        assert_eq!(out["candidate"]["instructions"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            out["candidate"]["instructions"].as_array().unwrap().len(),
+            3
+        );
         assert!(out["baseline"].get("cycles").is_none());
         assert!(out["candidate"].get("branch_misses").is_none());
         assert_eq!(

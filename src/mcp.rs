@@ -10,9 +10,10 @@ use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock,
     CustomRequest, CustomResult, ErrorCode, GetSkillRequestParams, GetSkillResult, Implementation,
     JsonObject, ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
-    ProgressNotificationParam, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig, SkillFrontmatter, SkillResource, SkillResources, Tool, ToolAnnotations,
+    ProgressNotificationParam, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ServerCapabilities, ServerConfig, SkillFrontmatter, SkillResource,
+    SkillResources, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::async_rw::AsyncRwTransport;
@@ -166,7 +167,9 @@ fn validate_id_token<'a>(raw: &'a str, field: &str) -> Result<&'a str, String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
-        return Err(format!("Invalid `{field}`: use only letters, digits, `_` and `-`."));
+        return Err(format!(
+            "Invalid `{field}`: use only letters, digits, `_` and `-`."
+        ));
     }
     Ok(s)
 }
@@ -319,10 +322,11 @@ fn friendly_mcp_stop_reason(raw: &str) -> String {
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
         "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
         "free_timeout" => {
-            "Time limit of the plan reached. `verdict_plans` shows the limits."
-                .into()
+            "Time limit of the plan reached. `verdict_plans` shows the limits.".into()
         }
-        "worker_lost" => "Interrupted by an infrastructure issue (not charged, run it again)".into(),
+        "worker_lost" => {
+            "Interrupted by an infrastructure issue (not charged, run it again)".into()
+        }
         other
             if other.starts_with("create tmpfs workspace")
                 || other.starts_with("infra_error")
@@ -411,9 +415,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         obj["cpu"] = Value::String(cpu.to_string());
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
-    if !matches!(status, "succeeded" | "failed" | "cancelled")
-        && !job["progress"].is_null()
-    {
+    if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
         obj["progress"] = job["progress"].clone();
     }
     if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
@@ -522,7 +524,9 @@ fn check_arguments(tool: &str, args: &Value) -> Result<(), String> {
         return Ok(());
     };
     let no_props = JsonObject::new();
-    let props = def.input_schema["properties"].as_object().unwrap_or(&no_props);
+    let props = def.input_schema["properties"]
+        .as_object()
+        .unwrap_or(&no_props);
     for (key, value) in args.as_object().into_iter().flatten() {
         let Some(prop) = props.get(key) else {
             let allowed: Vec<&str> = props.keys().map(String::as_str).collect();
@@ -1237,9 +1241,7 @@ fn dispatch_tool(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ToolDispatchErr::ToolError("`repo_path` is required.".into())
-                })?;
+                .ok_or_else(|| ToolDispatchErr::ToolError("`repo_path` is required.".into()))?;
             if !std::path::Path::new(repo_path).is_dir() {
                 return Err(ToolDispatchErr::ToolError(format!(
                     "`repo_path`: `{repo_path}` is not a directory."
@@ -1255,9 +1257,7 @@ fn dispatch_tool(
                 .get("candidates")
                 .and_then(Value::as_array)
                 .ok_or_else(|| {
-                    ToolDispatchErr::ToolError(
-                        "`candidates` must have at least one item.".into(),
-                    )
+                    ToolDispatchErr::ToolError("`candidates` must have at least one item.".into())
                 })?;
             let mut cands: Vec<String> = Vec::with_capacity(cands_arr.len());
             for v in cands_arr {
@@ -1280,25 +1280,33 @@ fn dispatch_tool(
             cmd.current_dir(repo_path).arg("--json").arg("bench");
             if let Some(v) = args.get("build") {
                 let Some(b) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`build` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`build` must be a string.".into(),
+                    ));
                 };
                 cmd.arg("--build").arg(b);
             }
             if let Some(v) = args.get("build_file") {
                 let Some(p) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`build_file` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`build_file` must be a string.".into(),
+                    ));
                 };
                 cmd.arg("--build-file").arg(p);
             }
             if let Some(v) = args.get("bench") {
                 let Some(b) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`bench` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`bench` must be a string.".into(),
+                    ));
                 };
                 cmd.arg("--bench").arg(b);
             }
             if let Some(v) = args.get("bench_file") {
                 let Some(p) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`bench_file` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`bench_file` must be a string.".into(),
+                    ));
                 };
                 cmd.arg("--bench-file").arg(p);
             }
@@ -1359,7 +1367,9 @@ fn dispatch_tool(
                 cmd.arg("--cores").arg(c.to_string());
             }
             if let Some(v) = args.get("max_usd") {
-                let Some(m) = v.as_f64().filter(|&x| x.is_finite() && x > 0.0 && x <= 100_000.0)
+                let Some(m) = v
+                    .as_f64()
+                    .filter(|&x| x.is_finite() && x > 0.0 && x <= 100_000.0)
                 else {
                     return Err(ToolDispatchErr::ToolError(
                         "`max_usd` must be more than 0 and at most 100000.".into(),
@@ -1369,14 +1379,18 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("profile") {
                 let Some(p) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`profile` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`profile` must be a string.".into(),
+                    ));
                 };
                 cmd.arg("--profile").arg(p);
             }
             let mut is_local = false;
             if let Some(v) = args.get("local") {
                 let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError("`local` must be a boolean.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`local` must be a boolean.".into(),
+                    ));
                 };
                 if b {
                     is_local = true;
@@ -1394,7 +1408,9 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("no_logs") {
                 let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError("`no_logs` must be a boolean.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`no_logs` must be a boolean.".into(),
+                    ));
                 };
                 if b {
                     cmd.arg("--no-logs");
@@ -1432,7 +1448,9 @@ fn dispatch_tool(
             let mut share_arg: Option<String> = None;
             if let Some(v) = args.get("share") {
                 let Some(s) = v.as_str() else {
-                    return Err(ToolDispatchErr::ToolError("`share` must be a string.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`share` must be a string.".into(),
+                    ));
                 };
                 let trimmed = s.trim();
                 // M-23: `share: "none"` (or empty) means NO public share link!
@@ -1451,7 +1469,9 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("all_symbols") {
                 let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError("`all_symbols` must be a boolean.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`all_symbols` must be a boolean.".into(),
+                    ));
                 };
                 if b {
                     cmd.arg("--all-symbols");
@@ -1462,7 +1482,9 @@ fn dispatch_tool(
             }
             if let Some(v) = args.get("build_cache") {
                 let Some(b) = v.as_bool() else {
-                    return Err(ToolDispatchErr::ToolError("`build_cache` must be a boolean.".into()));
+                    return Err(ToolDispatchErr::ToolError(
+                        "`build_cache` must be a boolean.".into(),
+                    ));
                 };
                 if !b {
                     cmd.arg("--no-build-cache");
@@ -1493,7 +1515,9 @@ fn dispatch_tool(
                 map.lock().unwrap().remove(req_key);
             }
             let out = out_res.map_err(|e| {
-                ToolDispatchErr::ToolError(format!("Could not read the output of the benchmark: {e}"))
+                ToolDispatchErr::ToolError(format!(
+                    "Could not read the output of the benchmark: {e}"
+                ))
             })?;
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1536,7 +1560,10 @@ fn dispatch_tool(
             let mut val = serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
                 ToolDispatchErr::ToolError("The benchmark finished, but its output is not readable. Find the run with `verdict_runs`.".into())
             })?;
-            if !wait_for_done && !is_local && let Some(obj) = val.as_object_mut() {
+            if !wait_for_done
+                && !is_local
+                && let Some(obj) = val.as_object_mut()
+            {
                 obj.insert(
                     "next".into(),
                     Value::String(
@@ -1561,15 +1588,11 @@ fn dispatch_tool(
             };
             let cursor = match args.get("cursor") {
                 None => None,
-                Some(v) => Some(
-                    v.as_u64()
-                        .filter(|&n| n >= 1)
-                        .ok_or_else(|| {
-                            ToolDispatchErr::ToolError(
-                                "`cursor` must be the `next_cursor` of a previous answer.".into(),
-                            )
-                        })?,
-                ),
+                Some(v) => Some(v.as_u64().filter(|&n| n >= 1).ok_or_else(|| {
+                    ToolDispatchErr::ToolError(
+                        "`cursor` must be the `next_cursor` of a previous answer.".into(),
+                    )
+                })?),
             };
             let repo = args.get("repo").and_then(Value::as_str);
             let status = args.get("status").and_then(Value::as_str);
@@ -1579,9 +1602,7 @@ fn dispatch_tool(
                 Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}{filters}"),
                 None => format!("/v1/jobs?limit={limit}{filters}"),
             };
-            let raw: Value = api
-                .get_json(&path)
-                .map_err(ToolDispatchErr::ToolError)?;
+            let raw: Value = api.get_json(&path).map_err(ToolDispatchErr::ToolError)?;
             let runs: Vec<Value> = raw["jobs"]
                 .as_array()
                 .map(|arr| arr.iter().map(sanitize_job_summary).collect())
@@ -1626,21 +1647,25 @@ fn dispatch_tool(
             let job_res = api.get_json::<Value>(&format!("/v1/jobs/{id}"));
             match api.get_json::<Value>(&format!("/v1/receipts/{id}")) {
                 Ok(raw) => {
-                    let mut clean = format_clean_receipt_json_opts(&raw, all_symbols, full_commands);
+                    let mut clean =
+                        format_clean_receipt_json_opts(&raw, all_symbols, full_commands);
                     if let Ok(job) = job_res {
                         clean["status"] = job["status"].clone();
-                        clean["cost_usd"] =
-                            json!(microusd_to_usd(job["charged_microusd"].as_i64().unwrap_or(0)));
+                        clean["cost_usd"] = json!(microusd_to_usd(
+                            job["charged_microusd"].as_i64().unwrap_or(0)
+                        ));
                         if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
                             apply_mcp_command_field(&mut clean, "build_cmd", bc, full_commands);
                         }
                         if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
-                            && let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut)
+                            && let Some(obj) =
+                                clean.get_mut("baseline").and_then(Value::as_object_mut)
                         {
                             obj.insert("commit".into(), Value::String(sha.to_string()));
                         }
                         if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
-                            && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
+                            && let Some(obj) =
+                                clean.get_mut("candidate").and_then(Value::as_object_mut)
                         {
                             obj.insert("commit".into(), Value::String(sha.to_string()));
                         }
@@ -1680,9 +1705,13 @@ fn dispatch_tool(
                         let rows = match crate::details::receipt_cases(&raw) {
                             Some(rows) => rows,
                             // An older run has its cases only in the log.
-                            None => crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?,
+                            None => {
+                                crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?
+                            }
                         };
-                        let total = rows.len().max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
+                        let total = rows
+                            .len()
+                            .max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
                         clean["cases"] = json!([]);
                         crate::details::add_cases(&mut clean, rows, total, true);
                     }
@@ -1783,7 +1812,10 @@ fn dispatch_tool(
                 .unwrap_or("none");
             let level_wire = parse_share_include(inc_raw).map_err(ToolDispatchErr::ToolError)?;
             let label = args.get("label").and_then(Value::as_str).unwrap_or("");
-            let hide_repo = args.get("hide_repo").and_then(Value::as_bool).unwrap_or(false);
+            let hide_repo = args
+                .get("hide_repo")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let link: Value = api
                 .post_json(
                     &format!("/v1/receipts/{id}/shares"),
@@ -1801,14 +1833,14 @@ fn dispatch_tool(
             }))
         }
         "verdict_share_revoke" => {
-            let raw_tok = args.get("token").and_then(Value::as_str).unwrap_or("").trim();
+            let raw_tok = args
+                .get("token")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
             // Also accept a full `share_url` like `https://verdict.build/s/s_...`.
-            let tok = raw_tok
-                .rsplit('/')
-                .next()
-                .unwrap_or(raw_tok);
-            let clean =
-                validate_id_token(tok, "token").map_err(ToolDispatchErr::ToolError)?;
+            let tok = raw_tok.rsplit('/').next().unwrap_or(raw_tok);
+            let clean = validate_id_token(tok, "token").map_err(ToolDispatchErr::ToolError)?;
             api.delete_json(&format!("/v1/shares/{clean}"))
                 .map_err(ToolDispatchErr::ToolError)
         }
@@ -1836,7 +1868,9 @@ fn dispatch_tool(
                 args.get(key)
                     .map(|v| {
                         v.as_u64().filter(|n| *n >= 1).ok_or_else(|| {
-                            ToolDispatchErr::ToolError(format!("`{key}` must be a positive integer."))
+                            ToolDispatchErr::ToolError(format!(
+                                "`{key}` must be a positive integer."
+                            ))
                         })
                     })
                     .transpose()
@@ -1856,7 +1890,9 @@ fn dispatch_tool(
                     .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                 grep: text_arg("grep").filter(|s| !s.is_empty()),
             };
-            filter.validate().map_err(|e| ToolDispatchErr::ToolError(mcp_words(&e)))?;
+            filter
+                .validate()
+                .map_err(|e| ToolDispatchErr::ToolError(mcp_words(&e)))?;
             let want_events = match args.get("events").and_then(Value::as_bool) {
                 Some(false) if after.is_some() => {
                     return Err(ToolDispatchErr::ToolError(
@@ -1924,7 +1960,8 @@ fn dispatch_tool(
                 {
                     let clean = strip_ansi_mcp(text);
                     let returned_offset = raw["offset"].as_u64().unwrap_or(offset);
-                    let returned_bytes = raw["returned_bytes"].as_u64().unwrap_or(clean.len() as u64);
+                    let returned_bytes =
+                        raw["returned_bytes"].as_u64().unwrap_or(clean.len() as u64);
                     let total_bytes = raw["total_bytes"].as_u64().unwrap_or(clean.len() as u64);
                     let has_more = raw["has_more"].as_bool().unwrap_or(false);
                     let next_offset = raw["next_offset"].as_u64();
@@ -1958,9 +1995,7 @@ fn dispatch_tool(
                                 "End: `verdict_logs(run_id=\"{id}\"{same}, tail_bytes={max_bytes})`"
                             ));
                         }
-                        hints.push(format!(
-                            "Full log in the CLI: `verdict logs {id}`"
-                        ));
+                        hints.push(format!("Full log in the CLI: `verdict logs {id}`"));
                         Some(format!(
                             "Partial log: bytes {returned_offset}..{end_byte} of {total_bytes} ({remaining_bytes} bytes follow). {}",
                             hints.join(" | ")
@@ -1996,7 +2031,11 @@ fn dispatch_tool(
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             if let Some(arr) = evs.get_mut("events").and_then(Value::as_array_mut) {
                 for ev in arr.iter_mut() {
-                    if let Some(m) = ev.get("message").and_then(Value::as_str).map(strip_ansi_mcp) {
+                    if let Some(m) = ev
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(strip_ansi_mcp)
+                    {
                         ev["message"] = Value::String(m);
                     }
                 }
@@ -2050,19 +2089,30 @@ mod tests {
             mcp_words("Run `verdict init` or pass `--bench` (and optionally `--build-file`)."),
             "Pass `bench` (and optionally `build_file`)."
         );
-        assert_eq!(mcp_words("Pass `--rounds 10`. See `--mount x`."), "Pass `rounds: 10`. See `mounts: x`.");
+        assert_eq!(
+            mcp_words("Pass `--rounds 10`. See `--mount x`."),
+            "Pass `rounds: 10`. See `mounts: x`."
+        );
         assert_eq!(mcp_words("no flags here"), "no flags here");
     }
 
     #[test]
     fn amounts_repeated_events_and_pages() {
         assert_eq!(
-            amounts_in_usd(json!({"available_microusd": 48750, "u": [{"rate_microusd_per_core_min": 2500}]})),
+            amounts_in_usd(
+                json!({"available_microusd": 48750, "u": [{"rate_microusd_per_core_min": 2500}]})
+            ),
             json!({"available_usd": 0.04875, "u": [{"rate_usd_per_core_min": 0.0025}]})
         );
 
         let ev = |id: u64, phase: &str| json!({"id": id, "phase": phase, "message": "m"});
-        let mut events = vec![ev(1, "build"), ev(2, "build"), ev(3, "build"), ev(4, "output"), ev(5, "output")];
+        let mut events = vec![
+            ev(1, "build"),
+            ev(2, "build"),
+            ev(3, "build"),
+            ev(4, "output"),
+            ev(5, "output"),
+        ];
         collapse_repeated_events(&mut events);
         assert_eq!(events.len(), 3);
         assert_eq!(events[0]["repeated"], 3);

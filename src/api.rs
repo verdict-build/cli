@@ -147,7 +147,9 @@ impl ApiClient {
         } else {
             format!("https://{trimmed}")
         };
-        let clean_token = bearer_token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let clean_token = bearer_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         Self {
             base_url: normalized,
             bearer_token: clean_token,
@@ -158,9 +160,7 @@ impl ApiClient {
 
     fn validate_token(&self) -> Result<(), String> {
         if let Some(tok) = &self.bearer_token
-            && !tok
-                .chars()
-                .all(|c| c.is_ascii_graphic() && !c.is_control())
+            && !tok.chars().all(|c| c.is_ascii_graphic() && !c.is_control())
         {
             return Err(
                 "Invalid API token: it contains a space or a special character. Check `VERDICT_TOKEN`, or run `verdict login`."
@@ -307,10 +307,8 @@ impl ApiClient {
         resp.into_reader()
             .read_to_end(&mut buf)
             .map_err(|_| "The answer from Verdict was not complete. Try again.".to_string())?;
-        serde_json::from_slice(&buf).map_err(|_| {
-            "Verdict sent an answer that the CLI cannot read. Try again."
-                .to_string()
-        })
+        serde_json::from_slice(&buf)
+            .map_err(|_| "Verdict sent an answer that the CLI cannot read. Try again.".to_string())
     }
 
     /// Streams a raw response body (for example `GET /v1/jobs/:id/raw-logs/stream` up to 2 GiB)

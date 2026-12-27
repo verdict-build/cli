@@ -32,13 +32,20 @@ fn case_row(case: &Value) -> Value {
     let (base, head) = (&case["base_ns"], &case["head_ns"]);
     let mut row = json!({"name": case["name"], "baseline_ns": base, "candidate_ns": head, "rounds": case["rounds"]});
     let (Some(b), Some(h)) = (base.as_f64(), head.as_f64()) else {
-        row["only_in"] = json!(if head.is_null() { "baseline" } else { "candidate" });
+        row["only_in"] = json!(if head.is_null() {
+            "baseline"
+        } else {
+            "candidate"
+        });
         return row;
     };
     row["speedup_ratio"] = json!(b / h);
     row["delta_pct"] = case["delta_pct"].clone();
     let enough_rounds = case["rounds"].as_u64().unwrap_or(0) >= 8;
-    let (low, high) = (case["ci99_low_pct"].as_f64(), case["ci99_high_pct"].as_f64());
+    let (low, high) = (
+        case["ci99_low_pct"].as_f64(),
+        case["ci99_high_pct"].as_f64(),
+    );
     row["confidence_99"] = match enough_rounds {
         true => json!({"low_pct": low, "high_pct": high, "p_value": case["p_value"]}),
         false => Value::Null,
@@ -63,7 +70,11 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     let count = |word: &str| rows.iter().filter(|r| r["verdict"] == word).count();
     let one_side = rows.iter().filter(|r| r["only_in"].is_string()).count();
     let (faster, slower) = (count("Faster"), count("Slower"));
-    let shown = if all { rows.len() } else { rows.len().min(SHOWN_CASES) };
+    let shown = if all {
+        rows.len()
+    } else {
+        rows.len().min(SHOWN_CASES)
+    };
     let too_few_rounds = rows
         .iter()
         .filter(|r| !r["only_in"].is_string() && r["rounds"].as_u64().unwrap_or(0) < 8)
@@ -104,24 +115,39 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
 
 /// Adds the functions of the project and the share of each origin to `profiling`.
 pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
-    let symbols = receipt["symbols"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let symbols = receipt["symbols"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if !symbols.iter().any(|s| s["origin"].is_string()) {
         return;
     }
     let mut by_origin = json!({});
     for origin in ["project", "library", "kernel", "unknown"] {
         let sum = |key: &str| -> f64 {
-            let ms = symbols.iter().filter(|s| s["origin"] == origin).filter_map(|s| s[key].as_f64()).sum::<f64>();
+            let ms = symbols
+                .iter()
+                .filter(|s| s["origin"] == origin)
+                .filter_map(|s| s[key].as_f64())
+                .sum::<f64>();
             // An empty sum of floats is `-0.0`. The `+ 0.0` makes it `0.0`.
             (ms * 100.0).round() / 100.0 + 0.0
         };
         by_origin[origin] = json!({"baseline_ms": sum("base_ms"), "candidate_ms": sum("head_ms")});
     }
     profiling["time_by_origin"] = by_origin;
-    let mut own = receipt["project_functions"].as_array().cloned().unwrap_or_default();
+    let mut own = receipt["project_functions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     profiling["project_functions_total"] = json!(own.len());
     own.sort_by(|a, b| {
-        let largest = |v: &Value| v["base_ms"].as_f64().unwrap_or(0.0).max(v["head_ms"].as_f64().unwrap_or(0.0));
+        let largest = |v: &Value| {
+            v["base_ms"]
+                .as_f64()
+                .unwrap_or(0.0)
+                .max(v["head_ms"].as_f64().unwrap_or(0.0))
+        };
         largest(b).total_cmp(&largest(a))
     });
     if !all {
@@ -142,7 +168,9 @@ pub fn set_next_step(out: &mut Value) {
     let checks = out["checks"].as_array().cloned().unwrap_or_default();
     let titles = |advice: bool| -> Vec<String> {
         let of_level = checks.iter().filter(|c| crate::is_advice(c) == advice);
-        of_level.filter_map(|c| c["title"].as_str().map(str::to_string)).collect()
+        of_level
+            .filter_map(|c| c["title"].as_str().map(str::to_string))
+            .collect()
     };
     let (problems, advice) = (titles(false), titles(true));
     let completed = out["rounds"]["completed"].as_u64().unwrap_or(0);
@@ -188,7 +216,9 @@ mod tests {
 
     #[test]
     fn a_long_list_of_cases_starts_with_what_matters() {
-        let mut list: Vec<Value> = (0..60).map(|i| case(&format!("same{i}"), "Inconclusive", 0.0)).collect();
+        let mut list: Vec<Value> = (0..60)
+            .map(|i| case(&format!("same{i}"), "Inconclusive", 0.0))
+            .collect();
         list.push(case("slow", "Slower", 20.0));
         list.push(case("fast", "Faster", -50.0));
         list.push(json!({"name": "new", "base_ns": null, "head_ns": 5.0, "rounds": 0}));
@@ -196,7 +226,10 @@ mod tests {
         let rows = receipt_cases(&receipt).unwrap();
         let mut out = json!({});
         add_cases(&mut out, rows.clone(), 1200, false);
-        let names: Vec<&str> = out["cases"].as_array().unwrap()[..3].iter().map(|c| c["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = out["cases"].as_array().unwrap()[..3]
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["new", "fast", "slow"]);
         assert_eq!(out["cases"][0]["only_in"], "candidate");
         assert_eq!(out["cases"][1]["speedup_ratio"], 2.0);
@@ -208,7 +241,10 @@ mod tests {
         let mut all = json!({});
         add_cases(&mut all, rows, 63, true);
         assert_eq!(all["cases"].as_array().unwrap().len(), 63);
-        assert_eq!(all["cases"][0]["name"], "same0", "a full list keeps the order of the output");
+        assert_eq!(
+            all["cases"][0]["name"], "same0",
+            "a full list keeps the order of the output"
+        );
         assert!(all["cases_summary"].get("notice").is_none());
     }
 
@@ -238,13 +274,24 @@ mod tests {
             set_next_step(&mut out);
             out["next_step"].clone()
         };
-        let problem = json!({"id": "cold_start", "level": "problem", "title": "Round 1 is a cold start."});
+        let problem =
+            json!({"id": "cold_start", "level": "problem", "title": "Round 1 is a cold start."});
         let advice = json!({"id": "work_varies", "level": "advice", "title": "The work varies."});
         let fix = step(json!([problem, advice]), 10);
         assert_eq!(fix["action"], "fix_benchmark");
-        assert!(fix["ask_user"].as_str().unwrap().contains("Round 1 is a cold start. Do you want"));
+        assert!(
+            fix["ask_user"]
+                .as_str()
+                .unwrap()
+                .contains("Round 1 is a cold start. Do you want")
+        );
         assert_eq!(step(json!([advice]), 1)["action"], "run_more_rounds");
-        assert!(step(json!([advice]), 10)["ask_user"].as_str().unwrap().contains("The work varies."));
+        assert!(
+            step(json!([advice]), 10)["ask_user"]
+                .as_str()
+                .unwrap()
+                .contains("The work varies.")
+        );
         assert!(step(json!([]), 10).get("ask_user").is_none());
     }
 
@@ -259,13 +306,20 @@ mod tests {
         });
         let mut profiling = json!({});
         add_origins(&mut profiling, &receipt, false);
-        assert_eq!(profiling["time_by_origin"]["kernel"], json!({"baseline_ms": 90.0, "candidate_ms": 50.0}));
+        assert_eq!(
+            profiling["time_by_origin"]["kernel"],
+            json!({"baseline_ms": 90.0, "candidate_ms": 50.0})
+        );
         assert_eq!(
             profiling["project_functions"][0],
             json!({"symbol": "kv.Put", "baseline_ms": 80.0, "candidate_ms": 45.0, "delta_pct": -43.8})
         );
         let mut old = json!({});
-        add_origins(&mut old, &json!({"symbols": [{"symbol": "a", "base_ms": 1.0}]}), false);
+        add_origins(
+            &mut old,
+            &json!({"symbols": [{"symbol": "a", "base_ms": 1.0}]}),
+            false,
+        );
         assert_eq!(old, json!({}), "a run of an old runner has no origins");
     }
 }

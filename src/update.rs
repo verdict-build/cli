@@ -47,10 +47,10 @@ impl InstallMeta {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path()
-            .ok_or_else(|| "`HOME` is not set.".to_string())?;
+        let p = Self::path().ok_or_else(|| "`HOME` is not set.".to_string())?;
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
         let body = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))
@@ -192,7 +192,9 @@ pub fn atomic_replace_binary(target_exe: &Path, new_bytes: &[u8]) -> Result<Stri
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
-            return Err(format!("The new version does not start on this machine. The old version stays. {e}"));
+            return Err(format!(
+                "The new version does not start on this machine. The old version stays. {e}"
+            ));
         }
     };
 
@@ -258,7 +260,8 @@ fn format_update_network_err(err: ureq::Error) -> String {
         ureq::Error::Transport(t) => {
             let msg = t.to_string().to_ascii_lowercase();
             if msg.contains("timed out") || msg.contains("timeout") {
-                "The request to the release server timed out. Check your network and try again.".into()
+                "The request to the release server timed out. Check your network and try again."
+                    .into()
             } else {
                 "Could not reach the release server. Check your network and try again.".into()
             }
@@ -413,8 +416,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     } else {
         let sums_bytes = fetch_bytes(&agent, &format!("{base_download}/SHA256SUMS.txt"))?;
         let sums_text = String::from_utf8_lossy(&sums_bytes);
-        let sha = lookup_expected_sha256(&sums_text, asset_name)
-            .ok_or_else(|| format!("The release has no checksum for `{asset_name}`. Nothing was installed."))?;
+        let sha = lookup_expected_sha256(&sums_text, asset_name).ok_or_else(|| {
+            format!("The release has no checksum for `{asset_name}`. Nothing was installed.")
+        })?;
         (format!("{base_download}/{asset_name}"), sha)
     };
 
@@ -434,12 +438,8 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
 
     let ver_line = atomic_replace_binary(&current_exe, &bin_bytes)?;
     if opts.as_json {
-        let skill_report = sync_skills_with_new_binary(
-            &current_exe,
-            opts.repo_root.as_deref(),
-            opts.force,
-            true,
-        );
+        let skill_report =
+            sync_skills_with_new_binary(&current_exe, opts.repo_root.as_deref(), opts.force, true);
         let payload = serde_json::json!({
             "updated": true,
             "version": ver_line,
@@ -449,12 +449,8 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
         println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
         println!("Updated {ver_line} at {}", current_exe.display());
-        let _ = sync_skills_with_new_binary(
-            &current_exe,
-            opts.repo_root.as_deref(),
-            opts.force,
-            false,
-        );
+        let _ =
+            sync_skills_with_new_binary(&current_exe, opts.repo_root.as_deref(), opts.force, false);
     }
     Ok(())
 }
@@ -487,8 +483,7 @@ fn update_from_source(
         .or_else(|| std::env::var("VERDICT_SOURCE_DIR").ok().map(PathBuf::from))
         .or_else(|| meta.source_dir.as_deref().map(PathBuf::from))
         .ok_or_else(|| {
-            "Pass the path of the CLI checkout: `verdict update --from-source <DIR>`."
-                .to_string()
+            "Pass the path of the CLI checkout: `verdict update --from-source <DIR>`.".to_string()
         })?;
     let (manifest, target_dir) = resolve_source_manifest(&repo_dir)?;
 
@@ -513,10 +508,18 @@ fn update_from_source(
             });
             println!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else if differs {
-            println!("The checkout {} is at commit {checkout_sha}. The installed CLI is {GIT_SHA}.", repo_dir.display());
-            println!("Run `verdict update --from-source {}` to rebuild and install.", repo_dir.display());
+            println!(
+                "The checkout {} is at commit {checkout_sha}. The installed CLI is {GIT_SHA}.",
+                repo_dir.display()
+            );
+            println!(
+                "Run `verdict update --from-source {}` to rebuild and install.",
+                repo_dir.display()
+            );
         } else {
-            println!("The installed CLI ({GIT_SHA}) is up to date with the checkout ({checkout_sha}).");
+            println!(
+                "The installed CLI ({GIT_SHA}) is up to date with the checkout ({checkout_sha})."
+            );
         }
         return Ok(());
     }
