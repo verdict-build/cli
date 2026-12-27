@@ -64,11 +64,16 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     let one_side = rows.iter().filter(|r| r["only_in"].is_string()).count();
     let (faster, slower) = (count("Faster"), count("Slower"));
     let shown = if all { rows.len() } else { rows.len().min(SHOWN_CASES) };
+    let too_few_rounds = rows
+        .iter()
+        .filter(|r| !r["only_in"].is_string() && r["rounds"].as_u64().unwrap_or(0) < 8)
+        .count();
     let mut summary = json!({
         "total": total.max(rows.len()),
         "faster": faster,
         "slower": slower,
-        "no_clear_change": rows.len() - faster - slower - one_side,
+        "no_clear_change": rows.len() - faster - slower - one_side - too_few_rounds,
+        "too_few_rounds": too_few_rounds,
         "only_in_one_version": one_side,
         "shown": shown,
     });
@@ -107,7 +112,8 @@ pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
     for origin in ["project", "library", "kernel", "unknown"] {
         let sum = |key: &str| -> f64 {
             let ms = symbols.iter().filter(|s| s["origin"] == origin).filter_map(|s| s[key].as_f64()).sum::<f64>();
-            (ms * 100.0).round() / 100.0
+            // An empty sum of floats is `-0.0`. The `+ 0.0` makes it `0.0`.
+            (ms * 100.0).round() / 100.0 + 0.0
         };
         by_origin[origin] = json!({"baseline_ms": sum("base_ms"), "candidate_ms": sum("head_ms")});
     }
@@ -204,6 +210,25 @@ mod tests {
         assert_eq!(all["cases"].as_array().unwrap().len(), 63);
         assert_eq!(all["cases"][0]["name"], "same0", "a full list keeps the order of the output");
         assert!(all["cases_summary"].get("notice").is_none());
+    }
+
+    #[test]
+    fn an_origin_without_functions_has_a_plain_zero() {
+        let mut profiling = json!({});
+        let receipt = json!({"symbols": [{"symbol": "f", "base_ms": 1.0, "head_ms": 1.0, "origin": "project"}]});
+        add_origins(&mut profiling, &receipt, false);
+        assert!(!profiling["time_by_origin"].to_string().contains("-0.0"));
+    }
+
+    #[test]
+    fn a_short_run_does_not_say_that_the_cases_have_no_change() {
+        let mut short = case("parse", "Inconclusive", 27.0);
+        short["rounds"] = json!(1);
+        let rows = receipt_cases(&json!({"cases": [short]})).unwrap();
+        let mut out = json!({});
+        add_cases(&mut out, rows, 1, false);
+        assert_eq!(out["cases_summary"]["no_clear_change"], 0);
+        assert_eq!(out["cases_summary"]["too_few_rounds"], 1);
     }
 
     #[test]

@@ -90,6 +90,14 @@ impl CaseLines {
             self.package = package.trim().to_string();
             return None;
         }
+        // Go prints one of these lines after the last case of a package. The JSON line has its
+        // full name. The next cases can be from another tool.
+        if ["PASS", "FAIL"].contains(&line)
+            || line.starts_with("ok  \t")
+            || json_line(line).is_some()
+        {
+            self.package.clear();
+        }
         if let Some(found) = go(line)
             .or_else(|| json_line(line))
             .or_else(|| criterion(line, &self.pending))
@@ -846,6 +854,29 @@ B.avg:gc.alloc.rate  1000  avgt  5  0.001 ± 0.001  MB/sec",
 {\"verdict_case\": \"no time\"}
 {\"other\": 1}",
             &[("parse/large", 1.5e6)],
+        );
+    }
+
+    #[test]
+    fn the_go_package_ends_with_the_output_of_go() {
+        for end in ["PASS", "ok  \texample.com/kv\t1.2s"] {
+            let mut lines = CaseLines::default();
+            lines.push("pkg: example.com/kv");
+            assert!(lines.push("BenchmarkGet-8   2000   512 ns/op").is_some());
+            lines.push(end);
+            let case = lines
+                .push("BM_Parse/64   512 ns   511 ns   1000000")
+                .unwrap();
+            assert_eq!(case.package, "");
+        }
+        let mut lines = CaseLines::default();
+        lines.push("pkg: example.com/kv");
+        let case = lines
+            .push("{\"verdict_case\": \"py/parse\", \"ns\": 5}")
+            .unwrap();
+        assert_eq!(
+            (case.package.as_str(), case.name.as_str()),
+            ("", "py/parse")
         );
     }
 
