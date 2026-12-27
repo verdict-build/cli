@@ -10,7 +10,7 @@ With Maven and the JMH archetype, use these two commands:
 # build
 java -version && ./mvnw -B -q -DskipTests package
 # bench
-java -XX:+UnlockDiagnosticVMOptions -XX:+DumpPerfMapAtExit -jar target/benchmarks.jar 'ParserBench.parseLarge$' -p size=large -bm ss -wi 5 -wbs 20 -i 40 -bs 20 -opi 20 -f 1 -foe true -tu ms
+java -jar target/benchmarks.jar 'ParserBench.parseLarge$' -p size=large -bm ss -wi 5 -wbs 20 -i 40 -bs 20 -opi 20 -f 1 -foe true -tu ms
 ```
 
 For another build tool, keep the options of `bench` and change only the build and the jar.
@@ -130,7 +130,7 @@ The annotations are for the people who run JMH by hand. The options in `bench` r
 
 ## Profiling
 
-To see the names of your Java methods, keep `-XX:+UnlockDiagnosticVMOptions -XX:+DumpPerfMapAtExit` before `-jar`. Without these options, your code shows as `[JIT] tid ...`. They need JDK 17 or later. Remove them for an older JDK, because it does not start with an option that it does not know.
+With JDK 17 or later, the profile shows the names of your Java methods. You do not have to change anything: Verdict sets the Java options for this in the profile run, and not in the timed rounds. With an older JDK, your code has no names in the profile.
 
 When the JIT inlines a method, its time shows under the method that calls it. Do not turn off inlining in your project to avoid this.
 

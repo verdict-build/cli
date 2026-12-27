@@ -103,15 +103,7 @@ To check the result in BenchmarkDotNet too, run the operation once in `[GlobalSe
 
 ## Profiling
 
-To see the names of your methods, start the `bench` command with this:
-
-```sh
-export DOTNET_PerfMapEnabled=3 DOTNET_EnableWriteXorExecute=0;
-```
-
-You need both variables. Without the second one, the profile shows only addresses with the name `memfd:doublemapper`.
-
-Each name also shows how far .NET has optimized the method. If `[QuickJitted]` or `[InstrumentedTier]` uses a lot of time, the warm-up is too short.
+The profile shows the names of your methods. You do not have to change anything: Verdict sets the .NET options for this in the profile run, and not in the timed rounds.
 
 If your users get a Native AOT version, publish it with `-p:StripSymbols=false`. If they do not, measure the normal version.
 

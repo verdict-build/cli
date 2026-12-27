@@ -119,13 +119,9 @@ For the empty run, `node bench/fixed.ts 0` runs each case once. If your function
 
 ## Profiling
 
-To see the names of your JavaScript functions, change the `bench` command:
-
-- With Node, use `NODE_OPTIONS=--perf-basic-prof-only-functions node bench/fixed.ts`.
+- With Node, the profile shows the names of your functions. You do not have to change anything: Verdict sets the Node option for this in the profile run, and not in the timed rounds.
 - With Deno, use `deno run --v8-flags=--perf-basic-prof-only-functions --allow-read bench/fixed.ts`.
-- Bun cannot do this, so its functions show as `[JIT] tid <n>`. Use `bun --cpu-prof` on your own computer instead.
-
-Node and Deno put a sign before each name. If a function that uses a lot of time has `~` or `^`, the JIT has not fully optimized it.
+- Bun cannot do this, so its functions have no names in the profile. Use `bun --cpu-prof` on your own computer instead.
 
 ## Threads
 

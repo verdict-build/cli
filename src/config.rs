@@ -353,9 +353,7 @@ impl RepoConfig {
                 if matches!(value.trim(), "" | "0" | "none" | "off") {
                     self.timeout = None;
                 } else {
-                    let n: u64 = value
-                        .trim()
-                        .parse()
+                    let n = crate::parse_seconds(value)
                         .map_err(|_| "`timeout` must be 10 to 604800 seconds, or `none`.".to_string())?;
                     if !(10..=604_800).contains(&n) {
                         return Err("`timeout` must be 10 to 604800 seconds, or `none`.".into());

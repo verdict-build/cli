@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use verdict_cli::{PROFILE_MISSING, is_advice};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
@@ -98,8 +99,8 @@ enum Cmd {
         /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
         #[arg(long)]
         cores: Option<u32>,
-        /// Stop the run after this many seconds. Default: `timeout` in `verdict.toml`, or no limit.
-        #[arg(long)]
+        /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
+        #[arg(long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
         /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
         #[arg(long)]
@@ -193,7 +194,7 @@ enum Cmd {
         /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
-        /// Also compare each benchmark in the output. This works with `go test -bench`, Criterion and Google Benchmark, as long as Verdict still has the log.
+        /// Show every benchmark case in the output. Without this option, a long list shows only the most important cases.
         #[arg(long)]
         cases: bool,
     },
@@ -207,8 +208,8 @@ enum Cmd {
         /// The IDs of the runs.
         #[arg(required = true)]
         run_ids: Vec<String>,
-        /// Stop waiting after this many seconds. The runs themselves continue.
-        #[arg(long)]
+        /// Stop waiting after this time, in seconds or with a unit: `90`, `20m`, `2h`. The runs themselves continue.
+        #[arg(long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
         /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
@@ -3574,10 +3575,12 @@ fn run(cli: Cli) -> Result<(), String> {
             match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
                 Ok(raw) => {
                     let job_opt = job_res.ok();
-                    let case_rows = if *cases {
-                        Some(verdict_cli::fetch_cases(&api, run_id)?)
-                    } else {
-                        None
+                    let stored = verdict_cli::details::receipt_cases(&raw);
+                    let case_rows = match stored {
+                        Some(rows) => Some(rows),
+                        // An older run has its cases only in the log.
+                        None if *cases => Some(verdict_cli::fetch_cases(&api, run_id)?),
+                        None => None,
                     };
                     if cli.json {
                         let mut clean = build_enriched_result_json(
@@ -3586,8 +3589,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             *all_symbols,
                             *full_commands,
                         );
-                        if let Some(rows) = case_rows {
-                            clean["cases"] = json!(rows);
+                        if let Some(rows) = case_rows.filter(|_| *cases) {
+                            let total = rows.len().max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
+                            clean["cases"] = json!([]);
+                            verdict_cli::details::add_cases(&mut clean, rows, total, true);
                         }
                         safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                     } else {
@@ -3608,7 +3613,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             true,
                         );
                         if let Some(rows) = case_rows {
-                            print_cases(&rows);
+                            print_cases(&rows, *cases);
                         }
                     }
                     Ok(())
@@ -3849,7 +3854,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .unwrap_or("")
                         .to_string();
                     let state_key = format!("{st}:{phase_msg}");
-                    if state_key != last_state[i] && !cli.quiet {
+                    if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
                         if phase_msg.is_empty() {
                             safe_eprintln(&format!("▸ {rid}  {st} ({el})"));
@@ -4866,6 +4871,7 @@ fn build_enriched_result_json(
             }
         }
         add_profile_missing_check(&mut clean, &job["profile_level"]);
+        verdict_cli::details::set_next_step(&mut clean);
     }
     clean
 }
@@ -4890,6 +4896,7 @@ fn add_profile_missing_check(clean: &mut Value, profile_level: &Value) {
     }
     checks.push(json!({
         "id": PROFILE_MISSING,
+        "level": "advice",
         "criterion": 8,
         "title": "Requested profiling data was not collected.",
         "detail": format!(
@@ -4935,12 +4942,13 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     } else {
         Value::Null
     };
-    let profiling = verdict_cli::format_profiling_json(
+    let mut profiling = verdict_cli::format_profiling_json(
         &r["categories"],
         &r["symbols"],
         r["slug"].as_str(),
         all_symbols,
     );
+    verdict_cli::details::add_origins(&mut profiling, r, all_symbols);
     let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
@@ -4978,6 +4986,11 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_command_field(&mut out, "bench_cmd", bc, full_commands);
     }
+    if let Some(rows) = verdict_cli::details::receipt_cases(r) {
+        let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
+        verdict_cli::details::add_cases(&mut out, rows, total, false);
+    }
+    verdict_cli::details::set_next_step(&mut out);
     out
 }
 
@@ -4989,54 +5002,54 @@ fn bench_checks(r: &Value) -> Value {
     }
 }
 
-/// The check for a requested profile that the result does not have.
-const PROFILE_MISSING: &str = "profile_missing";
-
-/// The warning lines for a receipt with weak-benchmark checks. Empty when there are none.
-/// A missing profile does not make the timing wrong, so it is not part of that warning.
+/// The warning lines for a receipt with benchmark checks. Empty when there are none.
+/// Problems come first. Advice does not make the timing wrong, so it is not part of that warning.
 fn weak_benchmark_lines(r: &Value) -> Vec<String> {
     let checks = r["checks"].as_array().map(Vec::as_slice).unwrap_or_default();
     let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().trim().to_string();
-    let found: Vec<&Value> = checks
+    let (advice, problems): (Vec<&Value>, Vec<&Value>) = checks
         .iter()
         .filter(|c| !text(c, "title").is_empty())
-        .collect();
-    let (profile, found): (Vec<&Value>, Vec<&Value>) =
-        found.into_iter().partition(|c| c["id"] == PROFILE_MISSING);
-    let mut profile_lines = Vec::new();
-    for c in profile {
-        profile_lines.push(format!("⚠ {} {}", text(c, "title"), text(c, "detail")));
-        profile_lines.push(format!("  Fix: {}", text(c, "fix")));
-    }
-    if found.is_empty() {
-        return profile_lines;
-    }
-    let count = if found.len() == 1 {
-        "one problem".to_string()
-    } else {
-        format!("{} problems", found.len())
-    };
-    let mut lines = vec![
-        "⚠ Fix this benchmark before you trust the result.".to_string(),
-        format!("  Verdict found {count} in this run. The result below can be wrong."),
-    ];
-    for c in found {
-        let detail = text(c, "detail");
-        lines.push(format!("  • {} {detail}", text(c, "title")).trim_end().to_string());
-        let fix = text(c, "fix");
-        if !fix.is_empty() {
-            let criterion = c["criterion"]
-                .as_u64()
-                .map(|n| format!(" (criterion {n})"))
-                .unwrap_or_default();
-            lines.push(format!("    Fix: {fix}{criterion}"));
+        .partition(|c| is_advice(c));
+    let items = |list: &[&Value]| -> Vec<String> {
+        let mut lines = Vec::new();
+        for c in list {
+            let detail = text(c, "detail");
+            lines.push(format!("  • {} {detail}", text(c, "title")).trim_end().to_string());
+            let fix = text(c, "fix");
+            if !fix.is_empty() {
+                let criterion = c["criterion"]
+                    .as_u64()
+                    .map(|n| format!(" (criterion {n})"))
+                    .unwrap_or_default();
+                lines.push(format!("    Fix: {fix}{criterion}"));
+            }
         }
+        lines
+    };
+    let mut lines = Vec::new();
+    if !problems.is_empty() {
+        let count = if problems.len() == 1 {
+            "one problem".to_string()
+        } else {
+            format!("{} problems", problems.len())
+        };
+        lines.push("⚠ Fix this benchmark before you trust the result.".to_string());
+        lines.push(format!(
+            "  Verdict found {count} in this run. The result below can be wrong."
+        ));
+        lines.extend(items(&problems));
     }
-    lines.push(
-        "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks"
-            .to_string(),
-    );
-    lines.extend(profile_lines);
+    if !advice.is_empty() {
+        lines.push("Advice for this benchmark. The measured times stay valid.".to_string());
+        lines.extend(items(&advice));
+    }
+    if !lines.is_empty() {
+        lines.push(
+            "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks"
+                .to_string(),
+        );
+    }
     lines
 }
 
@@ -5977,17 +5990,18 @@ fn print_human_run_summary(
     }
 }
 
-/// The case table of `verdict results --cases`.
-fn print_cases(rows: &[Value]) {
+/// Prints the cases of a run. Without `all`, a long list shows only the first cases.
+fn print_cases(rows: &[Value], all: bool) {
     safe_println("");
     if rows.is_empty() {
         safe_println(
-            "Cases: none found. Verdict reads the output of `go test -bench`, Criterion and Google Benchmark.",
+            "Cases: none found. Verdict reads the output of the common benchmark tools. A program can also print `{\"verdict_case\": \"name\", \"ns\": 512.5}` on one line for each case.",
         );
         return;
     }
     safe_println(&format!("Cases ({}, from the benchmark output)", rows.len()));
-    for row in rows {
+    let shown = if all { rows.len() } else { rows.len().min(20) };
+    for row in &rows[..shown] {
         let ms = |key: &str| row[key].as_f64().map(fmt_ns);
         let times = match (ms("baseline_ns"), ms("candidate_ns")) {
             (Some(b), Some(h)) => format!("{b} -> {h}"),
@@ -6013,6 +6027,9 @@ fn print_cases(rows: &[Value]) {
             "  {}\n    {times}  {result}",
             row["name"].as_str().unwrap_or_default()
         ));
+    }
+    if shown < rows.len() {
+        safe_println(&format!("  … and {} more. For all, add `--cases`.", rows.len() - shown));
     }
 }
 
@@ -6245,11 +6262,31 @@ mod weak_benchmark_tests {
         let missing = json!({"id": "profile_missing", "title": "No profile.", "detail": "D.", "fix": "F."});
         assert_eq!(
             weak_benchmark_lines(&json!({"checks": [missing]})),
-            ["⚠ No profile. D.", "  Fix: F."]
+            [
+                "Advice for this benchmark. The measured times stay valid.",
+                "  • No profile. D.",
+                "    Fix: F.",
+                "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks",
+            ]
         );
         let lines = weak_benchmark_lines(&json!({"checks": [missing, {"id": "cold_start", "title": "Cold."}]}));
         assert!(lines[1].contains("one problem"));
-        assert_eq!(lines[lines.len() - 2], "⚠ No profile. D.");
+        assert_eq!(lines[lines.len() - 3], "  • No profile. D.");
+    }
+
+    #[test]
+    fn the_level_decides_if_a_check_questions_the_result() {
+        let check = |level: Value| json!({"id": "work_varies", "level": level, "title": "T.", "detail": "D.", "fix": "F."});
+        let first = |checks: Value| weak_benchmark_lines(&json!({"checks": checks}))[0].clone();
+        assert!(first(json!([check(json!("advice"))])).starts_with("Advice"));
+        assert!(first(json!([check(json!("problem"))])).starts_with("⚠ Fix this benchmark"));
+        // An API without levels, or with a level that this CLI does not know, gets the strong warning.
+        assert!(first(json!([check(Value::Null)])).starts_with("⚠ Fix this benchmark"));
+        assert!(first(json!([check(json!("new"))])).starts_with("⚠ Fix this benchmark"));
+        let both = weak_benchmark_lines(&json!({"checks": [check(json!("advice")), check(json!("problem"))]}));
+        assert!(both[0].starts_with("⚠") && both[1].contains("one problem"));
+        assert!(both.iter().any(|l| l.starts_with("Advice")));
+        assert_eq!(both.iter().filter(|l| l.contains("Copy as prompt")).count(), 1);
     }
 
     #[test]
