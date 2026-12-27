@@ -928,6 +928,11 @@ fn friendly_stop_reason(raw: &str) -> String {
     }
 }
 
+/// The page that compares all candidates of a command. The ID of each of its runs finds it.
+fn comparison_url(run_id: &str) -> String {
+    format!("https://verdict.build/compare/{run_id}")
+}
+
 fn sanitize_run_json(j: &Value) -> Value {
     let run_id = j["id"].as_str().unwrap_or("");
     let charged = j["charged_microusd"].as_i64().unwrap_or(0);
@@ -1338,19 +1343,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             println!(
-                "{:<28} {:<11} {:<6} {:<10} REPORT",
-                "RUN ID", "STATUS", "CORES", "COST"
+                "{:<28} {:<14} {:<6} {:<10} REPORT",
+                "RUN ID", "RESULT", "CORES", "COST"
             );
             for j in &jobs {
                 let id = j["id"].as_str().unwrap_or("-");
-                let status = j["status"].as_str().unwrap_or("-");
+                let result = run_result(j);
                 let cores = j["cores"].as_u64().unwrap_or(1);
                 let cost = fmt_usd(j["charged_microusd"].as_i64().unwrap_or(0));
                 let report = j["receipt_slug"]
                     .as_str()
                     .map(|s| format!("https://verdict.build/r/{s}"))
                     .unwrap_or_else(|| "-".into());
-                println!("{id:<28} {status:<11} {cores:<6} {cost:<10} {report}");
+                println!("{id:<28} {result:<14} {cores:<6} {cost:<10} {report}");
             }
             if has_more_remaining {
                 if let Some(t) = total {
@@ -2788,6 +2793,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 &serde_json::to_string_pretty(&json!({
                                     "baseline": base_target.label(),
                                     "status": "queued",
+                                    "comparison_url": comparison_url(&submitted[0].1),
                                     "runs": runs,
                                 }))
                                 .unwrap(),
@@ -2803,6 +2809,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             } else {
                                 safe_println(&format!("{jid} ({}) · queued · `verdict results {jid}`", prep.label));
                             }
+                        }
+                        if submitted.len() > 1 {
+                            safe_println(&format!("All candidates: {}", comparison_url(&submitted[0].1)));
                         }
                     }
                     return Ok(());
@@ -2957,7 +2966,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 0..=5 if !tty => 40,
                                 0 | 1 => 14,   // ~350ms
                                 2..=5 => 32,   // ~800ms
-                                _ => 72,       // ~1800ms (keeps 25-candidate Max batches well under rate limit)
+                                _ => 72,       // ~1800ms (keeps large batches well under the rate limit)
                             };
                             for _ in 0..poll_ticks {
                                 if stop_bg.load(Ordering::Relaxed) {
@@ -3417,14 +3426,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     && r["verdict"]["verdict_label"].as_str() == Some("Slower")
                 {
                     return Err(format!(
-                        "Performance regression detected. Slower at 99% confidence: `{}`.",
-                        item.label
+                        "Performance regression detected. `{}` is {:.1}% slower, with 99% confidence.",
+                        item.label,
+                        r["verdict"]["delta_pct"].as_f64().unwrap_or(0.0)
                     ));
                 }
                 return Ok(());
             }
 
-            // Multi-candidate leaderboard (2..=25 competing refs): rank fastest first!
+            // Multi-candidate leaderboard (2 or more competing refs): rank fastest first!
             finished.sort_by(|a, b| {
                 let da = a
                     .receipt
@@ -3442,6 +3452,12 @@ fn run(cli: Cli) -> Result<(), String> {
             let any_failed = finished
                 .iter()
                 .any(|f| f.job["status"].as_str() != Some("succeeded"));
+            // The ID of each run finds the page with all candidates. A local run has no page.
+            let all_url = finished
+                .iter()
+                .filter(|f| f.job["local"].as_bool() != Some(true))
+                .find_map(|f| f.job["id"].as_str())
+                .map(comparison_url);
 
             if *as_json {
                 let rows: Vec<Value> = finished
@@ -3484,6 +3500,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 safe_println(
                     &serde_json::to_string_pretty(&json!({
                         "baseline": base_target.label(),
+                        "comparison_url": all_url,
                         "results": rows
                     }))
                     .unwrap(),
@@ -3534,9 +3551,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     safe_println(&format!("{row_label}{:pad$}{summary}  {rep}", ""));
                 }
                 safe_println(&format!("\n{:<col_w$}{}", "Total cost", fmt_usd(total_cost)));
+                if let Some(url) = &all_url {
+                    safe_println(&format!("{:<col_w$}{url}", "Comparison"));
+                }
             }
             if *fail_on_regression {
-                let regressed: Vec<&str> = finished
+                let regressed: Vec<String> = finished
                     .iter()
                     .filter(|f| {
                         f.receipt.as_ref().is_some_and(|r| {
@@ -3544,11 +3564,14 @@ fn run(cli: Cli) -> Result<(), String> {
                                 && r["verdict"]["verdict_label"].as_str() == Some("Slower")
                         })
                     })
-                    .map(|f| f.label.as_str())
+                    .map(|f| {
+                        let delta = f.receipt.as_ref().and_then(|r| r["verdict"]["delta_pct"].as_f64());
+                        format!("`{}` is {:.1}% slower", f.label, delta.unwrap_or(0.0))
+                    })
                     .collect();
                 if !regressed.is_empty() {
                     return Err(format!(
-                        "Performance regression detected. Slower at 99% confidence: {}.",
+                        "Performance regression detected, with 99% confidence: {}.",
                         regressed.join(", ")
                     ));
                 }
@@ -5112,6 +5135,27 @@ fn fmt_delta_word(pct: f64) -> String {
     }
 }
 
+/// The result of a run in the run list: the change, or the status of a run without a result.
+fn run_result(job: &Value) -> String {
+    let r = &job["result"];
+    let Some(delta) = r["delta_pct"].as_f64() else {
+        return job["status"].as_str().unwrap_or("-").to_string();
+    };
+    let doubt = r["problems"].as_u64().unwrap_or(0) > 0
+        || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower"));
+    // The question mark says that the change is not a verdict.
+    format!("{}{}", fmt_change(delta), if doubt { " ?" } else { "" })
+}
+
+/// The measured change against the baseline. It always has a number.
+fn fmt_change(pct: f64) -> String {
+    if pct.abs() > 0.05 {
+        fmt_delta_word(pct)
+    } else {
+        "0% change".into()
+    }
+}
+
 fn fmt_result_summary(
     label: &str,
     ratio: f64,
@@ -5122,8 +5166,8 @@ fn fmt_result_summary(
 ) -> String {
     if completed_rounds < 8 {
         return format!(
-            "Not enough rounds for 99% confidence ({completed_rounds}/8 rounds · raw: {}, {ratio:.2}x)",
-            fmt_delta_word(delta_pct)
+            "Too few rounds ({} · {ratio:.2}x · {completed_rounds} of 8 rounds for 99% confidence)",
+            fmt_change(delta_pct)
         );
     }
     let ci_lo = ci_lo.max(-99.99);
@@ -5138,12 +5182,14 @@ fn fmt_result_summary(
             delta_pct, ci_lo, ci_hi
         ),
         _ if verdict_cli::verdict_word(label, ci_lo, ci_hi) == "No difference" => format!(
-            "No difference (99% confidence: {} to {})",
+            "No difference ({} · 99% confidence: {} to {})",
+            fmt_change(delta_pct),
             fmt_delta_word(ci_lo),
             fmt_delta_word(ci_hi)
         ),
         _ => format!(
-            "No clear difference (99% confidence: {} to {})",
+            "No clear difference ({} · 99% confidence: {} to {})",
+            fmt_change(delta_pct),
             fmt_delta_word(ci_lo),
             fmt_delta_word(ci_hi)
         ),
@@ -6345,6 +6391,19 @@ mod weak_benchmark_tests {
 #[cfg(test)]
 mod inline_log_tests {
     use super::{InlineLogView, clip_single_row};
+
+    #[test]
+    fn the_run_list_shows_the_change_or_the_status() {
+        let job = |label: &str, delta: f64, problems: u64| {
+            super::run_result(&serde_json::json!({"status": "succeeded", "result": {
+                "verdict_label": label, "delta_pct": delta, "problems": problems
+            }}))
+        };
+        assert_eq!(job("Faster", -45.12, 0), "45.1% faster");
+        assert_eq!(job("Faster", -45.12, 1), "45.1% faster ?");
+        assert_eq!(job("Inconclusive", 0.01, 0), "0% change ?");
+        assert_eq!(super::run_result(&serde_json::json!({"status": "failed", "result": null})), "failed");
+    }
 
     #[test]
     fn alt_screen_log_viewer_scrolls_clamps_and_clips_lines_cleanly() {
