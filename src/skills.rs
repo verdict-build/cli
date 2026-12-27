@@ -95,7 +95,8 @@ impl SkillManifest {
             return Ok(());
         };
         if let Some(parent) = p.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Could not create `{}`: {e}", parent.display()))?;
         }
         let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         fs::write(&p, body).map_err(|e| format!("Could not write `{}`: {e}", p.display()))
@@ -192,9 +193,11 @@ fn write_skill_files(dir: &Path, skill: &Skill) -> Result<(), String> {
     for file in skill.files {
         let dest = dir.join(file.path);
         if let Some(p) = dest.parent() {
-            fs::create_dir_all(p).map_err(|e| format!("Could not create `{}`: {e}", p.display()))?;
+            fs::create_dir_all(p)
+                .map_err(|e| format!("Could not create `{}`: {e}", p.display()))?;
         }
-        fs::write(&dest, file.text).map_err(|e| format!("Could not write `{}`: {e}", dest.display()))?;
+        fs::write(&dest, file.text)
+            .map_err(|e| format!("Could not write `{}`: {e}", dest.display()))?;
     }
     Ok(())
 }
@@ -572,10 +575,7 @@ mod tests {
     #[test]
     fn format_dir_list_joins_paths_naturally() {
         assert_eq!(format_dir_list(&["/a".into()]), "/a");
-        assert_eq!(
-            format_dir_list(&["/a".into(), "/b".into()]),
-            "/a and /b"
-        );
+        assert_eq!(format_dir_list(&["/a".into(), "/b".into()]), "/a and /b");
         assert_eq!(
             format_dir_list(&["/a".into(), "/b".into(), "/c".into()]),
             "/a, /b and /c"

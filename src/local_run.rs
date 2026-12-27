@@ -37,12 +37,10 @@ struct TempWorkspace {
 
 impl TempWorkspace {
     fn create(tag: &str) -> Result<Self, String> {
-        let root = std::env::temp_dir().join(format!(
-            "verdict-local-{}-{tag}",
-            std::process::id()
-        ));
+        let root = std::env::temp_dir().join(format!("verdict-local-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).map_err(|e| format!("Could not create a temporary folder: {e}"))?;
+        fs::create_dir_all(&root)
+            .map_err(|e| format!("Could not create a temporary folder: {e}"))?;
         Ok(Self { root })
     }
 }
@@ -105,7 +103,8 @@ pub fn local_host_warning() -> Option<String> {
 }
 
 fn unpack_ref(bundle_path: &Path, ref_name: &str, dest_dir: &Path) -> Result<(), String> {
-    fs::create_dir_all(dest_dir).map_err(|e| format!("Could not create `{}`: {e}", dest_dir.display()))?;
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("Could not create `{}`: {e}", dest_dir.display()))?;
     let st = Command::new("git")
         .args(["init", "--quiet"])
         .current_dir(dest_dir)
@@ -175,7 +174,9 @@ where
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start `{cmd_str}`: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Could not start `{cmd_str}`: {e}"))?;
     let child_pid = child.id();
 
     let live_out = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
@@ -349,11 +350,17 @@ where
     if status.success() {
         return Ok(elapsed);
     }
-    let primary = if !stderr.is_empty() { &stderr } else { &out_txt };
+    let primary = if !stderr.is_empty() {
+        &stderr
+    } else {
+        &out_txt
+    };
     if primary.trim().is_empty() {
         return Err(format!("{log_title} failed: `{cmd_str}` ({status})"));
     }
-    Err(format!("{log_title} failed: `{cmd_str}` ({status}):\n{primary}"))
+    Err(format!(
+        "{log_title} failed: `{cmd_str}` ({status}):\n{primary}"
+    ))
 }
 
 pub(crate) fn median(values: &[f64]) -> f64 {
@@ -520,7 +527,8 @@ where
 
     let ws = TempWorkspace::create(tag)?;
     let bundle_file = ws.root.join("repo.bundle");
-    fs::write(&bundle_file, bundle_bytes).map_err(|e| format!("Could not write a temporary file: {e}"))?;
+    fs::write(&bundle_file, bundle_bytes)
+        .map_err(|e| format!("Could not write a temporary file: {e}"))?;
     let base_dir = ws.root.join("base_ws").join("repo");
     let cand_dir = ws.root.join("head_ws").join("repo");
 
@@ -652,10 +660,7 @@ where
             0.0
         };
         let pct_done = (20 + (round_num * 75) / pairs).min(95);
-        let done_msg = format!(
-            "Round {round_num}/{pairs} complete ({:+.1}%)",
-            delta
-        );
+        let done_msg = format!("Round {round_num}/{pairs} complete ({:+.1}%)", delta);
         on_progress(&ProgressSnapshot {
             percent: pct_done,
             phase: "bench",

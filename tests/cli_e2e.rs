@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
-use std::process::{Command, Stdio};
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -82,7 +82,11 @@ fn mock_usage(token: &str) -> Value {
         TOKEN_PRO_USAGE => ("on", true, 20, 0),
         _ => ("on", true, 20, 3_250_000),
     };
-    let headroom = if enabled { limit_usd * 1_000_000 - accrued } else { 0 };
+    let headroom = if enabled {
+        limit_usd * 1_000_000 - accrued
+    } else {
+        0
+    };
     json!({
         "available": state != "unavailable",
         "state": state,
@@ -199,7 +203,10 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
 
     let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     if method == "POST" {
-        posts.lock().unwrap().push((path.to_string(), req_json.clone()));
+        posts
+            .lock()
+            .unwrap()
+            .push((path.to_string(), req_json.clone()));
     }
 
     let (status, resp_json) = match (method, path) {
@@ -297,7 +304,10 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             json!({"status": "waitlisted", "waitlist": true, "error": WAITLIST_TEXT}),
         ),
         ("POST", "/v1/billing/checkout") => {
-            if req_json["mode"].as_str().is_some_and(|m| m != "subscription") {
+            if req_json["mode"]
+                .as_str()
+                .is_some_and(|m| m != "subscription")
+            {
                 (400, json!({"error": "unknown checkout mode"}))
             } else {
                 (
@@ -335,15 +345,21 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 }
             }
             let _ = stream.write_all(
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{log}", log.len())
-                    .as_bytes(),
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{log}",
+                    log.len()
+                )
+                .as_bytes(),
             );
             return;
         }
-        ("GET", p) if p.starts_with("/v1/jobs?") => {
-            (200, json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}))
+        ("GET", p) if p.starts_with("/v1/jobs?") => (
+            200,
+            json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
+        ),
+        ("GET", p) if p.starts_with("/v1/jobs/run_missing") => {
+            (404, json!({"error": "job not found"}))
         }
-        ("GET", p) if p.starts_with("/v1/jobs/run_missing") => (404, json!({"error": "job not found"})),
         _ => (404, json!({"error": "not found"})),
     };
 
@@ -383,11 +399,19 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     // Uncommitted optimization + denied secrets/junk that MUST NOT leave the client!
     fs::write(repo.join("bench.sh"), "sleep 0.01\n").unwrap();
     fs::write(repo.join(".env"), "SECRET=NEVER_UPLOAD\n").unwrap();
-    fs::write(repo.join(".npmrc"), "//registry.npmjs.org/:_authToken=secret\n").unwrap();
+    fs::write(
+        repo.join(".npmrc"),
+        "//registry.npmjs.org/:_authToken=secret\n",
+    )
+    .unwrap();
     fs::write(repo.join("service-account-prod.json"), "{}\n").unwrap();
     fs::write(repo.join("private.pem"), "-----BEGIN PRIVATE KEY-----\n").unwrap();
     fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
-    fs::write(repo.join("node_modules/pkg/index.js"), "module.exports = 1;\n").unwrap();
+    fs::write(
+        repo.join("node_modules/pkg/index.js"),
+        "module.exports = 1;\n",
+    )
+    .unwrap();
 
     let (api_addr, uploaded_bytes, _posts) = spawn_mock_api();
     let bin = env!("CARGO_BIN_EXE_verdict");
@@ -395,7 +419,15 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     // 1. `verdict init` creates `.verdict/verdict.toml` (vanilla default), and `verdict config` works from subdirs!
     let st = Command::new(bin)
         .current_dir(&repo)
-        .args(["init", "--base", "main", "--build", "true", "--bench", "sh bench.sh"])
+        .args([
+            "init",
+            "--base",
+            "main",
+            "--build",
+            "true",
+            "--bench",
+            "sh bench.sh",
+        ])
         .status()
         .unwrap();
     assert!(st.success());
@@ -506,7 +538,14 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
 
     // 2b-bis. Native git worktree support (`verdict bench main ../wt-agent --json`)
     let wt_dir = tmp.join("wt-agent");
-    run_git(&["worktree", "add", "-b", "agent-wt", wt_dir.to_str().unwrap(), "main"]);
+    run_git(&[
+        "worktree",
+        "add",
+        "-b",
+        "agent-wt",
+        wt_dir.to_str().unwrap(),
+        "main",
+    ]);
     fs::write(wt_dir.join("bench.sh"), "sleep 0.005\n").unwrap(); // uncommitted edit inside worktree!
     let out_wt = Command::new(bin)
         .current_dir(&repo)
@@ -538,12 +577,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert_eq!(parsed_local["local"], true);
     assert_eq!(parsed_local["status"], "succeeded");
     assert!(parsed_local["comparison"].is_object());
-    assert!(
-        parsed_local["baseline"]["median_ms"]
-            .as_f64()
-            .unwrap()
-            > 0.0
-    );
+    assert!(parsed_local["baseline"]["median_ms"].as_f64().unwrap() > 0.0);
 
     // 2c. `verdict bench main opt opt2 --json` (multi-candidate bake-off + >16 limit rejection!)
     run_git(&["checkout", "-b", "opt2"]);
@@ -626,8 +660,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let init_resp = &replies[&0];
     assert_eq!(init_resp["result"]["protocolVersion"], MCP_PROTOCOL);
     assert_eq!(
-        init_resp["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]
-            ["directoryRead"],
+        init_resp["result"]["capabilities"]["extensions"]["io.modelcontextprotocol/skills"]["directoryRead"],
         true
     );
 
@@ -695,8 +728,14 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         .status()
         .unwrap();
     assert!(sk_st.success());
-    assert!(repo.join(".agents/skills/verdict-benchmark/SKILL.md").exists());
-    assert!(repo.join(".claude/skills/verdict-benchmark/SKILL.md").exists());
+    assert!(
+        repo.join(".agents/skills/verdict-benchmark/SKILL.md")
+            .exists()
+    );
+    assert!(
+        repo.join(".claude/skills/verdict-benchmark/SKILL.md")
+            .exists()
+    );
     for dir in [".agents/skills", ".claude/skills"] {
         let quality = repo.join(dir).join("verdict-benchmark-quality");
         assert!(quality.join("SKILL.md").exists());
@@ -724,7 +763,12 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     // 7. `verdict skill print` prints one file of a named skill.
     let printed = Command::new(bin)
         .current_dir(&repo)
-        .args(["skill", "print", "verdict-benchmark-quality", "references/go.md"])
+        .args([
+            "skill",
+            "print",
+            "verdict-benchmark-quality",
+            "references/go.md",
+        ])
         .output()
         .unwrap();
     assert!(printed.status.success());
@@ -870,7 +914,15 @@ fn init_bench_repo(repo: &Path) {
     run_git(&["checkout", "main"]);
     let st = Command::new(env!("CARGO_BIN_EXE_verdict"))
         .current_dir(repo)
-        .args(["init", "--base", "main", "--build", "true", "--bench", "sh bench.sh"])
+        .args([
+            "init",
+            "--base",
+            "main",
+            "--build",
+            "true",
+            "--bench",
+            "sh bench.sh",
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -923,7 +975,11 @@ fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
     // `verdict plan manage` gives the billing page. Without a terminal it opens no browser.
     let manage = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--no-browser"]);
     assert!(manage.status.success(), "{}", stderr_of(&manage));
-    assert!(stdout_of(&manage).contains(BILLING), "{}", stdout_of(&manage));
+    assert!(
+        stdout_of(&manage).contains(BILLING),
+        "{}",
+        stdout_of(&manage)
+    );
     let manage_json = run_verdict(api, TOKEN_PRO, &dir, &["plan", "manage", "--json"]);
     assert!(manage_json.status.success(), "{}", stderr_of(&manage_json));
     let url: Value = serde_json::from_slice(&manage_json.stdout).unwrap();
@@ -944,7 +1000,11 @@ fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
         assert!(!out.status.success(), "{old:?} must not exist");
     }
     assert!(
-        posts.lock().unwrap().iter().all(|(p, _)| !p.starts_with("/v1/billing/")),
+        posts
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(p, _)| !p.starts_with("/v1/billing/")),
         "no billing change from the CLI"
     );
 
@@ -970,38 +1030,72 @@ fn balance_and_bench_limits_follow_the_plan() {
     let free = run_verdict(api, TOKEN_FREE, &repo, &["balance"]);
     assert!(free.status.success(), "{}", stderr_of(&free));
     let free_txt = stdout_of(&free);
-    assert!(free_txt.contains("Free plan credits  500.0 core-min ($1.25) · new credits on 2027-01-01"));
+    assert!(
+        free_txt.contains("Free plan credits  500.0 core-min ($1.25) · new credits on 2027-01-01")
+    );
     assert!(!free_txt.contains("Plan credits "));
     assert!(!free_txt.contains("Additional usage"));
 
     // Free plan: 1 candidate, whatever credits the account holds.
-    let two = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "opt2", "--json"]);
+    let two = run_verdict(
+        api,
+        TOKEN_FREE,
+        &repo,
+        &["bench", "main", "opt", "opt2", "--json"],
+    );
     assert!(!two.status.success());
     let two_err = stderr_of(&two);
-    assert!(two_err.contains("Free plan supports up to 1 candidate"), "{two_err}");
+    assert!(
+        two_err.contains("Free plan supports up to 1 candidate"),
+        "{two_err}"
+    );
     assert!(two_err.contains("`verdict plans`"), "{two_err}");
 
     let one = run_verdict(api, TOKEN_FREE, &repo, &["bench", "main", "opt", "--json"]);
     assert!(one.status.success(), "{}", stderr_of(&one));
 
     // Free plan, credits used: the error points to the Pro plan.
-    let empty = run_verdict(api, TOKEN_FREE_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
+    let empty = run_verdict(
+        api,
+        TOKEN_FREE_EMPTY,
+        &repo,
+        &["bench", "main", "opt", "--json"],
+    );
     assert!(!empty.status.success());
     let empty_err = stderr_of(&empty);
-    assert!(empty_err.contains("You used the Free plan credits of this month."), "{empty_err}");
-    assert!(empty_err.contains("`verdict plan subscribe pro`"), "{empty_err}");
+    assert!(
+        empty_err.contains("You used the Free plan credits of this month."),
+        "{empty_err}"
+    );
+    assert!(
+        empty_err.contains("`verdict plan subscribe pro`"),
+        "{empty_err}"
+    );
 
     // Pro plan, credits used, additional usage on: the run starts.
-    let usage = run_verdict(api, TOKEN_PRO_USAGE, &repo, &["bench", "main", "opt", "opt2", "--json"]);
+    let usage = run_verdict(
+        api,
+        TOKEN_PRO_USAGE,
+        &repo,
+        &["bench", "main", "opt", "opt2", "--json"],
+    );
     assert!(usage.status.success(), "{}", stderr_of(&usage));
     let parsed: Value = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(parsed["results"].as_array().unwrap().len(), 2);
 
     // Pro plan, credits used, additional usage off: the error points to the billing page.
-    let off = run_verdict(api, TOKEN_PRO_EMPTY, &repo, &["bench", "main", "opt", "--json"]);
+    let off = run_verdict(
+        api,
+        TOKEN_PRO_EMPTY,
+        &repo,
+        &["bench", "main", "opt", "--json"],
+    );
     assert!(!off.status.success());
     let off_err = stderr_of(&off);
-    assert!(off_err.contains("limit up to $20") && off_err.contains("`verdict plan manage`"), "{off_err}");
+    assert!(
+        off_err.contains("limit up to $20") && off_err.contains("`verdict plan manage`"),
+        "{off_err}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1039,7 +1133,10 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
         let name = t["name"].as_str().unwrap();
         name.contains("usage") || name.starts_with("verdict_subscription_")
     }));
-    let checkout = tools.iter().find(|t| t["name"] == "verdict_checkout").unwrap();
+    let checkout = tools
+        .iter()
+        .find(|t| t["name"] == "verdict_checkout")
+        .unwrap();
     let props = checkout["inputSchema"]["properties"].as_object().unwrap();
     assert_eq!(props.keys().collect::<Vec<_>>(), ["plan"]);
 
@@ -1051,8 +1148,14 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     assert_eq!(bal["buckets_usd"]["granted"].as_f64(), Some(0.0));
     assert_eq!(bal["additional_usage"]["state"], "on");
     assert_eq!(bal["additional_usage"]["limit_usd"], 20);
-    assert_eq!(bal["additional_usage"]["open_block_usd"].as_f64(), Some(3.25));
-    assert_eq!(bal["additional_usage"]["headroom_usd"].as_f64(), Some(16.75));
+    assert_eq!(
+        bal["additional_usage"]["open_block_usd"].as_f64(),
+        Some(3.25)
+    );
+    assert_eq!(
+        bal["additional_usage"]["headroom_usd"].as_f64(),
+        Some(16.75)
+    );
 
     // The old checkout mode is refused before a request goes to the API.
     assert_eq!(replies[&4]["result"]["isError"], true);
@@ -1118,12 +1221,25 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     assert!(!creds.exists());
 
     // Paid plans closed: subscribe and manage give the server's message.
-    let subscribe = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "subscribe", "pro", "--no-browser"]);
+    let subscribe = run_verdict(
+        api,
+        TOKEN_SOFT,
+        &dir,
+        &["plan", "subscribe", "pro", "--no-browser"],
+    );
     assert!(!subscribe.status.success());
-    assert!(stderr_of(&subscribe).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&subscribe));
+    assert!(
+        stderr_of(&subscribe).contains(&format!("Error: {CLOSED}")),
+        "{}",
+        stderr_of(&subscribe)
+    );
     let manage = run_verdict(api, TOKEN_SOFT, &dir, &["plan", "manage", "--no-browser"]);
     assert!(!manage.status.success());
-    assert!(stderr_of(&manage).contains(&format!("Error: {CLOSED}")), "{}", stderr_of(&manage));
+    assert!(
+        stderr_of(&manage).contains(&format!("Error: {CLOSED}")),
+        "{}",
+        stderr_of(&manage)
+    );
     assert!(!stdout_of(&manage).contains("dashboard/billing"));
 
     // The checkout tool of the agent gives the same message as a tool error.
@@ -1450,14 +1566,35 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     let (api, _, _) = spawn_mock_api();
     let call = |name: &str, args: Value| json!({"name": name, "arguments": args});
     let calls = [
-        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bench", "side": "candidate", "round": 2})),
-        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bench", "max_bytes": 1024})),
-        call("verdict_logs", json!({"run_id": "run_cases", "pahse": "bench"})),
-        call("verdict_logs", json!({"run_id": "run_cases", "phase": "bnech"})),
-        call("verdict_results", json!({"run_id": "run_cases", "cases": true, "all_symbols": null})),
+        call(
+            "verdict_logs",
+            json!({"run_id": "run_cases", "phase": "bench", "side": "candidate", "round": 2}),
+        ),
+        call(
+            "verdict_logs",
+            json!({"run_id": "run_cases", "phase": "bench", "max_bytes": 1024}),
+        ),
+        call(
+            "verdict_logs",
+            json!({"run_id": "run_cases", "pahse": "bench"}),
+        ),
+        call(
+            "verdict_logs",
+            json!({"run_id": "run_cases", "phase": "bnech"}),
+        ),
+        call(
+            "verdict_results",
+            json!({"run_id": "run_cases", "cases": true, "all_symbols": null}),
+        ),
         call("verdict_status", json!({"run_id": "run_missing"})),
-        call("verdict_runs", json!({"repo": "my repo", "status": "running"})),
-        call("verdict_bench", json!({"repo_path": "/", "base": "a", "candidates": ["b"], "mounts": "x:y"})),
+        call(
+            "verdict_runs",
+            json!({"repo": "my repo", "status": "running"}),
+        ),
+        call(
+            "verdict_bench",
+            json!({"repo_path": "/", "base": "a", "candidates": ["b"], "mounts": "x:y"}),
+        ),
     ];
     let requests: Vec<(u64, &str, Value)> = (1..)
         .zip(calls)
@@ -1466,7 +1603,10 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     let replies = mcp_exchange(api, TOKEN, &requests);
     let error = |id: u64| {
         assert_eq!(replies[&id]["result"]["isError"], true, "{}", replies[&id]);
-        replies[&id]["result"]["content"][0]["text"].as_str().unwrap().to_string()
+        replies[&id]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string()
     };
 
     assert_eq!(
@@ -1476,7 +1616,12 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     let page = tool_json(&replies[&2]);
     assert_eq!(page["truncated"], true);
     assert_eq!(page["returned_bytes"], 1024);
-    assert!(page["raw_log"].as_str().unwrap().starts_with("=== round 1/10"));
+    assert!(
+        page["raw_log"]
+            .as_str()
+            .unwrap()
+            .starts_with("=== round 1/10")
+    );
     let hint = page["how_to_read_more"].as_str().unwrap();
     assert!(hint.contains("phase=\"bench\", offset=1024"), "{hint}");
     assert!(error(3).starts_with("Unknown argument `pahse` for `verdict_logs`."));
@@ -1498,10 +1643,30 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     );
     assert_eq!(error(8), "`mounts` must be an array.");
 
-    let out = run_verdict(api, TOKEN, Path::new("/"), &["results", "run_cases", "--cases"]);
+    let out = run_verdict(
+        api,
+        TOKEN,
+        Path::new("/"),
+        &["results", "run_cases", "--cases"],
+    );
     let text = stdout_of(&out);
-    assert!(text.contains("Cases (2, from the benchmark output)"), "{text}{}", stderr_of(&out));
-    assert!(text.contains("200.0 ns -> 100.0 ns  50.0% faster (2.00x"), "{text}");
-    let out = run_verdict(api, TOKEN, Path::new("/"), &["logs", "run_cases", "--grep", "go version"]);
-    assert_eq!(stdout_of(&out), "=== build (baseline) ===\ngo version go1.27.5\n");
+    assert!(
+        text.contains("Cases (2, from the benchmark output)"),
+        "{text}{}",
+        stderr_of(&out)
+    );
+    assert!(
+        text.contains("200.0 ns -> 100.0 ns  50.0% faster (2.00x"),
+        "{text}"
+    );
+    let out = run_verdict(
+        api,
+        TOKEN,
+        Path::new("/"),
+        &["logs", "run_cases", "--grep", "go version"],
+    );
+    assert_eq!(
+        stdout_of(&out),
+        "=== build (baseline) ===\ngo version go1.27.5\n"
+    );
 }

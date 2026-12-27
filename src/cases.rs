@@ -100,14 +100,19 @@ fn case_json(name: &str, base: &BTreeMap<u32, f64>, head: &BTreeMap<u32, f64>) -
         .unzip();
     out["rounds"] = json!(b.len());
     if b.is_empty() {
-        out["only_in"] = json!(if head.is_empty() { "baseline" } else { "candidate" });
+        out["only_in"] = json!(if head.is_empty() {
+            "baseline"
+        } else {
+            "candidate"
+        });
         return out;
     }
     let s = compare_paired(&b, &h);
     out["speedup_ratio"] = json!(s.speedup_ratio);
     out["delta_pct"] = json!(s.delta_pct);
     if b.len() >= 8 {
-        out["confidence_99"] = json!({"low_pct": s.ci99_low_pct, "high_pct": s.ci99_high_pct, "p_value": s.p_value});
+        out["confidence_99"] =
+            json!({"low_pct": s.ci99_low_pct, "high_pct": s.ci99_high_pct, "p_value": s.p_value});
         out["verdict"] = json!(crate::verdict_word(
             s.label,
             s.ci99_low_pct,
@@ -130,14 +135,24 @@ fn median(xs: &[f64]) -> f64 {
 /// starts with the name of a section of a run is a header; all other lines are program output.
 pub fn section_header(line: &str) -> Option<&str> {
     let inner = line.trim().strip_prefix("=== ")?.strip_suffix(" ===")?;
-    let first = inner.split([' ', '(']).next().unwrap_or("").to_ascii_lowercase();
+    let first = inner
+        .split([' ', '('])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     matches!(first.as_str(), "build" | "round" | "profile" | "unpack").then_some(inner)
 }
 
 /// `round 3/10 (candidate)` -> round 3, candidate.
 fn parse_round_header(inner: &str) -> Option<(u32, Side)> {
     let low = inner.to_ascii_lowercase();
-    let round = low.strip_prefix("round ")?.split('/').next()?.trim().parse().ok()?;
+    let round = low
+        .strip_prefix("round ")?
+        .split('/')
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
     if low.contains("(baseline)") {
         Some((round, Side::Base))
     } else if low.contains("(candidate)") {
@@ -163,10 +178,18 @@ mod tests {
         let mut log = String::from("=== build (baseline) ===\nBenchmarkRead 1 999 ns/op\n");
         for r in 1..=10 {
             for (side, read, write) in [("baseline", 200, 100), ("candidate", 100, 150)] {
-                log.push_str(&format!("=== round {r}/10 ({side}) ===\npkg: example.com/kv\n"));
+                log.push_str(&format!(
+                    "=== round {r}/10 ({side}) ===\npkg: example.com/kv\n"
+                ));
                 // Two samples in one round: the round value is their median.
-                log.push_str(&format!("BenchmarkRead/n=1-8  1  {}.0 ns/op  5 MB/s\n", read + r));
-                log.push_str(&format!("BenchmarkRead/n=1-8  1  {}.0 ns/op  5 MB/s\n", read + r + 2));
+                log.push_str(&format!(
+                    "BenchmarkRead/n=1-8  1  {}.0 ns/op  5 MB/s\n",
+                    read + r
+                ));
+                log.push_str(&format!(
+                    "BenchmarkRead/n=1-8  1  {}.0 ns/op  5 MB/s\n",
+                    read + r + 2
+                ));
                 log.push_str(&format!("BenchmarkWrite-8  1  {} ns/op\nPASS\n", write + r));
             }
         }
@@ -210,8 +233,14 @@ mod tests {
 
     #[test]
     fn a_program_line_with_equals_signs_is_not_a_section_header() {
-        assert_eq!(super::section_header("=== round 2/10 (candidate) ==="), Some("round 2/10 (candidate)"));
-        assert_eq!(super::section_header("=== build (baseline) FAILED ==="), Some("build (baseline) FAILED"));
+        assert_eq!(
+            super::section_header("=== round 2/10 (candidate) ==="),
+            Some("round 2/10 (candidate)")
+        );
+        assert_eq!(
+            super::section_header("=== build (baseline) FAILED ==="),
+            Some("build (baseline) FAILED")
+        );
         assert_eq!(super::section_header("=== profile ==="), Some("profile"));
         assert_eq!(super::section_header("=== 5 passed in 0.12s ==="), None);
         assert_eq!(super::section_header("=== RUN   TestParse ==="), None);

@@ -120,7 +120,10 @@ fn add_to_json_file(path: &Path, exe: &str) -> Result<bool, String> {
         Err(e) => return Err(format!("Could not read `{}`: {e}", path.display())),
     };
     let Some(next) = insert_server(&current, exe).map_err(|e| {
-        format!("`{}` {e} Run `verdict mcp install --print` and add the entry.", path.display())
+        format!(
+            "`{}` {e} Run `verdict mcp install --print` and add the entry.",
+            path.display()
+        )
     })?
     else {
         return Ok(false);
@@ -148,9 +151,13 @@ fn insert_server(text: &str, exe: &str) -> Result<Option<String>, String> {
     let entry = json!({"command": exe, "args": ["mcp"]});
     if text.trim().is_empty() {
         let doc = json!({"mcpServers": {"verdict": entry}});
-        return Ok(Some(format!("{}\n", serde_json::to_string_pretty(&doc).unwrap())));
+        return Ok(Some(format!(
+            "{}\n",
+            serde_json::to_string_pretty(&doc).unwrap()
+        )));
     }
-    let mut want: Value = serde_json::from_str(text).map_err(|_| "is not plain JSON.".to_string())?;
+    let mut want: Value =
+        serde_json::from_str(text).map_err(|_| "is not plain JSON.".to_string())?;
     let root = want.as_object_mut().ok_or("is not a JSON object.")?;
     let (anchor, addition, was_empty) = match root.get("mcpServers") {
         None => (
@@ -162,7 +169,9 @@ fn insert_server(text: &str, exe: &str) -> Result<Option<String>, String> {
             if servers.contains_key("verdict") {
                 return Ok(None);
             }
-            let after_key = text.find("\"mcpServers\"").map(|i| i + "\"mcpServers\"".len());
+            let after_key = text
+                .find("\"mcpServers\"")
+                .map(|i| i + "\"mcpServers\"".len());
             (
                 after_key.and_then(|i| text[i..].find('{').map(|j| i + j)),
                 format!("\n    \"verdict\": {entry}"),
@@ -192,7 +201,10 @@ mod tests {
         let text = "{\n  \"zeta\": 1,\n  \"mcpServers\": {\n    \"other\": {\"command\": \"x\"}\n  },\n  \"alpha\": 2\n}\n";
         let next = insert_server(text, "/bin/verdict").unwrap().unwrap();
         let v: Value = serde_json::from_str(&next).unwrap();
-        assert_eq!(v["mcpServers"]["verdict"], json!({"command": "/bin/verdict", "args": ["mcp"]}));
+        assert_eq!(
+            v["mcpServers"]["verdict"],
+            json!({"command": "/bin/verdict", "args": ["mcp"]})
+        );
         assert_eq!(v["mcpServers"]["other"]["command"], "x");
         assert!(next.find("zeta").unwrap() < next.find("alpha").unwrap());
         assert!(insert_server(&next, "/bin/verdict").unwrap().is_none());
@@ -209,6 +221,12 @@ mod tests {
             assert!(insert_server(text, "v").is_err(), "{text}");
         }
         // The first `"mcpServers"` text is a value, not the key: refuse and do not write.
-        assert!(insert_server("{\"a\": \"mcpServers\", \"b\": {}, \"mcpServers\": {}}", "v").is_err());
+        assert!(
+            insert_server(
+                "{\"a\": \"mcpServers\", \"b\": {}, \"mcpServers\": {}}",
+                "v"
+            )
+            .is_err()
+        );
     }
 }
