@@ -277,7 +277,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             "verdict": verdict_field,
         },
         "profiling": profiling,
-        // Problems that make the benchmark weak. Empty when the server found none.
+        // Problems and advice about the benchmark (`level`). Empty when the server found none.
         "checks": r["checks"]
             .as_array()
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),

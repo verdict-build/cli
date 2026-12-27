@@ -60,7 +60,10 @@ To find a lost run ID, use `verdict runs --json`. If other agents use the same a
 Read the JSON in this order. With several candidates, each entry in `results` has these fields.
 
 1. `status` must be `succeeded`. If not, go to "Handle a failure".
-2. `checks` must be empty. Each entry is a problem in the run data, with a `fix`. Do not trust the verdict: tell the user the problem, fix the benchmark and run it again. Exception: `profile_missing` does not affect the timing.
+2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them, and ask if you should fix the benchmark.
+   - `problem`: the result can be wrong. Do not trust the verdict. Fix the benchmark, then run it again.
+   - `advice`: the measured times stay valid, so you can use the verdict. The benchmark can still be better.
+   - No `level`: treat it as a `problem`, except `profile_missing`, which is advice.
 3. `comparison.verdict` gives the action:
 
 | Verdict | 99% range | Action |
@@ -75,7 +78,7 @@ A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, t
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. Read each case with `verdict results <run_id> --cases --json` (`go test -bench`, Criterion and Google Benchmark).
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
-  - If the rounds of one version differ by more than about 0.5%, the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations before you trust the time.
+  - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
   - If the time changed and the instructions did not, the code does the same work at a different speed. Look at memory and cache use.
 - Do not compare `build.base_ms` with `build.head_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
 
