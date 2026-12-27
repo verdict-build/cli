@@ -4870,7 +4870,7 @@ fn build_enriched_result_json(
                 comp.insert("verdict".into(), Value::Null);
             }
         }
-        add_profile_missing_check(&mut clean, &job["profile_level"]);
+        add_profile_missing_check(&mut clean, raw_receipt, &job["profile_level"]);
         verdict_cli::details::set_next_step(&mut clean);
     }
     clean
@@ -4878,7 +4878,7 @@ fn build_enriched_result_json(
 
 /// Adds the `profile_missing` check when the run asked for a profile that the result does not
 /// have. An API without this check gives no reason for the missing profile.
-fn add_profile_missing_check(clean: &mut Value, profile_level: &Value) {
+fn add_profile_missing_check(clean: &mut Value, receipt: &Value, profile_level: &Value) {
     let wants_symbols = profile_level == "level2";
     let wants_runtime = wants_symbols || profile_level == "level1";
     let mut missing = Vec::new();
@@ -4886,24 +4886,29 @@ fn add_profile_missing_check(clean: &mut Value, profile_level: &Value) {
         missing.push("runtime");
     }
     if wants_symbols && clean["profiling"]["symbols"].is_null() {
-        missing.push("symbol");
+        missing.push("function");
     }
+    // The owner hid this check in the report.
+    let hidden = receipt["hidden_checks"]
+        .as_array()
+        .is_some_and(|list| list.iter().any(|c| c["id"] == PROFILE_MISSING));
     let Some(checks) = clean["checks"].as_array_mut() else {
         return;
     };
-    if missing.is_empty() || checks.iter().any(|c| c["id"] == PROFILE_MISSING) {
+    if missing.is_empty() || hidden || checks.iter().any(|c| c["id"] == PROFILE_MISSING) {
         return;
     }
     checks.push(json!({
         "id": PROFILE_MISSING,
         "level": "advice",
         "criterion": 8,
-        "title": "Requested profiling data was not collected.",
-        "detail": format!(
-            "The run asked for profiling, but the result has no {} profile. The timing result is not affected.",
-            missing.join(" or ")
-        ),
-        "fix": "Read the profile messages of the run with `verdict logs <run_id> --events`, then run again. If the rounds are very short, do more work in each round, so that the profiler gets samples.",
+        "title": "The profile is missing.",
+        "detail": if missing.len() == 2 {
+            "You asked for a profile, but the run did not make one. The times stay valid.".to_string()
+        } else {
+            format!("You asked for a profile, but the run has no {} data. The times stay valid.", missing[0])
+        },
+        "fix": "Find the reason with `verdict logs <run_id> --events`, then run again. If the rounds are very short, do more work in each round, so that the profiler gets samples.",
     }));
 }
 
@@ -5018,11 +5023,7 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
             lines.push(format!("  • {} {detail}", text(c, "title")).trim_end().to_string());
             let fix = text(c, "fix");
             if !fix.is_empty() {
-                let criterion = c["criterion"]
-                    .as_u64()
-                    .map(|n| format!(" (criterion {n})"))
-                    .unwrap_or_default();
-                lines.push(format!("    Fix: {fix}{criterion}"));
+                lines.push(format!("    How to fix: {fix}"));
             }
         }
         lines
@@ -5030,23 +5031,26 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if !problems.is_empty() {
         let count = if problems.len() == 1 {
-            "one problem".to_string()
+            "1 problem".to_string()
         } else {
             format!("{} problems", problems.len())
         };
-        lines.push("⚠ Fix this benchmark before you trust the result.".to_string());
-        lines.push(format!(
-            "  Verdict found {count} in this run. The result below can be wrong."
-        ));
+        let title = if problems.len() == 1 { "issue" } else { "issues" };
+        lines.push(format!("⚠ Benchmark {title} detected"));
+        lines.push(if problems.iter().all(|c| c["id"] == "cases_one_side") {
+            "  The total is not a fair comparison. Use the result of each case.".to_string()
+        } else {
+            format!("  {count} can make this result wrong.")
+        });
         lines.extend(items(&problems));
     }
     if !advice.is_empty() {
-        lines.push("Advice for this benchmark. The measured times stay valid.".to_string());
+        lines.push("Benchmark advice. These points do not change the measured times.".to_string());
         lines.extend(items(&advice));
     }
     if !lines.is_empty() {
         lines.push(
-            "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks"
+            "  To fix this with your coding agent, copy the agent prompt from the report. About each issue: https://verdict.build/docs/checks"
                 .to_string(),
         );
     }
@@ -6246,10 +6250,15 @@ mod weak_benchmark_tests {
         let both = checks("level2", &none, &none, none.clone());
         assert_eq!(both.len(), 1);
         assert_eq!(both[0]["id"], "profile_missing");
-        assert!(both[0]["detail"].as_str().unwrap().contains("no runtime or symbol profile"));
+        assert!(both[0]["detail"].as_str().unwrap().contains("did not make one"));
         let one = checks("level2", &runtime, &none, json!([]));
-        assert!(one[0]["detail"].as_str().unwrap().contains("no symbol profile"));
+        assert!(one[0]["detail"].as_str().unwrap().contains("no function data"));
         assert_eq!(checks("level1", &none, &none, json!([])).len(), 1);
+        // The owner hid the check in the report.
+        let hidden = json!({"verdict": {}, "hardware": {}, "categories": none, "symbols": none, "checks": [],
+            "hidden_checks": [{"id": "profile_missing"}]});
+        let job = json!({"status": "succeeded", "profile_level": "level2"});
+        assert_eq!(build_enriched_result_json(&hidden, Some(&job), false, false)["checks"], json!([]));
         // The API already gave the check.
         assert_eq!(checks("level2", &none, &none, json!([{"id": "profile_missing"}])).len(), 1);
         assert!(checks("level0", &none, &none, json!([])).is_empty());
@@ -6263,14 +6272,14 @@ mod weak_benchmark_tests {
         assert_eq!(
             weak_benchmark_lines(&json!({"checks": [missing]})),
             [
-                "Advice for this benchmark. The measured times stay valid.",
+                "Benchmark advice. These points do not change the measured times.",
                 "  • No profile. D.",
-                "    Fix: F.",
-                "  Fix it with your coding agent: open the report and select \"Copy as prompt\". Guide: https://verdict.build/docs/benchmarks",
+                "    How to fix: F.",
+                "  To fix this with your coding agent, copy the agent prompt from the report. About each issue: https://verdict.build/docs/checks",
             ]
         );
         let lines = weak_benchmark_lines(&json!({"checks": [missing, {"id": "cold_start", "title": "Cold."}]}));
-        assert!(lines[1].contains("one problem"));
+        assert!(lines[1].contains("1 problem"));
         assert_eq!(lines[lines.len() - 3], "  • No profile. D.");
     }
 
@@ -6278,15 +6287,15 @@ mod weak_benchmark_tests {
     fn the_level_decides_if_a_check_questions_the_result() {
         let check = |level: Value| json!({"id": "work_varies", "level": level, "title": "T.", "detail": "D.", "fix": "F."});
         let first = |checks: Value| weak_benchmark_lines(&json!({"checks": checks}))[0].clone();
-        assert!(first(json!([check(json!("advice"))])).starts_with("Advice"));
-        assert!(first(json!([check(json!("problem"))])).starts_with("⚠ Fix this benchmark"));
+        assert!(first(json!([check(json!("advice"))])).starts_with("Benchmark advice"));
+        assert!(first(json!([check(json!("problem"))])).starts_with("⚠ Benchmark issue detected"));
         // An API without levels, or with a level that this CLI does not know, gets the strong warning.
-        assert!(first(json!([check(Value::Null)])).starts_with("⚠ Fix this benchmark"));
-        assert!(first(json!([check(json!("new"))])).starts_with("⚠ Fix this benchmark"));
+        assert!(first(json!([check(Value::Null)])).starts_with("⚠ Benchmark issue detected"));
+        assert!(first(json!([check(json!("new"))])).starts_with("⚠ Benchmark issue detected"));
         let both = weak_benchmark_lines(&json!({"checks": [check(json!("advice")), check(json!("problem"))]}));
-        assert!(both[0].starts_with("⚠") && both[1].contains("one problem"));
-        assert!(both.iter().any(|l| l.starts_with("Advice")));
-        assert_eq!(both.iter().filter(|l| l.contains("Copy as prompt")).count(), 1);
+        assert!(both[0].starts_with("⚠") && both[1].contains("1 problem"));
+        assert!(both.iter().any(|l| l.starts_with("Benchmark advice")));
+        assert_eq!(both.iter().filter(|l| l.contains("copy the agent prompt")).count(), 1);
     }
 
     #[test]
@@ -6302,18 +6311,18 @@ mod weak_benchmark_tests {
             ]
         });
         let lines = weak_benchmark_lines(&receipt);
-        assert_eq!(lines[0], "⚠ Fix this benchmark before you trust the result.");
+        assert_eq!(lines[0], "⚠ Benchmark issues detected");
         assert_eq!(
             lines[1],
-            "  Verdict found 2 problems in this run. The result below can be wrong."
+            "  2 problems can make this result wrong."
         );
         assert_eq!(lines[2], "  • Round 1 is a cold start. Round 1 of abc took 84.5 s.");
         assert_eq!(
             lines[3],
-            "    Fix: Move one-time work into the build command. (criterion 4)"
+            "    How to fix: Move one-time work into the build command."
         );
         assert_eq!(lines[4], "  • Something new.");
-        assert!(lines[5].contains("Copy as prompt"));
+        assert!(lines[5].contains("copy the agent prompt"));
         assert_eq!(
             format_clean_result_json(&receipt)["checks"]
                 .as_array()
