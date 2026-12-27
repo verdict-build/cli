@@ -2620,7 +2620,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     if !*as_json && !prep.art.skipped_submodules.is_empty() {
                         eprintln!(
-                            "▸ Note        Git submodules with no files in the upload (not checked out): {}",
+                            "▸ Note        Git submodules with no files in the upload: {}. If the build needs them, run `git submodule update --init --recursive`, then run again.",
                             prep.art.skipped_submodules.join(", ")
                         );
                     }
@@ -2765,6 +2765,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                     "rounds": effective_rounds,
                                     "report_url": format!("https://verdict.build/r/{jid}"),
                                     "report_access": "private",
+                                    "bundle": { "skipped_submodules": prep.art.skipped_submodules },
                                 }))
                                 .unwrap(),
                             );
@@ -2778,6 +2779,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                         "status": "queued",
                                         "report_url": format!("https://verdict.build/r/{jid}"),
                                         "report_access": "private",
+                                        "bundle": { "skipped_submodules": prep.art.skipped_submodules },
                                     })
                                 })
                                 .collect();
