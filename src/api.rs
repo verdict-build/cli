@@ -2,8 +2,18 @@
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
+
+/// The largest code upload: 2 GiB. The service has the same limit.
+pub const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// A bundle of this size or less goes in one request.
+const BUNDLE_SINGLE_MAX: usize = 64 * 1024 * 1024;
+/// The size of one part of a larger bundle. The service refuses a larger part.
+const BUNDLE_PART_BYTES: usize = 8 * 1024 * 1024;
+/// The number of parts that go at the same time.
+const BUNDLE_UPLOAD_LANES: usize = 4;
 
 /// Names of the environment variables that give the MCP metadata to a process
 /// that `verdict mcp` starts (the `verdict bench` process of `verdict_bench`).
@@ -396,16 +406,94 @@ impl ApiClient {
     }
 
     pub fn put_bytes(&self, path: &str, body: &[u8]) -> Result<(), String> {
-        self.validate_token()?;
-        let agent = ureq::AgentBuilder::new()
+        self.put_bytes_on(&Self::upload_agent(), path, body)
+    }
+
+    /// The agent for uploads: a request can take 5 minutes.
+    fn upload_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout(Duration::from_secs(300))
             .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
-            .build();
+            .build()
+    }
+
+    /// Uploads the code of a run.
+    ///
+    /// A bundle of 64 MiB or less goes in one request. A larger bundle goes in parts of 8 MiB,
+    /// some at the same time, and then one call completes the upload. `progress` gets the bytes
+    /// that the service has and the total, after each part.
+    pub fn put_bundle(
+        &self,
+        job_id: &str,
+        body: &[u8],
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<(), String> {
+        self.put_bundle_sized(job_id, body, BUNDLE_SINGLE_MAX, BUNDLE_PART_BYTES, progress)
+    }
+
+    fn put_bundle_sized(
+        &self,
+        job_id: &str,
+        body: &[u8],
+        single_max: usize,
+        part_bytes: usize,
+        progress: &(dyn Fn(usize, usize) + Sync),
+    ) -> Result<(), String> {
+        if body.len() <= single_max {
+            return self.put_bytes(&format!("/v1/jobs/{job_id}/bundle"), body);
+        }
+        self.validate_token()?;
+        let parts: Vec<&[u8]> = body.chunks(part_bytes).collect();
+        let agent = Self::upload_agent();
+        let next = AtomicUsize::new(0);
+        let sent = AtomicUsize::new(0);
+        let failed: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            for _ in 0..BUNDLE_UPLOAD_LANES.min(parts.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let n = next.fetch_add(1, Ordering::SeqCst);
+                        if n >= parts.len()
+                            || failed.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+                        {
+                            break;
+                        }
+                        let path = format!("/v1/jobs/{job_id}/bundle/parts/{n}");
+                        match self.put_bytes_on(&agent, &path, parts[n]) {
+                            Ok(()) => {
+                                let done = sent.fetch_add(parts[n].len(), Ordering::SeqCst)
+                                    + parts[n].len();
+                                progress(done, body.len());
+                            }
+                            Err(e) => {
+                                failed
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_or_insert(e);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+            return Err(e);
+        }
+        let _: serde_json::Value = self.post_json(
+            &format!("/v1/jobs/{job_id}/bundle/complete"),
+            &serde_json::json!({ "parts": parts.len(), "bytes": body.len() }),
+        )?;
+        Ok(())
+    }
+
+    fn put_bytes_on(&self, agent: &ureq::Agent, path: &str, body: &[u8]) -> Result<(), String> {
+        self.validate_token()?;
         let mut attempt = 0usize;
         loop {
             match self
-                .build_request(&agent, "PUT", path)
+                .build_request(agent, "PUT", path)
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(body)
             {
@@ -436,7 +524,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn waitlist_answers_give_the_text_of_the_server() {
@@ -529,6 +616,112 @@ mod tests {
                 return;
             }
         }
+    }
+
+    /// The requests that a test server got: the request line and the body size.
+    type Seen = Arc<Mutex<Vec<(String, usize)>>>;
+
+    /// A server that records the method, the path and the body size of each request.
+    fn recording_server(fail_path: Option<&'static str>) -> (ApiClient, Seen) {
+        use std::io::Read;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let record = Arc::clone(&record);
+                std::thread::spawn(move || {
+                    let mut out = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut first = String::new();
+                        if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let mut length = 0usize;
+                        loop {
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                return;
+                            }
+                            let line = line.trim().to_ascii_lowercase();
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some(v) = line.strip_prefix("content-length:") {
+                                length = v.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0u8; length];
+                        reader.read_exact(&mut body).unwrap();
+                        let mut words = first.split_whitespace();
+                        let request =
+                            format!("{} {}", words.next().unwrap(), words.next().unwrap());
+                        let fail = fail_path.is_some_and(|p| request.ends_with(p));
+                        record.lock().unwrap().push((request, length));
+                        let reply = if fail {
+                            "HTTP/1.1 400 Bad Request\r\nContent-Length: 17\r\n\r\n{\"error\":\"no go\"}"
+                        } else {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+                        };
+                        out.write_all(reply.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        (ApiClient::new(&url, None), seen)
+    }
+
+    #[test]
+    fn a_small_bundle_goes_in_one_request() {
+        let (api, seen) = recording_server(None);
+        api.put_bundle_sized("run_1", &[7u8; 100], 100, 30, &|_, _| {})
+            .unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("PUT /v1/jobs/run_1/bundle".to_string(), 100)]
+        );
+    }
+
+    #[test]
+    fn a_large_bundle_goes_in_parts_and_then_completes() {
+        let (api, seen) = recording_server(None);
+        let last_progress = AtomicUsize::new(0);
+        let progress = |done: usize, total: usize| {
+            assert_eq!(total, 101);
+            last_progress.fetch_max(done, Ordering::SeqCst);
+        };
+        api.put_bundle_sized("run_1", &[7u8; 101], 100, 30, &progress)
+            .unwrap();
+        assert_eq!(last_progress.load(Ordering::SeqCst), 101);
+        let mut seen = seen.lock().unwrap().clone();
+        // The completion is the last request. The parts can come in each order.
+        let (last, size) = seen.pop().unwrap();
+        assert_eq!(last, "POST /v1/jobs/run_1/bundle/complete");
+        assert_eq!(size, r#"{"bytes":101,"parts":4}"#.len());
+        seen.sort();
+        let parts: Vec<(String, usize)> = [30, 30, 30, 11]
+            .iter()
+            .enumerate()
+            .map(|(n, size)| (format!("PUT /v1/jobs/run_1/bundle/parts/{n}"), *size))
+            .collect();
+        assert_eq!(seen, parts);
+    }
+
+    #[test]
+    fn a_part_that_fails_stops_the_upload_before_the_completion() {
+        let (api, seen) = recording_server(Some("/parts/1"));
+        let err = api
+            .put_bundle_sized("run_1", &[7u8; 101], 100, 30, &|_, _| {})
+            .unwrap_err();
+        assert!(err.contains("no go"), "{err}");
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|(request, _)| !request.ends_with("/complete"))
+        );
     }
 
     fn poll(api: &ApiClient) {

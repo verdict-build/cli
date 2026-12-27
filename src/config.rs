@@ -44,8 +44,9 @@ pub fn resolve_config_path(repo_root: &Path) -> (PathBuf, bool) {
     }
 }
 
-/// Secret-file patterns that are ALWAYS excluded from uploads (even if a user hand-edits
-/// `exclude = [...]` in `verdict.toml`), preventing accidental credential leaks.
+/// Secret-file patterns. The upload follows git: a file that git tracks is uploaded. These
+/// patterns apply only to a file that git does not track yet (a new file in a working tree or
+/// in a mounted directory), so that a local credential file does not leave the machine.
 pub fn default_secret_patterns() -> Vec<String> {
     [
         ".env",
@@ -93,12 +94,10 @@ pub fn default_secret_patterns() -> Vec<String> {
     .collect()
 }
 
+/// The default `exclude` list: folders of installed packages and build output. They apply to
+/// each file, also to a file that git tracks.
 pub fn default_exclude_patterns() -> Vec<String> {
-    let mut out = default_secret_patterns();
-    for build_dir in ["node_modules", "/target", ".venv", "/venv", "__pycache__"] {
-        out.push(build_dir.to_string());
-    }
-    out
+    ["node_modules", "/target", ".venv", "/venv", "__pycache__"].into_iter().map(String::from).collect()
 }
 
 /// Validate a human log-retention spec (`0`/`none`/`off`, `never`/`forever`/`permanent`,
@@ -177,16 +176,19 @@ fn default_build_cache() -> bool {
 }
 
 impl RepoConfig {
-    /// Effective upload-exclusion patterns: ALWAYS merges mandatory default secret patterns
-    /// with the user's `exclude` list so hand-editing `exclude = ["data"]` never leaks `.env` or keys.
+    /// The `exclude` patterns that apply to each file of the upload.
+    ///
+    /// Older versions wrote the full list of secret patterns into `exclude`. A file that holds
+    /// that full list did not get it from the user, so those entries are not used: the secret
+    /// patterns now apply only to files that git does not track (see `default_secret_patterns`).
     pub fn effective_exclude_patterns(&self) -> Vec<String> {
-        let mut merged = default_secret_patterns();
-        for pat in &self.exclude {
-            if !merged.iter().any(|m| m.eq_ignore_ascii_case(pat)) {
-                merged.push(pat.clone());
-            }
+        let secrets = default_secret_patterns();
+        let has = |pat: &String| self.exclude.iter().any(|e| e.eq_ignore_ascii_case(pat));
+        if secrets.iter().all(has) {
+            let is_secret = |e: &String| secrets.iter().any(|pat| pat.eq_ignore_ascii_case(e));
+            return self.exclude.iter().filter(|e| !is_secret(e)).cloned().collect();
         }
-        merged
+        self.exclude.clone()
     }
 }
 

@@ -51,7 +51,7 @@ A good benchmark meets the first 7 criteria. If it misses one of them, the resul
 
 Three things often go wrong when a benchmark runs on Verdict for the first time:
 
-- **A file is missing.** Verdict does not upload files that usually hold secrets, even if they are in Git. This includes `.env`, keys, certificates, `.npmrc` and `.yarnrc.yml`. If your commands need such a file, and it holds no secrets, add a pattern with `!` to `exclude` in the config file, for example `"!/.env"`.
+- **A file is missing.** Verdict uploads the files that are in Git, and leaves out the files that Git ignores. It also uploads new files that are not in Git yet, unless they look like a secret, such as `.env`, a key or `.npmrc`. If your commands need such a file, and it holds no secrets, commit it. You can also add a pattern with `!` to `exclude` in the config file, for example `"!/.env"`.
 - **The two versions have different benchmarks.** Each version runs its own copy. If you change the benchmark and the code at the same time, you cannot tell which one made the difference. Merge the new benchmark first. You can also compare with a worktree of the baseline that has a copy of it.
 - **The benchmark tests the wrong code.** It must load the code from the repository, and not a package that is already installed.
 

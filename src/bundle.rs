@@ -182,6 +182,23 @@ fn pattern_matches(raw_pat: &str, norm: &str, segs: &[&str]) -> bool {
     }
 }
 
+/// The patterns for files that git does not track: the secret patterns, and the `!` patterns of
+/// the user, which upload a path that a secret pattern excludes.
+fn untracked_secret_patterns(exclude_patterns: &[String]) -> Vec<String> {
+    let mut pats = crate::config::default_secret_patterns();
+    pats.extend(exclude_patterns.iter().filter(|p| p.trim().starts_with('!')).cloned());
+    pats
+}
+
+/// The files of `dir` that git does not track and does not ignore.
+fn untracked_files(dir: &Path) -> Result<std::collections::HashSet<String>, String> {
+    Ok(git_out(dir, &["ls-files", "--others", "--exclude-standard", "-z"], &[])?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect())
+}
+
 /// Legacy helper checking the default exclude list from `config::default_exclude_patterns()`.
 pub fn is_denied_path(rel_path: &str) -> bool {
     is_excluded_path(rel_path, &crate::config::default_exclude_patterns())
@@ -203,9 +220,24 @@ pub struct BundleArtifact {
     pub head_ref_in_bundle: String,
 }
 
+/// The object folders of the submodules whose files go into the upload. Git reads their objects
+/// from there, so the CLI does not copy a submodule into the repository.
+fn submodule_object_dirs() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static DIRS: std::sync::OnceLock<std::sync::Mutex<BTreeSet<String>>> = std::sync::OnceLock::new();
+    DIRS.get_or_init(Default::default)
+}
+
 fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(repo);
+    let alternates: Vec<String> = submodule_object_dirs()
+        .lock()
+        .map(|dirs| dirs.iter().cloned().collect())
+        .unwrap_or_default();
+    if !alternates.is_empty() {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates.join(sep));
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -218,6 +250,50 @@ fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Str
         return Err(stderr);
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// Replaces each submodule entry of the index `idx` with the files of that submodule, so that
+/// the upload follows git also for submodules. `work_dir` is the checkout that holds the
+/// submodule folders. A submodule that is not checked out, or that does not have the commit,
+/// stays as an entry without files. Submodules inside submodules are handled the same way.
+fn inline_submodules(work_dir: &Path, idx: &str) -> Result<(), String> {
+    let env = [("GIT_INDEX_FILE", idx)];
+    let mut left_alone: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let staged = git_out(work_dir, &["ls-files", "--stage", "-z"], &env)?;
+        let links: Vec<(String, String)> = staged
+            .split('\0')
+            .filter_map(|line| {
+                let (meta, path) = line.split_once('\t')?;
+                let sha = meta.strip_prefix("160000 ")?.split(' ').next()?;
+                Some((sha.to_string(), path.to_string()))
+            })
+            .filter(|(_, path)| !left_alone.contains(path))
+            .collect();
+        if links.is_empty() {
+            return Ok(());
+        }
+        for (sha, path) in links {
+            let sub_dir = work_dir.join(&path);
+            let objects = if sub_dir.join(".git").exists() {
+                git_out(&sub_dir, &["rev-parse", "--path-format=absolute", "--git-path", "objects"], &[]).ok()
+            } else {
+                None
+            };
+            let has_commit = objects.is_some()
+                && git_out(&sub_dir, &["cat-file", "-e", &format!("{sha}^{{tree}}")], &[]).is_ok();
+            let Some(objects) = objects.filter(|_| has_commit) else {
+                left_alone.insert(path);
+                continue;
+            };
+            if let Ok(mut dirs) = submodule_object_dirs().lock() {
+                dirs.insert(objects.trim().to_string());
+            }
+            git_out(work_dir, &["update-index", "--force-remove", "--", &path], &env)?;
+            let prefix = format!("--prefix={path}/");
+            git_out(work_dir, &["read-tree", &prefix, &sha], &env)?;
+        }
+    }
 }
 
 fn make_orphan_commit(repo: &Path, tree_sha: &str, msg: &str) -> Result<String, String> {
@@ -336,10 +412,14 @@ fn stage_mounts_into_index(
     for m in mounts {
         let meta = fs::symlink_metadata(&m.source)
             .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
-        let pairs: Vec<(PathBuf, String)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
-            vec![(m.source.clone(), m.dest_subdir.clone())]
+        // The third value is true for a file that git does not track. A file that the user names
+        // itself is uploaded. In a directory without git, no file is tracked.
+        let pairs: Vec<(PathBuf, String, bool)> = if meta.file_type().is_file() || meta.file_type().is_symlink() {
+            vec![(m.source.clone(), m.dest_subdir.clone(), false)]
         } else {
-            let rels: Vec<String> = if m.source.join(".git").exists() {
+            let in_git = m.source.join(".git").exists();
+            let untracked = if in_git { Some(untracked_files(&m.source)?) } else { None };
+            let rels: Vec<String> = if in_git {
                 git_out(
                     &m.source,
                     &["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -361,13 +441,17 @@ fn stage_mounts_into_index(
                     let keep = fs::symlink_metadata(&abs)
                         .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
                         .unwrap_or(false);
-                    keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir)))
+                    let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
+                    keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
                 })
                 .collect()
         };
 
-        for (abs_path, dest_rel) in pairs {
-            if is_excluded_path(&dest_rel, exclude_patterns) {
+        let secret_patterns = untracked_secret_patterns(exclude_patterns);
+        for (abs_path, dest_rel, not_tracked) in pairs {
+            if is_excluded_path(&dest_rel, exclude_patterns)
+                || (not_tracked && is_excluded_path(&dest_rel, &secret_patterns))
+            {
                 excluded_set.insert(dest_rel);
                 continue;
             }
@@ -416,8 +500,8 @@ fn stage_mounts_into_index(
 }
 
 /// Snapshot a working tree / git worktree directory into an orphan root commit (zero parent history!)
-/// without modifying the directory's real git index or HEAD. Preserves tracked symlinks and strictly
-/// strips `exclude_patterns`. Returns `(orphan_commit_sha, source_head_sha, included_files, skipped_denied, samples)`.
+/// without modifying the directory's real git index or HEAD. Preserves tracked symlinks, strips
+/// `exclude_patterns`, and strips files that git does not track and that match a secret pattern. Returns `(orphan_commit_sha, source_head_sha, included_files, skipped_denied, samples)`.
 fn snapshot_worktree(
     wt_dir: &Path,
     nonce: &str,
@@ -435,10 +519,15 @@ fn snapshot_worktree(
         ],
         &[],
     )?;
+    // The upload follows git. The secret patterns apply only to files that git does not track.
+    let untracked = untracked_files(wt_dir)?;
+    let secret_patterns = untracked_secret_patterns(exclude_patterns);
     let mut keep: Vec<String> = Vec::new();
     let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     for entry in raw_files.split('\0').filter(|s| !s.is_empty()) {
-        if is_excluded_path(entry, exclude_patterns) {
+        if is_excluded_path(entry, exclude_patterns)
+            || (untracked.contains(entry) && is_excluded_path(entry, &secret_patterns))
+        {
             excluded_set.insert(entry.to_string());
             continue;
         }
@@ -467,6 +556,39 @@ fn snapshot_worktree(
         }
     }
 
+    // The files of each checked-out submodule, at the commit that the submodule has checked out.
+    // A submodule that is not checked out keeps the commit that the repository records.
+    let submodules = git_out(wt_dir, &["ls-files", "--stage", "-z"], &[])
+        .unwrap_or_default()
+        .split('\0')
+        .filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            let sha = meta.strip_prefix("160000 ")?.split(' ').next()?;
+            Some((sha.to_string(), path.to_string()))
+        })
+        .filter(|(_, path)| !is_excluded_path(path, exclude_patterns))
+        .collect::<Vec<(String, String)>>();
+    let mut res = Ok(());
+    for (recorded, path) in &submodules {
+        let sub_dir = wt_dir.join(path);
+        let head = if sub_dir.join(".git").exists() {
+            git_out(&sub_dir, &["rev-parse", "HEAD"], &[]).ok()
+        } else {
+            None
+        };
+        let sha = head.as_deref().map(str::trim).unwrap_or(recorded);
+        let cacheinfo = format!("160000,{sha},{path}");
+        res = git_out(wt_dir, &["update-index", "--add", "--cacheinfo", &cacheinfo], &[("GIT_INDEX_FILE", &idx_str)]).map(|_| ());
+        if res.is_err() {
+            break;
+        }
+    }
+    let res = res.and_then(|()| inline_submodules(wt_dir, &idx_str));
+    if res.is_err() {
+        let _ = fs::remove_file(&tmp_idx);
+        res?;
+    }
+
     let mounted_count = stage_mounts_into_index(wt_dir, &idx_str, mounts, exclude_patterns, &mut excluded_set)?;
     let tree_res = git_out(wt_dir, &["write-tree"], &[("GIT_INDEX_FILE", &idx_str)]);
     let _ = fs::remove_file(&tmp_idx);
@@ -484,8 +606,8 @@ fn snapshot_worktree(
     Ok((snap_commit, source_head, is_dirty, keep.len() + mounted_count, excluded_set))
 }
 
-/// Snapshot a committed git ref into a filtered orphan root commit (zero parent history,
-/// applying `exclude_patterns` so committed secrets and junk never upload!).
+/// Snapshot a committed git ref into a filtered orphan root commit (zero parent history).
+/// Each file of the commit is uploaded, except the paths that match `exclude_patterns`.
 fn snapshot_git_ref(
     repo_root: &Path,
     ref_spec: &str,
@@ -533,6 +655,11 @@ fn snapshot_git_ref(
         &["read-tree", &real_sha],
         &[("GIT_INDEX_FILE", &idx_str)],
     ) {
+        let _ = fs::remove_file(&tmp_idx);
+        return Err(e);
+    }
+
+    if let Err(e) = inline_submodules(repo_root, &idx_str) {
         let _ = fs::remove_file(&tmp_idx);
         return Err(e);
     }
@@ -671,19 +798,17 @@ pub fn create_clean_bundle_targets_with_mounts(
     let skipped_denied = excluded_set.len();
     // Preserve the complete list of excluded files — never silently truncate to 20.
     let excluded_samples: Vec<String> = excluded_set.into_iter().collect();
-    // Detect git submodules (gitlink mode 160000) so the user knows they are not bundled.
-    let skipped_submodules: Vec<String> = git_out(repo_root, &["ls-files", "--stage"], &[])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
+    // The submodules whose files are not in the upload (not checked out, or the commit is not
+    // there), so that the user knows.
+    let mut skipped_submodules: BTreeSet<String> = BTreeSet::new();
+    for commit in [&base_orphan, &head_orphan] {
+        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", commit], &[]).unwrap_or_default();
+        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
             let (meta, path) = line.split_once('\t')?;
-            if meta.starts_with("160000 ") {
-                Some(path.to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
+            meta.starts_with("160000 ").then(|| path.to_string())
+        }));
+    }
+    let skipped_submodules: Vec<String> = skipped_submodules.into_iter().collect();
 
     // Per-run unique snapshot refs eliminate concurrent `verdict bench` races in the same repo!
     let base_ref = format!("refs/verdict/snap-{nonce}-base");
@@ -757,9 +882,113 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    fn git(dir: &Path, args: &[&str]) {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+
+    #[test]
+    fn the_upload_follows_git_and_keeps_local_secret_files_back() {
+        let root = std::env::temp_dir().join(format!("verdict-follow-git-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        git(&root, &["init", "-q"]);
+        for (path, text) in [
+            (".npmrc", "legacy-peer-deps=true\n"),
+            ("signingkey.pem", "public key\n"),
+            (".env", "MODE=test\n"),
+            ("node_modules/pkg/index.js", "x\n"),
+            ("main.c", "int main(void) { return 0; }\n"),
+        ] {
+            fs::write(root.join(path), text).unwrap();
+        }
+        git(&root, &["add", "-A", "-f"]);
+        git(&root, &["commit", "-q", "-m", "one"]);
+        // New files that git does not track yet.
+        fs::write(root.join("new.c"), "int x;\n").unwrap();
+        fs::write(root.join("local.key"), "private\n").unwrap();
+        fs::write(root.join(".env.local"), "TOKEN=1\n").unwrap();
+
+        let patterns = crate::config::default_exclude_patterns();
+        let names = |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
+
+        let (_, _, _, included, excluded) = super::snapshot_git_ref(&root, "HEAD", "t1", &patterns, &[]).unwrap();
+        assert_eq!(names(&excluded), ["node_modules/pkg/index.js"]);
+        assert_eq!(included, 4);
+
+        let (_, _, _, included, excluded) = super::snapshot_worktree(&root, "t2", &patterns, &[]).unwrap();
+        assert_eq!(names(&excluded), [".env.local", "local.key", "node_modules/pkg/index.js"]);
+        assert_eq!(included, 5);
+
+        // A `!` pattern uploads a file that git does not track and that a secret pattern holds back.
+        let mut allow = patterns.clone();
+        allow.push("!local.key".into());
+        let (_, _, _, included, excluded) = super::snapshot_worktree(&root, "t3", &allow, &[]).unwrap();
+        assert_eq!(names(&excluded), [".env.local", "node_modules/pkg/index.js"]);
+        assert_eq!(included, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_upload_has_the_files_of_a_checked_out_submodule() {
+        let tmp = std::env::temp_dir().join(format!("verdict-submodule-{}", super::unique_run_nonce()));
+        let (lib, app) = (tmp.join("lib"), tmp.join("app"));
+        for dir in [&lib, &app] {
+            fs::create_dir_all(dir).unwrap();
+            git(dir, &["init", "-q", "-b", "main"]);
+        }
+        fs::write(lib.join("lib.c"), "int one(void) { return 1; }\n").unwrap();
+        git(&lib, &["add", "-A"]);
+        git(&lib, &["commit", "-q", "-m", "lib"]);
+        fs::write(app.join("main.c"), "int main(void) { return 0; }\n").unwrap();
+        let lib_url = lib.to_string_lossy().to_string();
+        git(&app, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &lib_url, "vendor/lib"]);
+        // A second submodule that is not checked out stays as an entry without files.
+        git(&app, &["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,vendor/gone"]);
+        git(&app, &["add", "main.c"]);
+        git(&app, &["commit", "-q", "-m", "app"]);
+
+        for target in [super::DiffTarget::GitRef("HEAD".into()), super::parse_diff_target(&app, &app, ".")] {
+            let out = tmp.join("out.bundle");
+            let art = super::create_clean_bundle_targets(&app, &target, &target, &[], &out).unwrap();
+            assert_eq!(art.skipped_submodules, vec!["vendor/gone".to_string()]);
+            let check = tmp.join("check");
+            let _ = fs::remove_dir_all(&check);
+            fs::create_dir_all(&check).unwrap();
+            git(&check, &["init", "-q"]);
+            let bundle = out.to_string_lossy().to_string();
+            git(&check, &["fetch", "-q", &bundle, &format!("{}:refs/heads/got", art.head_ref_in_bundle)]);
+            git(&check, &["checkout", "-q", "got"]);
+            assert!(check.join("vendor/lib/lib.c").is_file(), "the submodule file is in the upload");
+            assert!(check.join("main.c").is_file());
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_config_with_the_old_secret_list_follows_git() {
+        let empty = std::env::temp_dir().join(format!("verdict-no-config-{}", std::process::id()));
+        fs::create_dir_all(&empty).unwrap();
+        let mut cfg = crate::config::RepoConfig::load_or_default(&empty).unwrap();
+        let _ = fs::remove_dir_all(&empty);
+        cfg.exclude = crate::config::default_secret_patterns();
+        cfg.exclude.extend(["node_modules".to_string(), "data".to_string()]);
+        assert_eq!(cfg.effective_exclude_patterns(), ["node_modules", "data"]);
+        // A list that the user wrote stays as it is.
+        cfg.exclude = vec!["*.pem".into(), "data".into()];
+        assert_eq!(cfg.effective_exclude_patterns(), ["*.pem", "data"]);
+    }
+
     #[test]
     fn allow_patterns_upload_only_the_named_paths() {
-        let mut pats = crate::config::default_exclude_patterns();
+        let mut pats = crate::config::default_secret_patterns();
         assert!(is_excluded_path(".env", &pats));
         assert!(is_excluded_path("app/.env", &pats));
         assert!(!is_excluded_path(".env.example", &pats));

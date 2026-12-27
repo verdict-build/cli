@@ -28,6 +28,7 @@ bench = "./bin/tool --input testdata/large.json > /dev/null"
 - Do not use `go run` or `go test` in `bench`, because they compile your code while Verdict measures the time.
 - Run each test binary in the folder of its package. Otherwise, it cannot open the files in `testdata/`.
 - When `-o` is a folder, Go names the file `<package name>.test`. If two packages have the same name, compile each one separately with `go test -c -o bin/<unique>.test <pkg>`.
+- Add `-trimpath` to `go test -c`. The second build can then reuse more of the build cache.
 - `-C` must be the first option of the `go` command. The paths after it start from that folder.
 
 ## Benchmark tools
@@ -35,12 +36,14 @@ bench = "./bin/tool --input testdata/large.json > /dev/null"
 | Tool | How to use it | Good to know |
 |---|---|---|
 | [`testing.B`](https://pkg.go.dev/testing) with [`for b.Loop()`](https://go.dev/blog/testing-b-loop) | The commands above. | The setup before the loop runs only once. You need `go 1.24` or later in `go.mod`. |
-| `testing.B` with `for i := 0; i < b.N; i++` | The commands above. | Go calls the function twice, first with `b.N=1` and then with your number. The setup runs both times, so call `b.ResetTimer()` after it. |
+| `testing.B` with `for i := 0; i < b.N; i++` | The commands above. | Go calls the function twice, first with `b.N=1` and then with your number. The setup runs both times, so call `b.ResetTimer()` after it. The setup is then not in `ns/op`, but it is still in the time that Verdict measures. |
 | A command-line program | Run the compiled program on a realistic input. If one run is too short, repeat it in a loop. | Check the output with `cmp`. |
 
 To choose which benchmarks run, use `-test.bench`. Each part between slashes matches one level, so `'^BenchmarkParse$/^large$'` runs only the `large` case of `BenchmarkParse`.
 
-The number of iterations applies to every benchmark that matches. If your cases need different numbers, run the binary once for each case. If a single iteration is already a full workload, for example a database suite, use `-test.benchtime=1x -test.count=K`.
+Put `^` and `$` around each name, because `Parse` alone also matches `ParseLarge`. If no benchmark matches, Go still prints `PASS`, so check that the output has a line with a result.
+
+The number of iterations applies to every benchmark that matches, but one case can take 1,000 times longer than another. Do a short run first and look at `ns/op`. Then run cases that take a similar time together, or run the binary once for each case with its own number. If a single iteration is already a full workload, for example a database suite, use `-test.benchtime=1x -test.count=K`.
 
 For the empty run, use `-test.benchtime=1x`.
 

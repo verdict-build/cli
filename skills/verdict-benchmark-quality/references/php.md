@@ -22,7 +22,7 @@ APP_ENV=prod APP_DEBUG=0 php -d opcache.enable_cli=1 bin/console app:bench --ite
 ```
 
 - Do not call your benchmark with `composer bench`. Composer has to start first, and its time limit for scripts can stop the run.
-- Symfony needs the `.env` file, which Verdict does not upload. If the file holds no secrets, add `"!/.env"` to `exclude`. If it does, put values that are not secret in `bench/env`, commit that file, and start `build` with `[ -f .env ] || cp bench/env .env`.
+- Symfony needs the `.env` file. Verdict uploads it if it is in Git. If yours is not in Git because it holds secrets, put values that are not secret in `bench/env`, commit that file, and start `build` with `[ -f .env ] || cp bench/env .env`.
 - To measure HTTP requests, write a script that starts the app once. In a loop, create a request with `Request::create($path)`, pass it to `$kernel->handle()`, check the status and call `$kernel->terminate()`. Do not start `php -S`, FPM or Octane.
 
 For Laravel:

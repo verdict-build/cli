@@ -2609,19 +2609,18 @@ fn run(cli: Cli) -> Result<(), String> {
             } else {
                 let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
 
-                // Pre-check 64 MiB bundle limit BEFORE creating any server job (prevents orphan runs).
-                const MAX_BUNDLE_BYTES: usize = 64 * 1024 * 1024;
+                // Check the upload limit before the service makes a job, so that no job stays without code.
                 for prep in &prepared {
-                    if prep.bundle_bytes.len() > MAX_BUNDLE_BYTES {
+                    if prep.bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
                         let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
                         return Err(format!(
-                            "The packaged code of `{}` is {mb:.1} MiB. The upload limit is 64 MiB. Add large files to `exclude` in `verdict.toml`.",
+                            "The packaged code of `{}` is {mb:.1} MiB. The upload limit is 2 GiB. Add large files to `exclude` in `verdict.toml`.",
                             prep.label
                         ));
                     }
                     if !*as_json && !prep.art.skipped_submodules.is_empty() {
                         eprintln!(
-                            "▸ Note        Git submodules are not uploaded: {}",
+                            "▸ Note        These Git submodules are not checked out, so their files are not uploaded: {}. If your build needs them, run `git submodule update --init --recursive` and try again.",
                             prep.art.skipped_submodules.join(", ")
                         );
                     }
@@ -2710,7 +2709,18 @@ fn run(cli: Cli) -> Result<(), String> {
                         let up = ApiClient::new(u, None);
                         up.put_bytes(&format!("/upload/{job_id}"), &prep.bundle_bytes)
                     } else {
-                        api.put_bytes(&format!("/v1/jobs/{job_id}/bundle"), &prep.bundle_bytes)
+                        let progress = |done: usize, total: usize| {
+                            if tty {
+                                let mib = |bytes: usize| bytes / (1024 * 1024);
+                                eprint!(
+                                    "\r\x1b[2K▸ Uploading   bundle for {job_id}... {} of {} MiB",
+                                    mib(done),
+                                    mib(total)
+                                );
+                                let _ = io::stderr().flush();
+                            }
+                        };
+                        api.put_bundle(&job_id, &prep.bundle_bytes, &progress)
                     };
                     if let Err(e) = upload_res {
                         // Immediately cancel the server job so failed uploads never leave orphan queued runs!
@@ -2755,6 +2765,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                     "rounds": effective_rounds,
                                     "report_url": format!("https://verdict.build/r/{jid}"),
                                     "report_access": "private",
+                                    "bundle": { "skipped_submodules": prep.art.skipped_submodules },
                                 }))
                                 .unwrap(),
                             );
@@ -2768,6 +2779,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                         "status": "queued",
                                         "report_url": format!("https://verdict.build/r/{jid}"),
                                         "report_access": "private",
+                                        "bundle": { "skipped_submodules": prep.art.skipped_submodules },
                                     })
                                 })
                                 .collect();
@@ -4962,6 +4974,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         "checks": bench_checks(r),
         "sha256_seal": r["sha256_seal"],
     });
+    verdict_cli::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_command_field(&mut out, "bench_cmd", bc, full_commands);
     }
@@ -5881,6 +5894,9 @@ fn print_human_run_summary(
             fmt_duration_ms(base_ms)
         ));
         safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+        if let Some(line) = verdict_cli::instructions_summary(v) {
+            safe_println(&format!("{:<col_w$}{line}", "Instructions"));
+        }
 
         if let Some(cats) = r["categories"].as_array().filter(|a| !a.is_empty()) {
             let mut parts: Vec<String> = Vec::new();

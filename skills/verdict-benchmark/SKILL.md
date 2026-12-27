@@ -21,8 +21,8 @@ Rules for the two commands:
 
 - `build` is not timed. Compile, install and download here. It must work with an empty cache.
 - `bench` is timed from start to exit. It must do a fixed amount of work and must not use the network.
-- Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen.
-- `fsync` in the checkout (`/work`) and in `/tmp` does real filesystem work, but the storage is in memory and faster than a physical disk. In `/dev/shm`, `fsync` does nothing.
+- Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen. With `pipefail`, a command that writes to `head` can fail with exit code 141: write the output to a file first.
+- `fsync` in the checkout (`/work`) and in `/tmp` does real filesystem work, but the storage is usually faster than a normal SSD. In `/dev/shm`, `fsync` does nothing.
 - Do not assume tool versions. Print them in `build` and read them in the log.
 
 ## Run a comparison
@@ -74,6 +74,9 @@ Read the JSON in this order. With several candidates, each entry in `results` ha
 A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. Read each case with `verdict results <run_id> --cases --json` (`go test -bench`, Criterion and Google Benchmark).
+- `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
+  - If the rounds of one version differ by more than about 0.5%, the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations before you trust the time.
+  - If the time changed and the instructions did not, the code does the same work at a different speed. Look at memory and cache use.
 - Do not compare `build.base_ms` with `build.head_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
 
 ## Find the cause
@@ -107,7 +110,7 @@ With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `
 
 ## Protect the user
 
-- Secrets: a remote run uploads the files of both versions. For `.` and worktrees, this includes untracked files that Git does not ignore. Verdict leaves out common secret files, such as `.env` and private keys. A `!` pattern in `exclude` (`verdict.toml`) uploads such a file: add one only when the user confirms that it holds no secret. The report shows commands and `--env` values, so never put a secret there.
+- Secrets: a remote run uploads the files of both versions. The upload follows Git: it has every file that Git tracks, also a committed `.env` or key, and no file that Git ignores. For `.` and worktrees, it also has new files that Git does not track yet, except files that look like a secret. To upload such a new file, commit it or add a `!` pattern to `exclude` (`verdict.toml`), and only when the user confirms that it holds no secret. The files of a submodule are uploaded only if it is checked out (`git submodule update --init --recursive`). The JSON field `bundle.excluded_files` lists what was left out. The report shows commands and `--env` values, so never put a secret there.
 - Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, and use it when they want a limit. The candidates share it evenly.
 - Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
 - Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`.
