@@ -11,6 +11,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use verdict_cli::{PROFILE_MISSING, is_advice};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
@@ -98,8 +99,8 @@ enum Cmd {
         /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
         #[arg(long)]
         cores: Option<u32>,
-        /// Stop the run after this many seconds. Default: `timeout` in `verdict.toml`, or no limit.
-        #[arg(long)]
+        /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
+        #[arg(long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
         /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
         #[arg(long)]
@@ -193,7 +194,7 @@ enum Cmd {
         /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
-        /// Also compare each benchmark in the output. This works with `go test -bench`, Criterion and Google Benchmark, as long as Verdict still has the log.
+        /// Show every benchmark case in the output. Without this option, a long list shows only the most important cases.
         #[arg(long)]
         cases: bool,
     },
@@ -207,8 +208,8 @@ enum Cmd {
         /// The IDs of the runs.
         #[arg(required = true)]
         run_ids: Vec<String>,
-        /// Stop waiting after this many seconds. The runs themselves continue.
-        #[arg(long)]
+        /// Stop waiting after this time, in seconds or with a unit: `90`, `20m`, `2h`. The runs themselves continue.
+        #[arg(long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
         /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
@@ -3574,10 +3575,12 @@ fn run(cli: Cli) -> Result<(), String> {
             match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
                 Ok(raw) => {
                     let job_opt = job_res.ok();
-                    let case_rows = if *cases {
-                        Some(verdict_cli::fetch_cases(&api, run_id)?)
-                    } else {
-                        None
+                    let stored = verdict_cli::details::receipt_cases(&raw);
+                    let case_rows = match stored {
+                        Some(rows) => Some(rows),
+                        // An older run has its cases only in the log.
+                        None if *cases => Some(verdict_cli::fetch_cases(&api, run_id)?),
+                        None => None,
                     };
                     if cli.json {
                         let mut clean = build_enriched_result_json(
@@ -3586,8 +3589,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             *all_symbols,
                             *full_commands,
                         );
-                        if let Some(rows) = case_rows {
-                            clean["cases"] = json!(rows);
+                        if let Some(rows) = case_rows.filter(|_| *cases) {
+                            let total = rows.len().max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
+                            clean["cases"] = json!([]);
+                            verdict_cli::details::add_cases(&mut clean, rows, total, true);
                         }
                         safe_println(&serde_json::to_string_pretty(&clean).unwrap());
                     } else {
@@ -3608,7 +3613,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             true,
                         );
                         if let Some(rows) = case_rows {
-                            print_cases(&rows);
+                            print_cases(&rows, *cases);
                         }
                     }
                     Ok(())
@@ -3849,7 +3854,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .unwrap_or("")
                         .to_string();
                     let state_key = format!("{st}:{phase_msg}");
-                    if state_key != last_state[i] && !cli.quiet {
+                    if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
                         if phase_msg.is_empty() {
                             safe_eprintln(&format!("▸ {rid}  {st} ({el})"));
@@ -4866,6 +4871,7 @@ fn build_enriched_result_json(
             }
         }
         add_profile_missing_check(&mut clean, &job["profile_level"]);
+        verdict_cli::details::set_next_step(&mut clean);
     }
     clean
 }
@@ -4936,12 +4942,13 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     } else {
         Value::Null
     };
-    let profiling = verdict_cli::format_profiling_json(
+    let mut profiling = verdict_cli::format_profiling_json(
         &r["categories"],
         &r["symbols"],
         r["slug"].as_str(),
         all_symbols,
     );
+    verdict_cli::details::add_origins(&mut profiling, r, all_symbols);
     let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
@@ -4979,6 +4986,11 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_command_field(&mut out, "bench_cmd", bc, full_commands);
     }
+    if let Some(rows) = verdict_cli::details::receipt_cases(r) {
+        let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
+        verdict_cli::details::add_cases(&mut out, rows, total, false);
+    }
+    verdict_cli::details::set_next_step(&mut out);
     out
 }
 
@@ -4987,18 +4999,6 @@ fn bench_checks(r: &Value) -> Value {
     match r["checks"].as_array() {
         Some(list) => Value::Array(list.clone()),
         None => json!([]),
-    }
-}
-
-/// The check for a requested profile that the result does not have.
-const PROFILE_MISSING: &str = "profile_missing";
-
-/// True when a check does not question the measured times. An API without levels sends only
-/// problems, except for the missing profile.
-fn is_advice(check: &Value) -> bool {
-    match check["level"].as_str() {
-        Some(level) => level == "advice",
-        None => check["id"] == PROFILE_MISSING,
     }
 }
 
@@ -5990,17 +5990,18 @@ fn print_human_run_summary(
     }
 }
 
-/// The case table of `verdict results --cases`.
-fn print_cases(rows: &[Value]) {
+/// Prints the cases of a run. Without `all`, a long list shows only the first cases.
+fn print_cases(rows: &[Value], all: bool) {
     safe_println("");
     if rows.is_empty() {
         safe_println(
-            "Cases: none found. Verdict reads the output of `go test -bench`, Criterion and Google Benchmark.",
+            "Cases: none found. Verdict reads the output of the common benchmark tools. A program can also print `{\"verdict_case\": \"name\", \"ns\": 512.5}` on one line for each case.",
         );
         return;
     }
     safe_println(&format!("Cases ({}, from the benchmark output)", rows.len()));
-    for row in rows {
+    let shown = if all { rows.len() } else { rows.len().min(20) };
+    for row in &rows[..shown] {
         let ms = |key: &str| row[key].as_f64().map(fmt_ns);
         let times = match (ms("baseline_ns"), ms("candidate_ns")) {
             (Some(b), Some(h)) => format!("{b} -> {h}"),
@@ -6026,6 +6027,9 @@ fn print_cases(rows: &[Value]) {
             "  {}\n    {times}  {result}",
             row["name"].as_str().unwrap_or_default()
         ));
+    }
+    if shown < rows.len() {
+        safe_println(&format!("  … and {} more. For all, add `--cases`.", rows.len() - shown));
     }
 }
 

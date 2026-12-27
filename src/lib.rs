@@ -2,7 +2,9 @@
 
 pub mod api;
 pub mod bundle;
+pub mod case_lines;
 pub mod cases;
+pub mod details;
 pub mod config;
 pub mod local_run;
 pub mod mcp;
@@ -146,15 +148,15 @@ pub fn build_json(job: &Value) -> Option<Value> {
         return None;
     }
     let mut build = json!({
-        "base_ms": job["build_base_ms"],
-        "head_ms": job["build_head_ms"],
+        "baseline_ms": job["build_base_ms"],
+        "candidate_ms": job["build_head_ms"],
         "cache_hit": hit,
     });
     if let Some(hit) = hit {
         build["cache_note"] = json!(if hit {
-            "The run started with a saved cache of this repository. `base_ms` is 0 when the baseline build came from that cache."
+            "The run started with a saved cache of this repository. `baseline_ms` is 0 when the baseline build came from that cache."
         } else {
-            "The run started without a saved cache. Do not compare `base_ms` with `head_ms`: the candidate can use files that the baseline build cached."
+            "The run started without a saved cache. Do not compare `baseline_ms` with `candidate_ms`: the candidate can use files that the baseline build cached."
         });
     }
     Some(build)
@@ -269,6 +271,33 @@ pub fn verdict_word(label: &str, ci_low_pct: f64, ci_high_pct: f64) -> &str {
 
 /// A percentage has no meaning when the baseline is zero. Set `delta_pct` to null and
 /// `change` to `new` there, and `change` to `gone` when the candidate is zero.
+/// The check for a requested profile that the result does not have.
+pub const PROFILE_MISSING: &str = "profile_missing";
+
+/// True when a check does not question the measured times. An API without levels sends only
+/// problems, except for the missing profile.
+pub fn is_advice(check: &Value) -> bool {
+    match check["level"].as_str() {
+        Some(level) => level == "advice",
+        None => check["id"] == PROFILE_MISSING,
+    }
+}
+
+/// Reads a time limit in seconds: `90`, `90s`, `20m`, `2h` or `1d`.
+pub fn parse_seconds(raw: &str) -> Result<u64, String> {
+    let text = raw.trim();
+    let digits = text.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+    let scale = match &text[digits.len()..] {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => 0,
+    };
+    let seconds = digits.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).filter(|_| scale > 0);
+    seconds.ok_or_else(|| format!("`{raw}` is not a time. Use seconds, or a unit: `90`, `90s`, `20m`, `2h`"))
+}
+
 fn mark_zero_sides(entries: &Value) -> Value {
     let Some(list) = entries.as_array() else {
         return entries.clone();
@@ -456,6 +485,20 @@ pub fn fetch_cases(api: &api::ApiClient, run_id: &str) -> Result<Vec<Value>, Str
 /// along with explicit `symbols_total`, `symbols_shown`, `symbols_truncated`, and
 /// `symbols_notice` fields explaining how to retrieve every symbol.
 pub fn format_profiling_json(
+    categories: &Value,
+    symbols: &Value,
+    run_id: Option<&str>,
+    all_symbols: bool,
+) -> Value {
+    let mut out = profiling_json(categories, symbols, run_id, all_symbols);
+    if out.is_object() {
+        details::name_sides(&mut out["runtime"]);
+        details::name_sides(&mut out["symbols"]);
+    }
+    out
+}
+
+fn profiling_json(
     categories: &Value,
     symbols: &Value,
     run_id: Option<&str>,
@@ -705,6 +748,16 @@ BenchA 11 ns/op
         );
         let bad = LogFilter { phase: Some("bnech".into()), ..Default::default() };
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn a_time_limit_can_have_a_unit() {
+        assert_eq!(parse_seconds("90"), Ok(90));
+        assert_eq!(parse_seconds("20m"), Ok(1200));
+        assert_eq!(parse_seconds(" 2h "), Ok(7200));
+        for bad in ["", "m", "2x", "-1", "1.5h", "99999999999999999999d"] {
+            assert!(parse_seconds(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

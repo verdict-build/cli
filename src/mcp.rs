@@ -241,12 +241,13 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     } else {
         Value::Null
     };
-    let profiling = crate::format_profiling_json(
+    let mut profiling = crate::format_profiling_json(
         &r["categories"],
         &r["symbols"],
         r["slug"].as_str(),
         all_symbols,
     );
+    crate::details::add_origins(&mut profiling, r, all_symbols);
     let mut out = json!({
         "run_id": r["slug"],
         "created_at": r["created_at"],
@@ -289,6 +290,11 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     if let Some(bc) = r["bench_cmd"].as_str() {
         apply_mcp_command_field(&mut out, "bench_cmd", bc, full_commands);
     }
+    if let Some(rows) = crate::details::receipt_cases(r) {
+        let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
+        crate::details::add_cases(&mut out, rows, total, false);
+    }
+    crate::details::set_next_step(&mut out);
     out
 }
 
@@ -1014,7 +1020,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "Include every function of the profile. By default, you get the most important ones."},
                     "full_commands": {"type": "boolean", "default": false, "description": "Do not shorten long build and benchmark commands."},
-                    "cases": {"type": "boolean", "default": false, "description": "Also compare each benchmark in the output. Use this when the command runs several benchmarks, because one can get faster while another gets slower. It works with `go test -bench`, Criterion and Google Benchmark."}
+                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases."}
                 },
                 "required": ["run_id"]
             }),
@@ -1671,8 +1677,14 @@ fn dispatch_tool(
                         }
                     }
                     if args.get("cases").and_then(Value::as_bool) == Some(true) {
-                        clean["cases"] =
-                            json!(crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?);
+                        let rows = match crate::details::receipt_cases(&raw) {
+                            Some(rows) => rows,
+                            // An older run has its cases only in the log.
+                            None => crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?,
+                        };
+                        let total = rows.len().max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
+                        clean["cases"] = json!([]);
+                        crate::details::add_cases(&mut clean, rows, total, true);
                     }
                     Ok(clean)
                 }

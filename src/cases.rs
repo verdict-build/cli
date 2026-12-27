@@ -4,6 +4,7 @@
 //! number for each case. This module reads those numbers for each round and side, and compares
 //! them with the same paired statistics as the main result.
 
+use crate::case_lines::CaseLines;
 use crate::local_run::compare_paired;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,16 +15,14 @@ enum Side {
     Head,
 }
 
-/// Case key: the Go package (empty for other harnesses) and the case name.
+/// Case key: the Go package (empty for other tools) and the case name.
 type CaseKey = (String, String);
 
 /// Reads a run log line by line and keeps only the numbers of each case.
 #[derive(Default)]
 pub struct CaseCollector {
     section: Option<(u32, Side)>,
-    pkg: String,
-    /// The last line that can be a Criterion case name. Criterion puts a long name on its own line.
-    pending_name: String,
+    lines: CaseLines,
     order: Vec<CaseKey>,
     /// Nanoseconds for each case, round and side. One round can print a case more than one time.
     samples: BTreeMap<CaseKey, BTreeMap<(u32, Side), Vec<f64>>>,
@@ -34,23 +33,12 @@ impl CaseCollector {
         let line = line.trim_end();
         if let Some(inner) = section_header(line) {
             self.section = parse_round_header(inner);
-            self.pkg.clear();
-            self.pending_name.clear();
+            self.lines = CaseLines::default();
             return;
         }
         let Some(at) = self.section else { return };
-        if let Some(pkg) = line.strip_prefix("pkg: ") {
-            self.pkg = pkg.trim().to_string();
-            return;
-        }
-        if let Some((name, ns)) = parse_go(line) {
-            self.add(at, (self.pkg.clone(), name), ns);
-        } else if let Some((name, ns)) = parse_criterion(line, &self.pending_name) {
-            self.add(at, (String::new(), name), ns);
-        } else if let Some((name, ns)) = parse_google_benchmark(line) {
-            self.add(at, (String::new(), name), ns);
-        } else {
-            self.pending_name = line.trim().to_string();
+        if let Some(case) = self.lines.push(line) {
+            self.add(at, (case.package, case.name), case.ns);
         }
     }
 
@@ -157,65 +145,6 @@ fn parse_round_header(inner: &str) -> Option<(u32, Side)> {
     } else {
         None
     }
-}
-
-fn unit_ns(unit: &str) -> Option<f64> {
-    Some(match unit {
-        "ps" => 1e-3,
-        "ns" => 1.0,
-        "us" | "µs" | "μs" => 1e3,
-        "ms" => 1e6,
-        "s" => 1e9,
-        _ => return None,
-    })
-}
-
-fn positive(raw: &str) -> Option<f64> {
-    raw.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)
-}
-
-/// `BenchmarkParse/large-8   2000   512 ns/op   ...`
-fn parse_go(line: &str) -> Option<(String, f64)> {
-    let mut fields = line.split_whitespace();
-    let name = fields.next().filter(|n| n.starts_with("Benchmark"))?;
-    fields.next()?.parse::<u64>().ok()?;
-    let rest: Vec<&str> = fields.collect();
-    let at = rest.iter().position(|f| *f == "ns/op")?;
-    Some((name.to_string(), positive(rest.get(at.checked_sub(1)?)?)?))
-}
-
-/// `parse/large   time:   [1.01 ms 1.02 ms 1.03 ms]`: the middle value is the estimate.
-fn parse_criterion(line: &str, pending_name: &str) -> Option<(String, f64)> {
-    let (before, after) = line.split_once("time:")?;
-    let inside = after.trim().strip_prefix('[')?.strip_suffix(']')?;
-    let parts: Vec<&str> = inside.split_whitespace().collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    let ns = positive(parts[2])? * unit_ns(parts[3])?;
-    let name = match before.trim() {
-        "" => pending_name,
-        name => name,
-    };
-    (!name.is_empty()).then(|| (name.to_string(), ns))
-}
-
-/// `BM_Parse/64   512 ns   511 ns   1000000`: the first time is wall-clock time.
-fn parse_google_benchmark(line: &str) -> Option<(String, f64)> {
-    let parts: Vec<&str> = line.split_whitespace().collect();
-    if parts.len() < 6 {
-        return None;
-    }
-    let ns = positive(parts[1])? * unit_ns(parts[2])?;
-    parts[3].parse::<f64>().ok()?;
-    unit_ns(parts[4])?;
-    parts[5].parse::<u64>().ok()?;
-    // Rows such as `BM_Parse_mean` repeat the numbers of the case.
-    let name = parts[0];
-    if ["_mean", "_median", "_stddev", "_cv"].iter().any(|s| name.ends_with(s)) {
-        return None;
-    }
-    Some((name.to_string(), ns))
 }
 
 #[cfg(test)]

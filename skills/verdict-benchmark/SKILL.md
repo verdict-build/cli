@@ -59,6 +59,8 @@ To find a lost run ID, use `verdict runs --json`. If other agents use the same a
 
 Read the JSON in this order. With several candidates, each entry in `results` has these fields.
 
+`next_step` is the short answer: `action` is `fix_benchmark`, `run_more_rounds` or `report_result`, and `reason` says why. When `next_step.ask_user` is present, put that question to the user in your reply. Do not leave it out, even when the verdict is clear.
+
 1. `status` must be `succeeded`. If not, go to "Handle a failure".
 2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them, and ask if you should fix the benchmark.
    - `problem`: the result can be wrong. Do not trust the verdict. Fix the benchmark, then run it again.
@@ -76,18 +78,23 @@ Read the JSON in this order. With several candidates, each entry in `results` ha
 
 A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
 
-- The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. Read each case with `verdict results <run_id> --cases --json` (`go test -bench`, Criterion and Google Benchmark).
+- The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
+  - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
+  - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
+  - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
   - If the time changed and the instructions did not, the code does the same work at a different speed. Look at memory and cache use.
-- Do not compare `build.base_ms` with `build.head_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
+- Do not compare `build.baseline_ms` with `build.candidate_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
 
 ## Find the cause
 
 Add `--profile runtime,symbols` to a comparison.
 
 - `profiling.runtime` splits the time. More `user_compute` points to the code, more `kernel_io` to system calls, and more `wait_idle` to locks, sleeps or blocking I/O.
-- `profiling.symbols` lists the time of each function on both versions. `[k]` marks a kernel function. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
+- `profiling.time_by_origin` splits the CPU time between the code of the project (`project`), its libraries and runtime (`library`), and the kernel (`kernel`). `unknown` is code without a name.
+- `profiling.project_functions` lists the functions of the repository. The time of each one includes the library and kernel functions that it calls, so start here to find what to change.
+- `profiling.symbols` lists the time of each function on both versions, without the functions that it calls. `origin` says whose code it is. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
 - If `symbols_truncated` is true, `--all-symbols` returns every row.
