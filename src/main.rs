@@ -2724,7 +2724,12 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "build_cmd": cfg.build,
                                 "bench_cmd": cfg.bench,
                                 "locked_paths": [],
-                                "hardware_profile": "default",
+                                // Internal test switch: sends the run to machines of one type.
+                                // Customers do not set it; `default` matches each machine.
+                                "hardware_profile": std::env::var("VERDICT_HARDWARE_PROFILE")
+                                    .ok()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or_else(|| "default".to_string()),
                                 "cores": cfg.cores,
                                 "rounds": effective_rounds,
                                 "timeout_sec": effective_timeout,
