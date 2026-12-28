@@ -42,7 +42,7 @@ The CLI prints the result and a link to a private report.
 
 Some things that are good to know before you start:
 
-- **Rounds.** Verdict runs both versions again in every round. You need at least 8 rounds to get a verdict.
+- **Rounds.** Verdict runs both versions again in every round. The default is 10. More rounds can show a smaller change.
 - **Your code.** Verdict uploads both versions to run them. It uploads the files that are in Git, and leaves out the files that Git ignores. [See what it uploads](https://verdict.build/docs/privacy).
 - **Cost.** Runs use the credits of your plan, and the Free plan gives you new credits every month. To limit what a command can cost, add for example `--max-usd 0.20`.
 - **Trying it out.** Add `--local` to test your commands on your own computer first. This uploads nothing and costs nothing.

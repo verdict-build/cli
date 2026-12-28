@@ -33,7 +33,7 @@ verdict bench main . --rounds 1 --json     # remote probe: how long is a round?
 verdict bench main . --rounds 10 --json    # the measurement
 ```
 
-Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 seconds, change the amount of work and probe again. Local time does not predict remote time. The default is 1 round, which gives no verdict.
+Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 seconds, change the amount of work and probe again. Local time does not predict remote time. The default is 10 rounds.
 
 A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
 
@@ -73,10 +73,9 @@ Read the JSON in this order. With several candidates, each entry in `results` ha
 | `Faster` | All below 0% | Keep the change |
 | `Slower` | All above 0% | Revert it, or find the cause with a profile |
 | `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
-| `Inconclusive` | Contains 0%, wider | Use `--rounds 20`, or do more work in each round |
-| `null` | None: fewer than 8 rounds | Make no claim. Run 10 rounds |
+| `Inconclusive` | Contains 0%, wider, or no range | Use more rounds (10, then 20), or do more work in each round |
 
-A negative `delta_pct` means that the candidate is faster. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
+A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.

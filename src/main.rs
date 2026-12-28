@@ -122,7 +122,7 @@ enum Cmd {
         /// Start the run, print its ID and return immediately.
         #[arg(long, visible_alias = "no-wait")]
         detach: bool,
-        /// How many times to run both versions. You need at least 8 rounds to get a verdict. Default: `rounds` in `verdict.toml`, or 1.
+        /// How many times to run both versions. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(long)]
         rounds: Option<u32>,
         /// How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: `log_retention` in `verdict.toml`, or the default of your plan.
@@ -2107,7 +2107,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     build: b.cloned().unwrap_or_default(),
                     bench: bn.clone(),
                     cores: cores.unwrap_or(1),
-                    rounds: rounds.unwrap_or(1),
+                    rounds: rounds.unwrap_or(verdict_cli::config::DEFAULT_ROUNDS),
                     timeout: *timeout,
                     log_retention: log_retention.clone(),
                     build_cache: !*no_build_cache,
@@ -2162,7 +2162,11 @@ fn run(cli: Cli) -> Result<(), String> {
             if cfg.rounds == 0 || cfg.rounds > 500 {
                 return Err(format!("Invalid `--rounds {}`: use 1 to 500.", cfg.rounds));
             }
-            let effective_rounds = cfg.rounds;
+            // A local run only checks that the commands work, so one round is enough.
+            let effective_rounds = match (*local, rounds) {
+                (true, None) => 1,
+                _ => cfg.rounds,
+            };
             if *fail_on_regression && effective_rounds < 8 {
                 return Err(format!(
                     "`--fail-on-regression` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
@@ -5093,7 +5097,9 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     } else {
         Value::Null
     };
-    let verdict_field = if has_ci && v["verdict_label"].is_string() {
+    let verdict_field = if !has_ci {
+        json!("Inconclusive")
+    } else if v["verdict_label"].is_string() {
         json!(verdict_cli::verdict_word(
             v["verdict_label"].as_str().unwrap_or_default(),
             v["ci99_low_pct"].as_f64().unwrap_or(f64::MIN),
@@ -5285,10 +5291,8 @@ fn run_result(job: &Value) -> String {
         return job["status"].as_str().unwrap_or("-").to_string();
     };
     // Only a clear change has a number.
-    if r["completed_rounds"].as_u64().is_some_and(|n| n < 8) {
-        return "too few rounds".into();
-    }
-    if !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
+    let short = r["completed_rounds"].as_u64().is_some_and(|n| n < 8);
+    if short || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
         return "no clear difference".into();
     }
     // The question mark says that the benchmark has a problem, so the change can be wrong.
@@ -5305,7 +5309,7 @@ fn fmt_result_summary(
     completed_rounds: u64,
 ) -> String {
     if completed_rounds < 8 {
-        return format!("Too few rounds ({completed_rounds} of 8 rounds for 99% confidence)");
+        return "No clear difference".into();
     }
     let ci_lo = ci_lo.max(-99.99);
     let ci_hi = ci_hi.max(-99.99);
@@ -5446,12 +5450,11 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
 }
 
 fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) -> Option<String> {
-    if completed_rounds <= 1 {
-        return Some("One round cannot give a verdict. Run again with `--rounds 10`.".into());
-    }
     if label != "Faster" && label != "Slower" {
         if completed_rounds < 8 {
-            return Some("A verdict needs at least 8 rounds. Run again with `--rounds 10`.".into());
+            return Some(
+                "More rounds can show a smaller change. Run again with `--rounds 10`.".into(),
+            );
         }
         let width = (ci_hi - ci_lo).abs();
         if width > 2.0 {

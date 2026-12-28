@@ -21,7 +21,7 @@ A run has two commands, `build` and `bench`.
 1. **`build` prepares the code.** It runs once for each version, and its time does not count. Compile, install packages and create input files here. If there is nothing to prepare, leave it empty. It must also work without a cache.
 2. **`bench` runs the benchmark.** It runs once for each version in every round. Verdict times the whole command, from the start of the process to its end. The version that goes first changes from round to round.
 
-You need at least 8 rounds to get a verdict, and 10 is a good number. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
+The default of 10 rounds is a good number. A 99% range needs at least 8. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
 
 You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time.
 
