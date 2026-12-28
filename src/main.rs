@@ -1355,7 +1355,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             println!(
-                "{:<28} {:<14} {:<6} {:<10} REPORT",
+                "{:<28} {:<19} {:<6} {:<10} REPORT",
                 "RUN ID", "RESULT", "CORES", "COST"
             );
             for j in &jobs {
@@ -1367,7 +1367,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .as_str()
                     .map(|s| format!("https://verdict.build/r/{s}"))
                     .unwrap_or_else(|| "-".into());
-                println!("{id:<28} {result:<14} {cores:<6} {cost:<10} {report}");
+                println!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
             }
             if has_more_remaining {
                 if let Some(t) = total {
@@ -5284,19 +5284,16 @@ fn run_result(job: &Value) -> String {
     let Some(delta) = r["delta_pct"].as_f64() else {
         return job["status"].as_str().unwrap_or("-").to_string();
     };
-    let doubt = r["problems"].as_u64().unwrap_or(0) > 0
-        || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower"));
-    // The question mark says that the change is not a verdict.
-    format!("{}{}", fmt_change(delta), if doubt { " ?" } else { "" })
-}
-
-/// The measured change against the baseline. It always has a number.
-fn fmt_change(pct: f64) -> String {
-    if pct.abs() > 0.05 {
-        fmt_delta_word(pct)
-    } else {
-        "0% change".into()
+    // Only a clear change has a number.
+    if r["completed_rounds"].as_u64().is_some_and(|n| n < 8) {
+        return "too few rounds".into();
     }
+    if !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
+        return "no clear difference".into();
+    }
+    // The question mark says that the benchmark has a problem, so the change can be wrong.
+    let doubt = r["problems"].as_u64().unwrap_or(0) > 0;
+    format!("{}{}", fmt_delta_word(delta), if doubt { " ?" } else { "" })
 }
 
 fn fmt_result_summary(
@@ -5308,10 +5305,7 @@ fn fmt_result_summary(
     completed_rounds: u64,
 ) -> String {
     if completed_rounds < 8 {
-        return format!(
-            "Too few rounds ({} · {ratio:.2}x · {completed_rounds} of 8 rounds for 99% confidence)",
-            fmt_change(delta_pct)
-        );
+        return format!("Too few rounds ({completed_rounds} of 8 rounds for 99% confidence)");
     }
     let ci_lo = ci_lo.max(-99.99);
     let ci_hi = ci_hi.max(-99.99);
@@ -5325,14 +5319,12 @@ fn fmt_result_summary(
             delta_pct, ci_lo, ci_hi
         ),
         _ if verdict_cli::verdict_word(label, ci_lo, ci_hi) == "No difference" => format!(
-            "No difference ({} · 99% confidence: {} to {})",
-            fmt_change(delta_pct),
+            "No difference (99% confidence: {} to {})",
             fmt_delta_word(ci_lo),
             fmt_delta_word(ci_hi)
         ),
         _ => format!(
-            "No clear difference ({} · 99% confidence: {} to {})",
-            fmt_change(delta_pct),
+            "No clear difference (99% confidence: {} to {})",
             fmt_delta_word(ci_lo),
             fmt_delta_word(ci_hi)
         ),
@@ -6583,7 +6575,7 @@ mod inline_log_tests {
         };
         assert_eq!(job("Faster", -45.12, 0), "45.1% faster");
         assert_eq!(job("Faster", -45.12, 1), "45.1% faster ?");
-        assert_eq!(job("Inconclusive", 0.01, 0), "0% change ?");
+        assert_eq!(job("Inconclusive", 0.4, 0), "no clear difference");
         assert_eq!(
             super::run_result(&serde_json::json!({"status": "failed", "result": null})),
             "failed"
