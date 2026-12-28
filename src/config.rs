@@ -216,8 +216,10 @@ fn default_base() -> String {
 fn default_cores() -> u32 {
     1
 }
+/// Fewer than 8 rounds give no 99% range, so the default is a number that can show a change.
+pub const DEFAULT_ROUNDS: u32 = 10;
 fn default_rounds() -> u32 {
-    1
+    DEFAULT_ROUNDS
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -627,7 +629,7 @@ impl RepoConfig {
             build,
             bench,
             cores,
-            rounds: 1,
+            rounds: default_rounds(),
             timeout: None,
             log_retention: None,
             build_cache,

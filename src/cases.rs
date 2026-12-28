@@ -120,7 +120,7 @@ fn case_json(name: &str, base: &BTreeMap<u32, f64>, head: &BTreeMap<u32, f64>) -
         ));
     } else {
         out["confidence_99"] = Value::Null;
-        out["verdict"] = Value::Null;
+        out["verdict"] = json!("Inconclusive");
     }
     out
 }
@@ -219,7 +219,10 @@ mod tests {
         assert_eq!(cases.len(), 3);
         assert_eq!(cases[0]["baseline_ns"], 2000.0);
         assert_eq!(cases[0]["speedup_ratio"], 2.0);
-        assert!(cases[0]["verdict"].is_null(), "one round gives no verdict");
+        assert_eq!(
+            cases[0]["verdict"], "Inconclusive",
+            "one round is too short"
+        );
         assert_eq!(cases[1]["name"], "a/very/long/criterion/name");
         assert_eq!(cases[1]["baseline_ns"], 1_500_000.0);
         assert_eq!(cases[2]["name"], "BM_Old/64");

@@ -56,7 +56,7 @@ fn case_row(case: &Value) -> Value {
             low.unwrap_or(f64::MIN),
             high.unwrap_or(f64::MAX),
         )),
-        false => Value::Null,
+        false => json!("Inconclusive"),
     };
     row
 }
@@ -75,16 +75,11 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     } else {
         rows.len().min(SHOWN_CASES)
     };
-    let too_few_rounds = rows
-        .iter()
-        .filter(|r| !r["only_in"].is_string() && r["rounds"].as_u64().unwrap_or(0) < 8)
-        .count();
     let mut summary = json!({
         "total": total.max(rows.len()),
         "faster": faster,
         "slower": slower,
-        "no_clear_change": rows.len() - faster - slower - one_side - too_few_rounds,
-        "too_few_rounds": too_few_rounds,
+        "no_clear_change": rows.len() - faster - slower - one_side,
         "only_in_one_version": one_side,
         "shown": shown,
     });
@@ -186,7 +181,7 @@ pub fn set_next_step(out: &mut Value) {
     } else if completed < 8 {
         json!({
             "action": "run_more_rounds",
-            "reason": "A verdict needs at least 8 rounds. Run the same command with `rounds` set to 10.",
+            "reason": "This run has no 99% range, because it is short. More rounds can show a smaller change. Run the same command with `rounds` set to 10.",
         })
     } else if !advice.is_empty() {
         json!({
@@ -257,14 +252,15 @@ mod tests {
     }
 
     #[test]
-    fn a_short_run_does_not_say_that_the_cases_have_no_change() {
+    fn a_short_run_has_no_clear_change_and_no_range() {
         let mut short = case("parse", "Inconclusive", 27.0);
         short["rounds"] = json!(1);
         let rows = receipt_cases(&json!({"cases": [short]})).unwrap();
         let mut out = json!({});
         add_cases(&mut out, rows, 1, false);
-        assert_eq!(out["cases_summary"]["no_clear_change"], 0);
-        assert_eq!(out["cases_summary"]["too_few_rounds"], 1);
+        assert_eq!(out["cases_summary"]["no_clear_change"], 1);
+        assert_eq!(out["cases"][0]["verdict"], "Inconclusive");
+        assert!(out["cases"][0]["confidence_99"].is_null());
     }
 
     #[test]

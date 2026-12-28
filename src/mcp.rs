@@ -235,7 +235,9 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     } else {
         Value::Null
     };
-    let verdict_field = if has_ci && v["verdict_label"].is_string() {
+    let verdict_field = if !has_ci {
+        json!("Inconclusive")
+    } else if v["verdict_label"].is_string() {
         json!(crate::verdict_word(
             v["verdict_label"].as_str().unwrap_or_default(),
             v["ci99_low_pct"].as_f64().unwrap_or(f64::MIN),
@@ -981,7 +983,7 @@ fn tool_definitions() -> Vec<Tool> {
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. Default: the name of the folder."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run both versions. Use 10 or more, because fewer than 8 rounds give no verdict. Default: from `verdict.toml`, or 1."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run both versions. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Several candidates share the limit equally. Default: no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
