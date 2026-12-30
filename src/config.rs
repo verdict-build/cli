@@ -1,6 +1,7 @@
 //! Repository configuration (`.verdict/config.toml`) and local user credentials.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -179,6 +180,83 @@ pub struct RepoConfig {
     /// The same as `--mount`, for each run. A relative path starts at the root of the repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount: Vec<String>,
+    /// The same as `--max-usd`, for each command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd: Option<f64>,
+    /// What `verdict bench` compares with when the command names no version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<Baseline>,
+    #[serde(default, skip_serializing_if = "Candidates::is_empty")]
+    pub candidates: Candidates,
+}
+
+/// Environment variables of one version.
+pub type Settings = BTreeMap<String, String>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Baseline {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Settings::is_empty")]
+    pub env: Settings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    #[serde(default, skip_serializing_if = "Settings::is_empty")]
+    pub env: Settings,
+}
+
+/// The candidates of `verdict.toml`, in the order of the file.
+#[derive(Clone, Debug, Default)]
+pub struct Candidates(pub Vec<(String, Candidate)>);
+
+impl Candidates {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn names(&self) -> String {
+        let names: Vec<&str> = self.0.iter().map(|(name, _)| name.as_str()).collect();
+        names.join(", ")
+    }
+}
+
+impl Serialize for Candidates {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(name, candidate)| (name, candidate)))
+    }
+}
+
+impl<'de> Deserialize<'de> for Candidates {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct InOrder;
+        impl<'de> serde::de::Visitor<'de> for InOrder {
+            type Value = Candidates;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table for each candidate, for example `[candidates.fast]`")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Candidates, A::Error> {
+                let mut out = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    out.push(entry);
+                }
+                Ok(Candidates(out))
+            }
+        }
+        d.deserialize_map(InOrder)
+    }
+}
+
+/// One version that `verdict.toml` names: the current files with their own settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NamedVersion {
+    pub name: String,
+    pub env: Settings,
 }
 
 fn default_build_cache() -> bool {
@@ -205,6 +283,95 @@ pub struct Credentials {
 }
 
 impl RepoConfig {
+    /// These commands with the default of every other setting.
+    pub fn new(build: String, bench: String) -> Self {
+        Self {
+            build,
+            bench,
+            cores: default_cores(),
+            rounds: default_rounds(),
+            timeout: None,
+            log_retention: None,
+            build_cache: default_build_cache(),
+            exclude: default_exclude_patterns(),
+            mount: Vec::new(),
+            max_usd: None,
+            baseline: None,
+            candidates: Candidates::default(),
+        }
+    }
+
+    /// The baseline and the candidates of `verdict.toml`. `only` names the candidates to run.
+    /// Without it, all of them run.
+    pub fn named_versions(
+        &self,
+        only: &[String],
+    ) -> Result<(NamedVersion, Vec<NamedVersion>), String> {
+        let Some(baseline) = &self.baseline else {
+            return Err(if self.candidates.is_empty() && only.is_empty() {
+                "Name the version to measure, for example `verdict bench main .` to compare your current files with `main`. Or add a `[baseline]` to `verdict.toml`."
+            } else {
+                "`verdict.toml` has no `[baseline]`. Add one with a `name`, so that Verdict knows what to compare the candidates with."
+            }
+            .into());
+        };
+        let version = |name: &str, env: &Settings| {
+            if name.trim().is_empty() || name.trim() != name || name.contains([',', '\n']) {
+                return Err(format!(
+                    "Invalid name `{name}` in `verdict.toml`. A name cannot be empty, have a comma, or start or end with a space."
+                ));
+            }
+            let vars: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            crate::with_env(&vars, "").map_err(|e| {
+                format!(
+                    "`{name}` in `verdict.toml`: {}",
+                    e.replace("`--env` name", "variable name")
+                )
+            })?;
+            Ok(NamedVersion {
+                name: name.to_string(),
+                env: env.clone(),
+            })
+        };
+        let base = version(&baseline.name, &baseline.env)?;
+        let all: Vec<NamedVersion> = self
+            .candidates
+            .0
+            .iter()
+            .map(|(name, candidate)| version(name, &candidate.env))
+            .collect::<Result<_, _>>()?;
+        if all.iter().any(|c| c.name == base.name) {
+            return Err(format!(
+                "`{}` is the baseline and also a candidate in `verdict.toml`. Give one of them another name.",
+                base.name
+            ));
+        }
+        if only.is_empty() {
+            return Ok((base, all));
+        }
+        let mut chosen: Vec<NamedVersion> = Vec::with_capacity(only.len());
+        for name in only.iter().map(|n| n.trim()) {
+            let Some(found) = all.iter().find(|c| c.name == name) else {
+                return Err(if name == base.name {
+                    format!(
+                        "`{name}` is the baseline, so it is in each run. Pass only candidates to `--candidates`."
+                    )
+                } else if all.is_empty() {
+                    "`verdict.toml` has no candidates.".into()
+                } else {
+                    format!(
+                        "`verdict.toml` has no candidate `{name}`. Use one of: {}.",
+                        self.candidates.names()
+                    )
+                });
+            };
+            if !chosen.contains(found) {
+                chosen.push(found.clone());
+            }
+        }
+        Ok((base, chosen))
+    }
+
     pub fn load(repo_root: &Path) -> Result<Option<Self>, String> {
         let (p, exists) = resolve_config_path(repo_root);
         if !exists {
@@ -234,17 +401,7 @@ impl RepoConfig {
             return Ok(cfg);
         }
         let (def_build, def_bench) = Self::suggest_defaults(repo_root);
-        Ok(Self {
-            build: def_build,
-            bench: def_bench,
-            cores: default_cores(),
-            rounds: default_rounds(),
-            timeout: None,
-            log_retention: None,
-            build_cache: default_build_cache(),
-            exclude: default_exclude_patterns(),
-            mount: Vec::new(),
-        })
+        Ok(Self::new(def_build, def_bench))
     }
 
     pub fn get_key(&self, key: &str) -> Result<String, String> {
@@ -265,8 +422,14 @@ impl RepoConfig {
             "build_cache" => Ok(self.build_cache.to_string()),
             "exclude" => Ok(self.exclude.join(",")),
             "mount" => Ok(self.mount.join(",")),
+            "max_usd" => Ok(self.max_usd.map_or("none".into(), |v| v.to_string())),
+            "baseline" => Ok(self
+                .baseline
+                .as_ref()
+                .map_or("none".into(), |b| b.name.clone())),
+            "candidates" => Ok(self.candidates.names()),
             _ => Err(format!(
-                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
             )),
         }
     }
@@ -327,6 +490,20 @@ impl RepoConfig {
                 "false" | "0" | "no" | "off" => self.build_cache = false,
                 _ => return Err("`build_cache` must be `true` or `false`.".into()),
             },
+            "max_usd" => {
+                self.max_usd = match value.trim() {
+                    "" | "none" | "off" => None,
+                    v => {
+                        let usd = v.parse().ok().filter(|v| (0.0001..=100_000.0).contains(v));
+                        Some(usd.ok_or("`max_usd` must be 0.0001 to 100000, or `none`.")?)
+                    }
+                }
+            }
+            "baseline" | "candidates" => {
+                return Err(format!(
+                    "`{key}` is a table. Edit it in `verdict.toml`, or run `verdict config unset {key}` to remove it."
+                ));
+            }
             "mount" => {
                 return Err(
                     "`mount` is a list. Edit it in `verdict.toml`, or run `verdict config unset mount` to remove it."
@@ -341,7 +518,7 @@ impl RepoConfig {
             }
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
                 ));
             }
         }
@@ -360,9 +537,12 @@ impl RepoConfig {
             "build_cache" => self.build_cache = default_build_cache(),
             "exclude" => self.exclude = default_exclude_patterns(),
             "mount" => self.mount = Vec::new(),
+            "max_usd" => self.max_usd = None,
+            "baseline" => self.baseline = None,
+            "candidates" => self.candidates = Candidates::default(),
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
                 ));
             }
         }
@@ -550,15 +730,9 @@ impl RepoConfig {
         );
 
         let cfg = Self {
-            build,
-            bench,
             cores,
-            rounds: default_rounds(),
-            timeout: None,
-            log_retention: None,
             build_cache,
-            exclude: default_exclude_patterns(),
-            mount: Vec::new(),
+            ..Self::new(build, bench)
         };
         let path = cfg.save(repo_root)?;
         eprintln!("Saved {}", path.display());

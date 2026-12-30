@@ -37,7 +37,19 @@ Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 second
 
 A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
 
-- `--env KEY=VALUE` sets a variable for `build` and `bench` on all versions, for example the amount of work.
+- To compare settings of the same code, for example libraries, runtimes or compiler options, name them in `verdict.toml`:
+
+  ```toml
+  [baseline]
+  name = "simdjson"
+  env = { JSON_LIBRARY = "simdjson" }
+
+  [candidates.yyjson]
+  env = { JSON_LIBRARY = "yyjson" }
+  ```
+
+  `verdict bench` runs all of them on the current files, and `verdict bench --candidates yyjson` runs only the ones that you name. With MCP, leave out `baseline`. Each candidate is a separate run with its own cost. `build` and `bench` get the variables of their version and must use them. Versions in the command, such as `verdict bench main .`, win over the file.
+- `--env KEY=VALUE` sets a variable for `build` and `bench` on all versions, for example the amount of work. It wins over the same variable in `verdict.toml`.
 - `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions. To use it in each run, add `mount = ["<path>:<subdir>"]` to `verdict.toml`. That path starts at the root of the repository.
 - `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
 - `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
@@ -123,7 +135,7 @@ With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `
 ## Protect the user
 
 - Secrets: a remote run uploads the files of both versions. The upload follows Git: it has every file that Git tracks, also a committed `.env` or key, and no file that Git ignores. For `.` and worktrees, it also has new files that Git does not track yet, except files that look like a secret. To upload such a new file, commit it or add a `!` pattern to `exclude` (`verdict.toml`), and only when the user confirms that it holds no secret. The files of a submodule are uploaded only if it is checked out (`git submodule update --init --recursive`). The JSON field `bundle.excluded_files` lists what was left out. The report shows commands and `--env` values, so never put a secret there.
-- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, and use it when they want a limit. The candidates share it evenly.
+- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, or `max_usd` in `verdict.toml` for each command, and use it when they want a limit. The candidates share it evenly.
 - Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
 - Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`.
 - CI: when the user wants a check on each pull request, run `verdict init-ci`. They add the `VERDICT_TOKEN` secret themselves.

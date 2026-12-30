@@ -42,6 +42,8 @@ The CLI prints the result and a link to a private report.
 
 To measure one version on its own, name only that version: `verdict bench main`. You get its time and its profile, without a comparison.
 
+To compare settings of the same code, for example two libraries, name them in `verdict.toml` and run `verdict bench`. See [Compare settings](https://verdict.build/docs/targets#compare-settings-of-the-same-code).
+
 Some things that are good to know before you start:
 
 - **Rounds.** Verdict runs each version again in every round. The default is 10. More rounds can show a smaller change.

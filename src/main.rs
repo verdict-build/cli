@@ -17,10 +17,10 @@ use verdict_cli::bundle::{
     DiffTarget, MountSpec, create_clean_bundle_targets_with_mounts, parse_config_mount,
     parse_diff_target, parse_mount_spec,
 };
-use verdict_cli::config::{
-    Credentials, RepoConfig, default_exclude_patterns, resolve_config_path, resolve_repo_root,
+use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
+use verdict_cli::local_run::{
+    TempWorkspace, detect_local_cpu_model, local_host_warning, run_local_diff,
 };
-use verdict_cli::local_run::{detect_local_cpu_model, local_host_warning, run_local_diff};
 use verdict_cli::mcp;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{PROFILE_MISSING, is_advice};
@@ -84,15 +84,24 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, as two runs\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, as two runs\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
-        /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree.
+        /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree. Without it, Verdict runs the baseline and the candidates of `verdict.toml`.
         #[arg(value_name = "BASELINE")]
-        base: String,
+        base: Option<String>,
         /// The version to test, written in the same way. You can list more than one: each one is a separate run against the baseline, with its own cost. Without a candidate, Verdict measures only the baseline.
         #[arg(value_name = "CANDIDATE")]
         candidates: Vec<String>,
+        /// Run only these candidates of `verdict.toml`, with commas between the names. Default: all of them.
+        #[arg(
+            help_heading = "What to compare",
+            long = "candidates",
+            value_name = "NAME,NAME",
+            value_delimiter = ',',
+            conflicts_with = "base"
+        )]
+        named: Vec<String>,
         /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
         #[arg(help_heading = "Build and benchmark", long)]
         build: Option<String>,
@@ -144,7 +153,7 @@ enum Cmd {
         /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
         #[arg(help_heading = "Limits", long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
-        /// The most that this command can cost, in US dollars. Several candidates share the limit equally. Default: no limit.
+        /// The most that this command can cost, in US dollars. Several candidates share the limit equally. Default: `max_usd` in `verdict.toml`, or no limit.
         #[arg(help_heading = "Limits", long)]
         max_usd: Option<f64>,
         /// Run on this computer, to check that your commands work. Nothing is uploaded and it costs nothing. Do not use these times to compare speed.
@@ -201,7 +210,7 @@ enum Cmd {
     },
     /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n  max_usd        The most that one command can cost, in US dollars (default: none)\n  baseline       What `verdict bench` compares with: a `name` and its `env`. To change it, edit the file\n  candidates     What `verdict bench` tests: a name and its `env` for each one. To change them, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
@@ -1112,15 +1121,11 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let (def_build, def_bench) = RepoConfig::suggest_defaults(&repo_root);
             let cfg = RepoConfig {
-                build: build.clone().unwrap_or(def_build),
-                bench: bench.clone().unwrap_or(def_bench),
                 cores: *cores,
-                rounds: verdict_cli::config::DEFAULT_ROUNDS,
-                timeout: None,
-                log_retention: None,
-                build_cache: true,
-                exclude: default_exclude_patterns(),
-                mount: Vec::new(),
+                ..RepoConfig::new(
+                    build.clone().unwrap_or(def_build),
+                    bench.clone().unwrap_or(def_bench),
+                )
             };
             let path = cfg.save(&repo_root)?;
             if cli.json {
@@ -1183,6 +1188,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     if !cfg.exclude.is_empty() {
                         println!("{:<15}{}", "exclude", cfg.exclude.join(", "));
+                    }
+                    if !cfg.mount.is_empty() {
+                        println!("{:<15}{}", "mount", cfg.mount.join(", "));
+                    }
+                    if let Some(usd) = cfg.max_usd {
+                        println!("{:<15}{usd}", "max_usd");
+                    }
+                    if cfg.baseline.is_some() {
+                        println!("{:<15}{}", "baseline", cfg.get_key("baseline")?);
+                    }
+                    if !cfg.candidates.is_empty() {
+                        println!("{:<15}{}", "candidates", cfg.get_key("candidates")?);
                     }
                     Ok(())
                 }
@@ -2094,6 +2111,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Cmd::Bench {
             base,
             candidates,
+            named,
             build,
             build_file,
             bench,
@@ -2146,12 +2164,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 .iter()
                 .map(|m| parse_mount_spec(&cwd, m))
                 .collect::<Result<_, _>>()?;
+            let existing = RepoConfig::load(&repo_root)?;
+            // The versions that the command names win over the ones of the file.
+            let from_file = match base {
+                Some(_) => None,
+                None => Some(match &existing {
+                    Some(file) => file.named_versions(named)?,
+                    None => RepoConfig::new(String::new(), String::new()).named_versions(named)?,
+                }),
+            };
             let api_and_upload = if *local {
                 None
             } else {
                 Some(resolve_client(&cli)?)
             };
-            let existing = RepoConfig::load(&repo_root)?;
             let cfg = match (existing, build_resolved.as_ref(), bench_resolved.as_ref()) {
                 (Some(mut c), b, bn) => {
                     if let Some(v) = b {
@@ -2172,15 +2198,12 @@ fn run(cli: Cli) -> Result<(), String> {
                     c
                 }
                 (None, b, Some(bn)) => RepoConfig {
-                    build: b.cloned().unwrap_or_default(),
-                    bench: bn.clone(),
                     cores: cores.unwrap_or(1),
                     rounds: rounds.unwrap_or(verdict_cli::config::DEFAULT_ROUNDS),
                     timeout: *timeout,
                     log_retention: log_retention.clone(),
                     build_cache: !*no_build_cache,
-                    exclude: default_exclude_patterns(),
-                    mount: Vec::new(),
+                    ..RepoConfig::new(b.cloned().unwrap_or_default(), bn.clone())
                 },
                 (None, _, None) => {
                     if std::io::stdin().is_terminal() {
@@ -2209,7 +2232,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             // Syntax-only input validation (all plan/credit/quota rules are enforced exclusively by the API service)
-            if base.trim().is_empty() {
+            if base.as_ref().is_some_and(|b| b.trim().is_empty()) {
                 return Err(
                     "The baseline is empty. Pass a git ref, `.` or the path of a git worktree."
                         .into(),
@@ -2232,6 +2255,14 @@ fn run(cli: Cli) -> Result<(), String> {
             cfg.bench = verdict_cli::with_env(env, &cfg.bench)?;
             if !cfg.build.trim().is_empty() {
                 cfg.build = verdict_cli::with_env(env, &cfg.build)?;
+            }
+            if from_file.is_some() {
+                // After this line come the variables of `--env`, so they win over the file.
+                let read = format!(". ./{} || exit 1\n", verdict_cli::SETTINGS_FILE);
+                cfg.bench.insert_str(0, &read);
+                if !cfg.build.trim().is_empty() {
+                    cfg.build.insert_str(0, &read);
+                }
             }
             let cfg = cfg;
             if cfg.rounds == 0 || cfg.rounds > 500 {
@@ -2301,8 +2332,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     ));
                 }
             }
-            let max_microusd_validated = match max_usd {
-                Some(u) => Some(parse_max_usd_microusd(*u)?),
+            let max_microusd_validated = match max_usd.or(cfg.max_usd) {
+                Some(u) => Some(parse_max_usd_microusd(u)?),
                 None => None,
             };
             if *detach && *local {
@@ -2316,7 +2347,10 @@ fn run(cli: Cli) -> Result<(), String> {
             }
 
             // Without a candidate, the run measures the baseline on its own.
-            let one_version = candidates.is_empty();
+            let one_version = match &from_file {
+                Some((_, chosen)) => chosen.is_empty(),
+                None => candidates.is_empty(),
+            };
             if one_version && gate.is_some() {
                 return Err(
                     "`--fail-on-regression` and `--fail-on-metric` compare two versions. Add a candidate, for example `verdict bench main .`."
@@ -2335,11 +2369,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     deduped_candidates.push(norm);
                 }
             }
+            let candidate_count = match &from_file {
+                Some((_, chosen)) => chosen.len(),
+                None => deduped_candidates.len(),
+            };
             // M-04: Enforce at least $0.0001 (100 micro-USD) per candidate so tiny caps cannot
             // exceed the total ceiling or spin up unbilled micro-runs.
             let per_cand_max_microusd = match max_microusd_validated {
                 Some(total) => {
-                    let count = deduped_candidates.len().max(1) as u64;
+                    let count = candidate_count.max(1) as u64;
                     let min_total = count.saturating_mul(100);
                     if total < min_total {
                         return Err(format!(
@@ -2411,19 +2449,23 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 // Fail fast on the plan candidate limit before packaging the bundles. The limit
                 // comes from the server's plan list; the server also enforces it.
-                if deduped_candidates.len() > 1
+                if candidate_count > 1
                     && let Ok(plans) = api.get_json::<Value>("/v1/plans")
                     && let Some(max) = plans["plans"]
                         .as_array()
                         .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(plan)))
                         .and_then(|p| p["max_candidates"].as_u64())
-                    && deduped_candidates.len() as u64 > max
+                    && candidate_count as u64 > max
                 {
                     return Err(format!(
-                        "Your {} plan supports up to {max} candidate{} in one command, not {}. Use fewer candidates, or run `verdict plans` to compare the plans.",
+                        "Your {} plan supports up to {max} candidate{} in one command, not {candidate_count}. {}, or run `verdict plans` to compare the plans.",
                         title_plan(plan),
                         if max == 1 { "" } else { "s" },
-                        deduped_candidates.len()
+                        if from_file.is_some() {
+                            "Choose some with `--candidates`"
+                        } else {
+                            "Use fewer candidates"
+                        }
                     ));
                 }
             }
@@ -2439,6 +2481,7 @@ fn run(cli: Cli) -> Result<(), String> {
             struct Side {
                 label: String,
                 target: DiffTarget,
+                mounts: Vec<MountSpec>,
             }
             impl Side {
                 fn label(&self) -> &str {
@@ -2450,18 +2493,45 @@ fn run(cli: Cli) -> Result<(), String> {
                 Side {
                     label: target.label().to_string(),
                     target,
+                    mounts: all_mounts.clone(),
                 }
             };
-            let base_target = version(base);
-            let candidate_targets: Vec<Side> = if one_version {
-                // The upload has the only version two times, and git stores its files one time.
-                vec![Side {
-                    label: String::new(),
-                    ..version(base)
-                }]
-            } else {
-                deduped_candidates.iter().map(|raw| version(raw)).collect()
+            // The files with the settings of each version. The folder goes away after the run.
+            let settings_dir;
+            let (base_target, mut candidate_targets): (Side, Vec<Side>) = match &from_file {
+                None => {
+                    let base = base.as_deref().unwrap_or(".");
+                    let candidates = deduped_candidates.iter().map(|raw| version(raw));
+                    (version(base), candidates.collect())
+                }
+                Some((baseline, chosen)) => {
+                    settings_dir = TempWorkspace::create("settings")?;
+                    let mut sides = Vec::with_capacity(chosen.len() + 1);
+                    for (i, named) in std::iter::once(baseline).chain(chosen).enumerate() {
+                        let vars: Vec<String> =
+                            named.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        let source = settings_dir.root.join(i.to_string());
+                        fs::write(&source, verdict_cli::with_env(&vars, "")?)
+                            .map_err(|e| format!("Could not write a temporary file: {e}"))?;
+                        let mut side = version(".");
+                        side.label = named.name.clone();
+                        side.mounts.push(MountSpec {
+                            source,
+                            dest_subdir: verdict_cli::SETTINGS_FILE.into(),
+                        });
+                        sides.push(side);
+                    }
+                    (sides.remove(0), sides)
+                }
             };
+            if one_version {
+                // The upload has the only version two times, and git stores its files one time.
+                candidate_targets.push(Side {
+                    label: String::new(),
+                    target: base_target.target.clone(),
+                    mounts: base_target.mounts.clone(),
+                });
+            }
 
             if interactive {
                 let target_desc = if one_version {
@@ -2504,6 +2574,40 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 safe_eprintln(&cfg_line);
                 bench_header_lines.push(cfg_line);
+                if let Some((baseline, chosen)) = &from_file {
+                    let mut lines = Vec::new();
+                    for named in std::iter::once(baseline).chain(chosen) {
+                        let vars: Vec<String> =
+                            named.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        lines.push(format!("✓ Settings    {}: {}", named.name, vars.join(" ")));
+                        if named != baseline && named.env == baseline.env {
+                            lines.push(format!(
+                                "⚠ Note        `{}` and `{}` have the same settings, so they are the same version.",
+                                baseline.name, named.name
+                            ));
+                        }
+                    }
+                    let names: std::collections::BTreeSet<&String> = std::iter::once(baseline)
+                        .chain(chosen)
+                        .flat_map(|named| named.env.keys())
+                        .collect();
+                    for name in names {
+                        // A mounted folder can use the variable too, and it is not searched.
+                        if all_mounts.is_empty()
+                            && !cfg.build.contains(name.as_str())
+                            && !cfg.bench.contains(name.as_str())
+                            && verdict_cli::bundle::no_file_has(&repo_root, name)
+                        {
+                            lines.push(format!(
+                                "⚠ Note        No command and no file of your project uses `{name}`. Check the name, unless one of your tools reads it."
+                            ));
+                        }
+                    }
+                    for line in lines {
+                        safe_eprintln(&line);
+                        bench_header_lines.push(line);
+                    }
+                }
                 if !cfg.mount.is_empty() {
                     let line =
                         format!("✓ Mounts      {} (from verdict.toml)", cfg.mount.join(", "));
@@ -2543,7 +2647,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     &base_target.target,
                     &target.target,
                     &effective_excludes,
-                    [&all_mounts, &all_mounts],
+                    [&base_target.mounts, &target.mounts],
                     &tmp_bundle,
                 )
                 .inspect_err(|_| {

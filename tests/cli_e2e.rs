@@ -1134,6 +1134,132 @@ fn one_version_runs_without_a_comparison() {
 }
 
 #[test]
+fn verdict_toml_names_the_baseline_and_the_candidates() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-named-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+    let bench = |token: &str, args: &[&str]| {
+        posts.lock().unwrap().clear();
+        let args = [&["bench"], args, &["--detach"]].concat();
+        let out = run_verdict(api, token, &repo, &args);
+        let jobs: Vec<Value> = posts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/v1/jobs")
+            .map(|(_, body)| body.clone())
+            .collect();
+        (stderr_of(&out), jobs)
+    };
+    let labels = |jobs: &[Value]| -> Vec<(String, String)> {
+        let label = |job: &Value, key: &str| job[key].as_str().unwrap().to_string();
+        jobs.iter()
+            .map(|j| (label(j, "base_label"), label(j, "head_label")))
+            .collect()
+    };
+    let pairs = |names: &[(&str, &str)]| -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect()
+    };
+
+    // Without a baseline in the file, the command must name a version.
+    let (err, jobs) = bench(TOKEN_PRO, &[]);
+    assert!(err.contains("Name the version to measure"), "{err}");
+    assert!(jobs.is_empty());
+
+    let config = repo.join(".verdict/verdict.toml");
+    let saved = fs::read_to_string(&config).unwrap();
+    let only_baseline = format!(
+        "{saved}max_usd = 2\n[baseline]\nname = \"simdjson\"\nenv = {{ LIB = \"simdjson\" }}\n"
+    );
+    fs::write(&config, &only_baseline).unwrap();
+    let (err, jobs) = bench(TOKEN_PRO, &[]);
+    assert_eq!(labels(&jobs), pairs(&[("simdjson", "")]), "{err}");
+    assert_eq!(jobs[0]["max_microusd"], 2_000_000);
+    assert!(
+        err.contains("No command and no file of your project uses `LIB`"),
+        "{err}"
+    );
+
+    fs::write(
+        &config,
+        format!(
+            "{only_baseline}[candidates.yyjson]\nenv = {{ LIB = \"yyjson\" }}\n[candidates.rapidjson]\nenv = {{ LIB = \"rapid json\", BUF = \"1\" }}\n"
+        ),
+    )
+    .unwrap();
+    fs::write(repo.join("lib.txt"), "LIB BUF\n").unwrap();
+    let (err, jobs) = bench(TOKEN_PRO, &["--env", "N=5"]);
+    // The candidates keep the order of the file.
+    let both = pairs(&[("simdjson", "yyjson"), ("simdjson", "rapidjson")]);
+    assert_eq!(labels(&jobs), both, "{err}");
+    assert!(!err.contains("No command and no file"), "{err}");
+    assert!(err.contains("rapidjson: BUF=1 LIB=rapid json"), "{err}");
+    assert_eq!(jobs[0]["max_microusd"], 1_000_000);
+    for (key, command) in [("build_cmd", "true"), ("bench_cmd", "sh bench.sh")] {
+        let expected = format!(". ./.verdict-settings || exit 1\nexport N='5'\n{command}");
+        assert_eq!(jobs[1][key], expected.as_str());
+    }
+
+    let (err, jobs) = bench(TOKEN_PRO, &["--candidates", "rapidjson", "--max-usd", "1"]);
+    assert_eq!(labels(&jobs), pairs(&[("simdjson", "rapidjson")]), "{err}");
+    assert_eq!(jobs[0]["max_microusd"], 1_000_000);
+
+    // Versions in the command win over the file.
+    let (err, jobs) = bench(TOKEN_PRO, &["main", "opt"]);
+    assert_eq!(labels(&jobs), pairs(&[("main", "opt")]), "{err}");
+    assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
+
+    for (args, part) in [
+        (
+            &["--candidates", "nope"][..],
+            "Use one of: yyjson, rapidjson.",
+        ),
+        (&["--candidates", "simdjson"], "`simdjson` is the baseline"),
+        (&["main", "--candidates", "yyjson"], "cannot be used with"),
+    ] {
+        let (err, jobs) = bench(TOKEN_PRO, args);
+        assert!(err.contains(part), "{part}: {err}");
+        assert!(jobs.is_empty());
+    }
+    let (err, _) = bench(TOKEN_FREE, &[]);
+    assert!(err.contains("Choose some with `--candidates`"), "{err}");
+
+    // MCP: without `baseline`, `candidates` holds names of the file.
+    posts.lock().unwrap().clear();
+    let call = |id, extra: Value| {
+        let mut args = json!({"repo_path": repo.to_str().unwrap()});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let call = json!({"name": "verdict_bench", "arguments": args});
+        (id, "tools/call", call)
+    };
+    let calls = [call(1, json!({"candidates": ["yyjson"]}))];
+    let replies = mcp_exchange(api, TOKEN_PRO, &calls);
+    let queued = tool_json(&replies[&1]);
+    assert_eq!(queued["baseline"], "simdjson", "{queued}");
+    assert_eq!(queued["candidate"], "yyjson");
+
+    let get = |key: &str| {
+        stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["config", "get", key]))
+            .trim()
+            .to_string()
+    };
+    // A change of another key keeps the versions and their order.
+    let set = ["config", "set", "rounds", "20"];
+    assert!(run_verdict(api, TOKEN_PRO, &repo, &set).status.success());
+    assert_eq!(get("baseline"), "simdjson");
+    assert_eq!(get("candidates"), "yyjson, rapidjson");
+    assert_eq!(get("max_usd"), "2");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn balance_and_bench_limits_follow_the_plan() {
     let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-plans-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1456,7 +1582,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
     );
     let schema = &bench["inputSchema"];
-    assert_eq!(schema["required"], json!(["repo_path", "baseline"]));
+    assert_eq!(schema["required"], json!(["repo_path"]));
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["wait"]["default"], false);
     assert_eq!(schema["properties"]["build_cache"]["default"], true);

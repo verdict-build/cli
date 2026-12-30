@@ -478,6 +478,10 @@ pub fn run_error(run_id: &str, err: String) -> String {
     }
 }
 
+/// The file that each version gets when `verdict.toml` names the versions. It sets the variables
+/// of that version. The build and the benchmark read it, so all versions have the same commands.
+pub const SETTINGS_FILE: &str = ".verdict-settings";
+
 /// Put `KEY=VALUE` settings in front of a command, so that both sides get the same values and
 /// the report shows them.
 pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {

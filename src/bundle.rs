@@ -405,6 +405,25 @@ pub fn parse_config_mount(repo_root: &Path, raw: &str) -> Result<MountSpec, Stri
     Ok(mount)
 }
 
+/// True if git searched the files of the repository and no file has this word. `verdict.toml`
+/// does not count, because it is the file that sets the variable.
+pub fn no_file_has(repo_root: &Path, word: &str) -> bool {
+    Command::new("git")
+        .args([
+            "grep",
+            "--untracked",
+            "-qFwe",
+            word,
+            "--",
+            ":/",
+            ":(exclude,glob)**/verdict.toml",
+        ])
+        .current_dir(repo_root)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|st| st.code() == Some(1))
+}
+
 fn collect_plain_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
     for entry in
         fs::read_dir(cur).map_err(|e| format!("Could not read `{}`: {e}", cur.display()))?
