@@ -272,7 +272,7 @@ pub fn snapshot_current_installed_skills(repo_root: Option<&Path>) {
 }
 
 fn prompt_yes_no(prompt: &str) -> bool {
-    eprint!("{prompt}");
+    crate::errp!("{prompt}");
     let _ = io::stderr().flush();
     let mut line = String::new();
     if io::stdin().lock().read_line(&mut line).is_err() {
@@ -344,13 +344,13 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                 let should_overwrite = if opts.force {
                     true
                 } else if opts.interactive && !opts.as_json {
-                    eprintln!(
+                    crate::errln!(
                         "\nYou changed these files of the skill `{}` in {}:",
                         skill.name,
                         dir.display()
                     );
                     for p in &modified_files {
-                        eprintln!("  • {}", p.display());
+                        crate::errln!("  • {}", p.display());
                     }
                     prompt_yes_no(&format!(
                         "Replace them with the files of Verdict v{CURRENT_VERSION}? [y/N]: "
@@ -373,9 +373,9 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
                     let dir_s = dir.display().to_string();
                     if !opts.as_json {
                         if opts.interactive {
-                            eprintln!("Kept your changes in {dir_s}.");
+                            crate::errln!("Kept your changes in {dir_s}.");
                         } else {
-                            eprintln!(
+                            crate::errln!(
                                 "Kept your changes to the skill `{}` in {dir_s}. To replace them, run `verdict skill sync --force`.",
                                 skill.name
                             );
@@ -392,7 +392,7 @@ pub fn sync_installed_skills(opts: &SyncOptions) -> Result<SyncReport, String> {
             if let Some(paths) = updated_by_skill.get(skill.name)
                 && !paths.is_empty()
             {
-                println!(
+                crate::outln!(
                     "Updated the skill `{}` to v{CURRENT_VERSION} in {}",
                     skill.name,
                     format_dir_list(paths)
@@ -434,9 +434,9 @@ pub fn install_skills(
         }
         if !modified_all.is_empty() {
             if interactive && !as_json {
-                eprintln!("You changed these skill files:");
+                crate::errln!("You changed these skill files:");
                 for p in &modified_all {
-                    eprintln!("  • {}", p.display());
+                    crate::errln!("  • {}", p.display());
                 }
                 if !prompt_yes_no(&format!(
                     "Replace them with the files of Verdict v{CURRENT_VERSION}? [y/N]: "
@@ -461,7 +461,7 @@ pub fn install_skills(
             let dir_s = dir.display().to_string();
             installed.push(dir_s.clone());
             if !as_json {
-                println!("Installed {dir_s}");
+                crate::outln!("Installed {dir_s}");
             }
         }
     }

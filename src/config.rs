@@ -679,7 +679,7 @@ impl RepoConfig {
         let mut stdin = io::stdin().lines();
 
         let mut read_prompt = |prompt: &str| -> Result<String, String> {
-            eprint!("{prompt}");
+            crate::errp!("{prompt}");
             let _ = io::stderr().flush();
             match stdin.next() {
                 Some(Ok(s)) => Ok(s.trim().to_string()),
@@ -735,7 +735,7 @@ impl RepoConfig {
             ..Self::new(build, bench)
         };
         let path = cfg.save(repo_root)?;
-        eprintln!("Saved {}", path.display());
+        crate::errln!("Saved {}", path.display());
         Ok(cfg)
     }
 

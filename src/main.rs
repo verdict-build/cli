@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
@@ -23,7 +24,10 @@ use verdict_cli::local_run::{
 };
 use verdict_cli::mcp;
 use verdict_cli::update::{self, UpdateOptions};
-use verdict_cli::{PROFILE_MISSING, comparison_url, is_advice};
+use verdict_cli::{
+    PROFILE_MISSING, comparison_url, errln, errp, is_about_benchmark, is_advice, is_final, outln,
+    outp, run_status,
+};
 
 const CLI_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -752,40 +756,40 @@ impl AdditionalUsage {
 /// Print the full additional usage state (`verdict plan usage`).
 fn print_additional_usage(u: &AdditionalUsage) {
     const W: usize = 24;
-    println!("{:<W$}{}", "Additional usage", u.state_words());
+    outln!("{:<W$}{}", "Additional usage", u.state_words());
     let no_amounts = u.accrued_microusd + u.pending_microusd + u.failed_microusd == 0;
     if u.state == "unavailable" && no_amounts {
         // The limits and the amounts have no meaning for an account that cannot use it.
-        println!("\n{}", u.next_action());
+        outln!("\n{}", u.next_action());
         return;
     }
     if u.limit_usd > 0 {
-        println!(
+        outln!(
             "{:<W$}{} for each block",
             "Limit",
             fmt_whole_usd(u.limit_usd)
         );
     } else {
-        println!("{:<W$}Not set", "Limit");
+        outln!("{:<W$}Not set", "Limit");
     }
-    println!(
+    outln!(
         "{:<W$}{} (contact support for a higher limit)",
         "Largest limit",
         fmt_whole_usd(u.max_limit_usd)
     );
     if u.limit_usd > 0 {
-        println!(
+        outln!(
             "{:<W$}{} of {} used",
             "Open block",
             fmt_usd(u.accrued_microusd),
             fmt_whole_usd(u.limit_usd)
         );
     } else {
-        println!("{:<W$}{} used", "Open block", fmt_usd(u.accrued_microusd));
+        outln!("{:<W$}{} used", "Open block", fmt_usd(u.accrued_microusd));
     }
-    println!("{:<W$}{}", "In payment", fmt_usd(u.pending_microusd));
+    outln!("{:<W$}{}", "In payment", fmt_usd(u.pending_microusd));
     if u.failed_microusd > 0 {
-        println!("{:<W$}{}", "Failed payment", fmt_usd(u.failed_microusd));
+        outln!("{:<W$}{}", "Failed payment", fmt_usd(u.failed_microusd));
     }
     let auto = if u.auto_continue {
         format!(
@@ -798,15 +802,15 @@ fn print_additional_usage(u: &AdditionalUsage) {
     } else {
         "Off (available after your first renewal payment)".to_string()
     };
-    println!("{:<W$}{auto}", "Continue automatically");
-    println!(
+    outln!("{:<W$}{auto}", "Continue automatically");
+    outln!(
         "{:<W$}{} of additional usage · {} full block{}",
         "This billing period",
         fmt_usd(u.period_microusd),
         u.period_blocks,
         if u.period_blocks == 1 { "" } else { "s" }
     );
-    println!("\n{}", u.next_action());
+    outln!("\n{}", u.next_action());
 }
 
 /// Print the credit rows of a balance object, and the additional usage row on a paid plan.
@@ -814,7 +818,7 @@ fn print_credit_rows(bal: &Value, width: usize) {
     let plan = bal["plan"].as_str().unwrap_or("free");
     let rate = bal["rate_microusd_per_core_min"].as_u64().unwrap_or(2_500) as f64;
     let row = |label: &str, micro: i64, note: String| {
-        println!(
+        outln!(
             "{:<width$}{} core-min ({}){note}",
             label,
             fmt_core_min((micro.max(0) as f64) / rate.max(1.0)),
@@ -843,9 +847,9 @@ fn print_credit_rows(bal: &Value, width: usize) {
     }
     if is_paid_plan(plan) {
         let usage = AdditionalUsage::from_json(&bal["additional_usage"]);
-        println!("{:<width$}{}", "Additional usage", usage.summary());
+        outln!("{:<width$}{}", "Additional usage", usage.summary());
         if plan == "pro" && usage.period_microusd > MAX_PLAN_OFFER_MICROUSD {
-            println!(
+            outln!(
                 "\nYou used {} of additional usage in this billing period. The Max plan costs less at this usage. Run `verdict plan subscribe max`.",
                 fmt_usd(usage.period_microusd)
             );
@@ -887,22 +891,6 @@ fn try_open_browser(url: &str) {
     let _ = Command::new("xdg-open").arg(url).spawn();
 }
 
-fn safe_println(s: &str) {
-    let mut out = io::stdout().lock();
-    let _ = writeln!(out, "{s}");
-}
-
-fn safe_eprintln(s: &str) {
-    let mut err = io::stderr().lock();
-    let _ = writeln!(err, "{s}");
-}
-
-fn safe_eprint(s: &str) {
-    let mut err = io::stderr().lock();
-    let _ = write!(err, "{s}");
-    let _ = err.flush();
-}
-
 /// The client for a public answer. It uses the sign-in only if there is one.
 fn client_without_sign_in(cli: &Cli) -> ApiClient {
     match resolve_client(cli) {
@@ -917,12 +905,8 @@ fn client_without_sign_in(cli: &Cli) -> ApiClient {
 fn print_image(image: &Value) {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let list = |key: &str| image[key].as_array().cloned().unwrap_or_default();
-    safe_println(&format!(
-        "{:<18}{}",
-        "Image version",
-        text(&image["version"])
-    ));
-    safe_println(&format!("{:<18}{}", "Operating system", text(&image["os"])));
+    outln!("{:<18}{}", "Image version", text(&image["version"]));
+    outln!("{:<18}{}", "Operating system", text(&image["os"]));
     let tools = list("tools");
     let width = tools
         .iter()
@@ -933,23 +917,19 @@ fn print_image(image: &Value) {
     for tool in &tools {
         if text(&tool["group"]) != group {
             group = text(&tool["group"]);
-            safe_println(&format!("\n{group}"));
+            outln!("\n{group}");
         }
-        safe_println(&format!(
+        outln!(
             "  {:<width$}  {}",
             text(&tool["name"]),
             text(&tool["version"])
-        ));
+        );
     }
     let packages = list("packages");
     if !packages.is_empty() {
-        safe_println("\nOther packages of the operating system");
+        outln!("\nOther packages of the operating system");
         for package in &packages {
-            safe_println(&format!(
-                "  {} {}",
-                text(&package["name"]),
-                text(&package["version"])
-            ));
+            outln!("  {} {}", text(&package["name"]), text(&package["version"]));
         }
     }
 }
@@ -1066,7 +1046,7 @@ fn sanitize_run_json(j: &Value) -> Value {
         "run_id": run_id,
         "repo": j["repo"],
         "baseline": base,
-        "status": j["status"],
+        "status": run_status(j),
         "cores": j["cores"],
         "rounds": j["rounds"],
         "cost_usd": cost_usd,
@@ -1123,7 +1103,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             let path = cfg.save(&repo_root)?;
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "path": path.display().to_string(),
@@ -1132,7 +1112,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!("Saved {}", path.display());
+                outln!("Saved {}", path.display());
             }
             Ok(())
         }
@@ -1142,15 +1122,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 ConfigCmd::Path => {
                     let (p, exists) = resolve_config_path(&repo_root);
                     if cli.json {
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
                                 "path": p.display().to_string(),
                                 "exists": exists,
                             }))
-                            .unwrap(),
+                            .unwrap()
                         );
                     } else {
-                        safe_println(&p.display().to_string());
+                        outln!("{}", p.display().to_string());
                     }
                     Ok(())
                 }
@@ -1161,39 +1142,40 @@ fn run(cli: Cli) -> Result<(), String> {
                     })?;
                     if cli.json {
                         let (p, _) = resolve_config_path(&repo_root);
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
                                 "path": p.display().to_string(),
                                 "config": cfg,
                             }))
-                            .unwrap(),
+                            .unwrap()
                         );
                         return Ok(());
                     }
-                    println!("{:<15}{}", "build", cfg.build);
-                    println!("{:<15}{}", "bench", cfg.bench);
-                    println!("{:<15}{}", "cores", cfg.cores);
-                    println!("{:<15}{}", "rounds", cfg.rounds);
+                    outln!("{:<15}{}", "build", cfg.build);
+                    outln!("{:<15}{}", "bench", cfg.bench);
+                    outln!("{:<15}{}", "cores", cfg.cores);
+                    outln!("{:<15}{}", "rounds", cfg.rounds);
                     if let Some(t) = cfg.timeout.filter(|&v| v > 0) {
-                        println!("{:<15}{t}s", "timeout");
+                        outln!("{:<15}{t}s", "timeout");
                     }
                     if let Some(ref lr) = cfg.log_retention {
-                        println!("{:<15}{lr}", "log_retention");
+                        outln!("{:<15}{lr}", "log_retention");
                     }
                     if !cfg.exclude.is_empty() {
-                        println!("{:<15}{}", "exclude", cfg.exclude.join(", "));
+                        outln!("{:<15}{}", "exclude", cfg.exclude.join(", "));
                     }
                     if !cfg.mount.is_empty() {
-                        println!("{:<15}{}", "mount", cfg.mount.join(", "));
+                        outln!("{:<15}{}", "mount", cfg.mount.join(", "));
                     }
                     if let Some(usd) = cfg.max_usd {
-                        println!("{:<15}{usd}", "max_usd");
+                        outln!("{:<15}{usd}", "max_usd");
                     }
                     if cfg.baseline.is_some() {
-                        println!("{:<15}{}", "baseline", cfg.get_key("baseline")?);
+                        outln!("{:<15}{}", "baseline", cfg.get_key("baseline")?);
                     }
                     if !cfg.candidates.is_empty() {
-                        println!("{:<15}{}", "candidates", cfg.get_key("candidates")?);
+                        outln!("{:<15}{}", "candidates", cfg.get_key("candidates")?);
                     }
                     Ok(())
                 }
@@ -1204,12 +1186,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     })?;
                     let val = cfg.get_key(key)?;
                     if cli.json {
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({"key": key, "value": val}))
-                                .unwrap(),
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({"key": key, "value": val}))
+                                .unwrap()
                         );
                     } else {
-                        safe_println(&val);
+                        outln!("{}", val);
                     }
                     Ok(())
                 }
@@ -1226,16 +1209,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     let saved = cfg.save(&repo_root)?;
                     let new_val = cfg.get_key(key)?;
                     if cli.json {
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
                                 "path": saved.display().to_string(),
                                 "key": key,
                                 "value": new_val,
                             }))
-                            .unwrap(),
+                            .unwrap()
                         );
                     } else {
-                        println!("{:<15}{new_val}", key);
+                        outln!("{:<15}{new_val}", key);
                     }
                     Ok(())
                 }
@@ -1245,16 +1229,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     let saved = cfg.save(&repo_root)?;
                     let new_val = cfg.get_key(key)?;
                     if cli.json {
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
                                 "path": saved.display().to_string(),
                                 "key": key,
                                 "value": new_val,
                             }))
-                            .unwrap(),
+                            .unwrap()
                         );
                     } else {
-                        println!("{:<15}{new_val}", key);
+                        outln!("{:<15}{new_val}", key);
                     }
                     Ok(())
                 }
@@ -1273,14 +1258,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let mut interval = start["interval"].as_u64().unwrap_or(5).max(1);
             let expires_in = start["expires_in"].as_u64().unwrap_or(300);
 
-            eprintln!("Sign in to Verdict\n");
-            eprintln!("  Code:  {code}\n");
-            eprintln!("Open this page and confirm that it shows the same code:");
-            eprintln!("  {complete_uri}\n");
+            errln!("Sign in to Verdict\n");
+            errln!("  Code:  {code}\n");
+            errln!("Open this page and confirm that it shows the same code:");
+            errln!("  {complete_uri}\n");
             if !no_browser && !complete_uri.is_empty() {
                 try_open_browser(complete_uri);
             }
-            eprintln!("Waiting for you to approve in your browser...");
+            errln!("Waiting for you to approve in your browser...");
 
             let deadline = std::time::Instant::now() + Duration::from_secs(expires_in);
             while std::time::Instant::now() < deadline {
@@ -1302,9 +1287,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         };
                         let _ = creds.save()?;
                         if email.is_empty() {
-                            println!("Signed in as {login}");
+                            outln!("Signed in as {login}");
                         } else {
-                            println!("Signed in as {login} ({email})");
+                            outln!("Signed in as {login} ({email})");
                         }
                         return Ok(());
                     }
@@ -1325,7 +1310,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let (api, _) = resolve_client(&cli)?;
             let me: Value = api.get_json("/v1/me")?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&me).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&me).unwrap());
             } else {
                 let user = &me["user"];
                 let bal = &me["balance"];
@@ -1336,15 +1321,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 let avail_u = bal["available_microusd"].as_i64().unwrap_or(0);
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
 
-                println!("{:<19}{login}", "Account");
+                outln!("{:<19}{login}", "Account");
                 if !email.is_empty() {
-                    println!("{:<19}{email}", "Email");
+                    outln!("{:<19}{email}", "Email");
                 }
-                println!("{:<19}{plan}", "Plan");
+                outln!("{:<19}{plan}", "Plan");
                 if let Some(cap) = user["token_max_run_microusd"].as_i64() {
-                    println!("{:<19}{} per run", "Token cap", fmt_usd(cap));
+                    outln!("{:<19}{} per run", "Token cap", fmt_usd(cap));
                 }
-                println!(
+                outln!(
                     "{:<19}{} core-min ({})",
                     "Available",
                     fmt_core_min(avail_min),
@@ -1375,21 +1360,22 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let removed = Credentials::clear()?;
             if cli.json {
-                safe_println(
-                    &serde_json::to_string_pretty(&json!({
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
                         "signed_out": removed,
                         "revoked": revoked,
                     }))
-                    .unwrap(),
+                    .unwrap()
                 );
             } else if removed && revoked {
-                safe_println("Signed out.");
+                outln!("Signed out.");
             } else if removed {
-                safe_println(
-                    "Signed out on this machine. Verdict could not revoke the token on the server.",
+                outln!(
+                    "Signed out on this machine. Verdict could not revoke the token on the server."
                 );
             } else {
-                safe_println("Already signed out.");
+                outln!("Already signed out.");
             }
             Ok(())
         }
@@ -1446,48 +1432,51 @@ fn run(cli: Cli) -> Result<(), String> {
                 if has_more_remaining && let Some(c) = cursor {
                     payload["next_cursor"] = json!(c);
                 }
-                safe_println(&serde_json::to_string_pretty(&payload).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 return Ok(());
             }
             if jobs.is_empty() && !filters.is_empty() {
-                println!("No runs match these filters.");
+                outln!("No runs match these filters.");
                 return Ok(());
             }
             if jobs.is_empty() {
-                println!("No runs yet. Start one with `verdict bench <BASE> <CANDIDATE>`.");
+                outln!("No runs yet. Start one with `verdict bench <BASE> <CANDIDATE>`.");
                 return Ok(());
             }
-            println!(
+            outln!(
                 "{:<28} {:<19} {:<6} {:<10} REPORT",
-                "RUN ID", "RESULT", "CORES", "COST"
+                "RUN ID",
+                "RESULT",
+                "CORES",
+                "COST"
             );
             for j in &jobs {
                 let id = j["id"].as_str().unwrap_or("-");
                 let views = verdict_cli::result_views(j);
                 let result = match views.as_slice() {
                     [view] => run_result(view),
-                    _ if j["status"] == "succeeded" => format!("{} candidates", views.len()),
-                    _ => j["status"].as_str().unwrap_or("-").to_string(),
+                    _ if run_status(j) == "succeeded" => format!("{} candidates", views.len()),
+                    _ => run_status(j).to_string(),
                 };
                 let cores = j["cores"].as_u64().unwrap_or(1);
                 let cost = fmt_usd(j["charged_microusd"].as_i64().unwrap_or(0));
                 let report = report_link(j).unwrap_or_else(|| "-".into());
-                println!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
+                outln!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
                 if views.len() > 1 && j["status"] == "succeeded" {
                     for view in &views {
                         let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
-                        safe_println(&format!("  {name:<26} {}", run_result(view)));
+                        outln!("  {name:<26} {}", run_result(view));
                     }
                 }
             }
             if has_more_remaining {
                 if let Some(t) = total {
-                    println!(
+                    outln!(
                         "\nShowing {} of {t} runs. Pass `--all` to show all.",
                         jobs.len()
                     );
                 } else {
-                    println!("\nShowing {} runs. Pass `--all` to show all.", jobs.len());
+                    outln!("\nShowing {} runs. Pass `--all` to show all.", jobs.len());
                 }
             }
             Ok(())
@@ -1503,14 +1492,14 @@ fn run(cli: Cli) -> Result<(), String> {
             let res: Value = api.post_json(&format!("/v1/jobs/{run_id}/cancel"), &json!({}))?;
             let status = res["status"].as_str().unwrap_or("cancelled");
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&sanitize_run_json(&res)).unwrap()
                 );
             } else if matches!(status, "succeeded" | "failed") {
-                println!("Run {run_id} already finished ({status}).");
+                outln!("Run {run_id} already finished ({status}).");
             } else {
-                println!("Run {run_id}: {status}");
+                outln!("Run {run_id}: {status}");
             }
             Ok(())
         }
@@ -1522,12 +1511,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     let res: Value = api.get_json("/v1/tokens")?;
                     let tokens = res["tokens"].as_array().cloned().unwrap_or_default();
                     if tokens.is_empty() {
-                        println!(
-                            "No API tokens. Create one with `verdict tokens create --name ci`."
-                        );
+                        outln!("No API tokens. Create one with `verdict tokens create --name ci`.");
                         return Ok(());
                     }
-                    println!("{:<6} {:<24} {:<14} STATUS", "ID", "NAME", "MAX/RUN");
+                    outln!("{:<6} {:<24} {:<14} STATUS", "ID", "NAME", "MAX/RUN");
                     for t in tokens {
                         let id = t["id"].as_i64().unwrap_or(0);
                         let name = strip_terminal_escapes(t["name"].as_str().unwrap_or("-"))
@@ -1542,36 +1529,36 @@ fn run(cli: Cli) -> Result<(), String> {
                         } else {
                             "active"
                         };
-                        println!("{id:<6} {name:<24} {cap:<14} {st}");
+                        outln!("{id:<6} {name:<24} {cap:<14} {st}");
                     }
                     Ok(())
                 }
                 None | Some(TokensCmd::List) => {
                     let res: Value = api.get_json("/v1/tokens")?;
-                    safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                    outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                     Ok(())
                 }
                 Some(TokensCmd::Create { name }) => {
                     let res: Value = api.post_json("/v1/tokens", &json!({"name": name}))?;
                     if as_json {
-                        safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else {
                         let id = res["id"].as_i64().unwrap_or(0);
                         let tok = res["token"].as_str().unwrap_or("");
-                        println!("Created token #{id} ({name}):");
-                        println!("  {tok}");
-                        println!("\nSave this token now. Verdict does not show it again.");
+                        outln!("Created token #{id} ({name}):");
+                        outln!("  {tok}");
+                        outln!("\nSave this token now. Verdict does not show it again.");
                     }
                     Ok(())
                 }
                 Some(TokensCmd::Revoke { id }) => {
                     let res: Value = api.delete_json(&format!("/v1/tokens/{id}"))?;
                     if as_json {
-                        safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                     } else if res["already_revoked"].as_bool() == Some(true) {
-                        println!("Token #{id} was already revoked.");
+                        outln!("Token #{id} was already revoked.");
                     } else {
-                        println!("Revoked token #{id}.");
+                        outln!("Revoked token #{id}.");
                     }
                     Ok(())
                 }
@@ -1696,7 +1683,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "ok": !any_failed,
@@ -1717,11 +1704,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap()
                 );
             } else {
-                println!("Verdict CLI   {CLI_VERSION}");
+                outln!("Verdict CLI   {CLI_VERSION}");
                 if !exe_str.is_empty() {
-                    println!("Binary        {exe_str}");
+                    outln!("Binary        {exe_str}");
                 }
-                println!(
+                outln!(
                     "API           {}",
                     if api_ok {
                         api_detail.clone()
@@ -1729,7 +1716,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("FAIL ({api_detail})")
                     }
                 );
-                println!(
+                outln!(
                     "Auth          {}",
                     if auth_ok {
                         auth_detail.clone()
@@ -1738,8 +1725,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 );
                 if is_git {
-                    println!("Git repo      ok ({})", repo_root.display());
-                    println!(
+                    outln!("Git repo      ok ({})", repo_root.display());
+                    outln!(
                         "Config        {}",
                         if cfg_ok {
                             cfg_detail.clone()
@@ -1748,10 +1735,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     );
                 } else {
-                    println!("Git repo      none (pass `-C <dir>` to select one)");
+                    outln!("Git repo      none (pass `-C <dir>` to select one)");
                 }
                 if skill_status == "warn" {
-                    println!("Agent Skill   WARN ({skill_detail})");
+                    outln!("Agent Skill   WARN ({skill_detail})");
                 }
             }
             if any_failed {
@@ -1776,9 +1763,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 None => "https://verdict.build/dashboard".into(),
             };
             if cli.json {
-                safe_println(&serde_json::to_string_pretty(&json!({"url": url})).unwrap());
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"url": url})).unwrap()
+                );
             } else {
-                safe_println(&format!("Opening {url}"));
+                outln!("Opening {url}");
                 try_open_browser(&url);
             }
             Ok(())
@@ -1831,8 +1821,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     }
                 }
-                println!("Installed {count} man pages to {}", man_dir.display());
-                println!(
+                outln!("Installed {count} man pages to {}", man_dir.display());
+                outln!(
                     "Run `man verdict`. If it finds no page, add `export MANPATH=\"{}:$MANPATH\"` to your shell profile.",
                     man_dir.parent().unwrap_or(&man_dir).display()
                 );
@@ -1848,7 +1838,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let (api, _) = resolve_client(&cli)?;
             let bal: Value = api.get_json("/v1/billing/balance")?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&bal).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&bal).unwrap());
             } else {
                 let plan = title_plan(bal["plan"].as_str().unwrap_or("free"));
                 let rate = bal["rate_microusd_per_core_min"].as_u64().unwrap_or(2_500) as f64;
@@ -1856,8 +1846,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
                 let res_u = bal["reserved_slices_microusd"].as_i64().unwrap_or(0);
 
-                println!("{:<19}{plan}", "Plan");
-                println!(
+                outln!("{:<19}{plan}", "Plan");
+                outln!(
                     "{:<19}{} core-min ({})",
                     "Available",
                     fmt_core_min(avail_min),
@@ -1865,18 +1855,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 if res_u > 0 {
                     let res_min = (res_u as f64) / rate.max(1.0);
-                    println!(
+                    outln!(
                         "{:<19}{} core-min ({})",
                         "In active runs",
                         fmt_core_min(res_min),
                         fmt_usd(res_u)
                     );
                 }
-                println!("{:<19}${:.4} / core-min", "Rate", rate / 1_000_000.0);
-                println!();
+                outln!("{:<19}${:.4} / core-min", "Rate", rate / 1_000_000.0);
+                outln!();
                 print_credit_rows(&bal, 19);
                 if plan == "Free" {
-                    println!(
+                    outln!(
                         "\nThe Free plan limits the cores, candidates and duration of each run. Run `verdict plans` to compare the plans."
                     );
                 }
@@ -1887,7 +1877,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let api = client_without_sign_in(&cli);
             let res = verdict_cli::fetch_image(&api, version.as_deref())?;
             if cli.json {
-                safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
                 print_image(&res);
             }
@@ -1897,7 +1887,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let api = client_without_sign_in(&cli);
             let res: Value = api.get_json("/v1/plans")?;
             if cli.json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                 return Ok(());
             }
             let current = res["current_plan"].as_str().unwrap_or("");
@@ -1958,8 +1948,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
 
             if *markdown {
-                println!("| {} |", headers.join(" | "));
-                println!(
+                outln!("| {} |", headers.join(" | "));
+                outln!(
                     "| {} |",
                     headers
                         .iter()
@@ -1968,7 +1958,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .join(" | ")
                 );
                 for r in &rows {
-                    println!("| {} |", r.join(" | "));
+                    outln!("| {} |", r.join(" | "));
                 }
             } else {
                 let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
@@ -1991,17 +1981,17 @@ fn run(cli: Cli) -> Result<(), String> {
                         .join("|")
                 };
                 let hdr_vec: Vec<String> = headers.iter().map(|s| (*s).to_string()).collect();
-                println!("+{sep}+");
-                println!("|{}|", fmt_row(&hdr_vec));
-                println!("+{sep}+");
+                outln!("+{sep}+");
+                outln!("|{}|", fmt_row(&hdr_vec));
+                outln!("+{sep}+");
                 for r in &rows {
-                    println!("|{}|", fmt_row(r));
+                    outln!("|{}|", fmt_row(r));
                 }
-                println!("+{sep}+");
-                println!(
+                outln!("+{sep}+");
+                outln!(
                     "\nAll plans have the same rate, which `verdict balance` shows. Queue time is free."
                 );
-                println!(
+                outln!(
                     "Change your plan: `verdict plan subscribe <pro|max>`  ·  Additional usage (Pro and Max): `verdict plan usage`"
                 );
             }
@@ -2013,7 +2003,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 None | Some(PlanCmd::Status) => {
                     let sub: Value = api.get_json("/v1/billing/subscription")?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&sub).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&sub).unwrap());
                         return Ok(());
                     }
                     // The credit rows come from the balance. The subscription has no such rows.
@@ -2023,8 +2013,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     let cancel_end = sub["cancel_at_period_end"].as_bool().unwrap_or(false);
                     let avail_min = sub["available_core_minutes"].as_f64().unwrap_or(0.0);
                     let avail_u = sub["available_microusd"].as_i64().unwrap_or(0);
-                    println!("{:<19}{plan}", "Plan");
-                    println!(
+                    outln!("{:<19}{plan}", "Plan");
+                    outln!(
                         "{:<19}{}",
                         "Subscription",
                         if cancel_end {
@@ -2033,7 +2023,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             status
                         }
                     );
-                    println!(
+                    outln!(
                         "{:<19}{} core-min ({})",
                         "Available",
                         fmt_core_min(avail_min),
@@ -2054,16 +2044,16 @@ fn run(cli: Cli) -> Result<(), String> {
                         return Err(note.to_string());
                     }
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                         return Ok(());
                     }
                     let url = out["checkout_url"].as_str().unwrap_or("");
                     let desc = out["description"].as_str().unwrap_or(plan);
                     let note = out["note"].as_str().unwrap_or("");
-                    println!("{desc}");
-                    println!("Link: {url}");
+                    outln!("{desc}");
+                    outln!("Link: {url}");
                     if !note.is_empty() {
-                        println!("{note}");
+                        outln!("{note}");
                     }
                     if !no_browser && !url.is_empty() && io::stdin().is_terminal() {
                         try_open_browser(url);
@@ -2073,13 +2063,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(PlanCmd::Usage) => {
                     let out: Value = api.get_json("/v1/billing/additional-usage")?;
                     if cli.json {
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                     } else {
                         print_additional_usage(&AdditionalUsage::from_json(&out));
                         // The billing page exists only while paid plans are open.
                         let features: Option<Value> = api.get_json("/v1/features").ok();
                         if features.as_ref().and_then(|f| f["billing"].as_bool()) != Some(false) {
-                            println!("\nBilling page: {BILLING_PAGE_URL}");
+                            outln!("\nBilling page: {BILLING_PAGE_URL}");
                         }
                     }
                     Ok(())
@@ -2092,17 +2082,17 @@ fn run(cli: Cli) -> Result<(), String> {
                         return Err(verdict_cli::PAID_PLANS_CLOSED.into());
                     }
                     if cli.json {
-                        println!(
+                        outln!(
                             "{}",
                             serde_json::to_string_pretty(&json!({"url": BILLING_PAGE_URL}))
                                 .unwrap()
                         );
                         return Ok(());
                     }
-                    println!(
+                    outln!(
                         "Change your plan, payment method and additional usage on the billing page:"
                     );
-                    println!("{BILLING_PAGE_URL}");
+                    outln!("{BILLING_PAGE_URL}");
                     if !no_browser && io::stdin().is_terminal() {
                         try_open_browser(BILLING_PAGE_URL);
                     }
@@ -2383,16 +2373,16 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if interactive {
                 for dup in &duplicate_candidates {
-                    safe_eprintln(&format!(
+                    errln!(
                         "⚠ Note        Candidate `{dup}` is in the list more than once. It runs only once."
-                    ));
+                    );
                 }
             }
 
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
                     let line = format!("⚠ Note        {warn}");
-                    safe_eprintln(&line);
+                    errln!("{}", line);
                 }
             } else if let Some((ref api, _)) = api_and_upload {
                 // Fail fast on auth and zero credits BEFORE packaging or uploading bundles;
@@ -2406,7 +2396,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
                 if spendable_u <= 0 {
                     if interactive {
-                        eprintln!(
+                        errln!(
                             "✗ Credits     0.0 core-min available ($0.00 · {} plan)",
                             title_plan(plan)
                         );
@@ -2426,7 +2416,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         fmt_usd(avail_u),
                         title_plan(plan)
                     );
-                    safe_eprintln(&line);
+                    errln!("{}", line);
                 }
                 // Fail fast on the plan candidate limit before packaging the bundles. The limit
                 // comes from the server's plan list; the server also enforces it.
@@ -2542,7 +2532,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     cap_desc,
                     local_desc
                 );
-                safe_eprintln(&cfg_line);
+                errln!("{}", cfg_line);
                 if let Some((baseline, chosen)) = &from_file {
                     let mut lines = Vec::new();
                     for named in std::iter::once(baseline).chain(chosen) {
@@ -2573,17 +2563,17 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     }
                     for line in lines {
-                        safe_eprintln(&line);
+                        errln!("{}", line);
                     }
                 }
                 if !cfg.mount.is_empty() {
                     let line =
                         format!("✓ Mounts      {} (from verdict.toml)", cfg.mount.join(", "));
-                    safe_eprintln(&line);
+                    errln!("{}", line);
                 }
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     let tip_line = format!("⚠ Tip         {tip}");
-                    safe_eprintln(&tip_line);
+                    errln!("{}", tip_line);
                 }
             }
 
@@ -2594,10 +2584,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     [one] => format!(" & {}", one.label()),
                     more => format!(" & {} candidates", more.len()),
                 };
-                safe_eprint(&format!(
-                    "\r\x1b[2K▸ Packaging   {}{others}...",
-                    base_target.label()
-                ));
+                errp!("\r\x1b[2K▸ Packaging   {}{others}...", base_target.label());
             }
             let tmp_bundle =
                 std::env::temp_dir().join(format!("verdict-upload-{}.bundle", std::process::id()));
@@ -2611,14 +2598,14 @@ fn run(cli: Cli) -> Result<(), String> {
             )
             .inspect_err(|_| {
                 if tty {
-                    safe_eprintln("\r\x1b[2K✗ Packaging   failed");
+                    errln!("\r\x1b[2K✗ Packaging   failed");
                 }
             })?;
             let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&art.bundle_path);
             if interactive {
                 if tty {
-                    safe_eprint("\r\x1b[2K");
+                    errp!("\r\x1b[2K");
                 }
                 let versions = match candidate_targets.len() {
                     0 | 1 => String::new(),
@@ -2646,22 +2633,22 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     "files"
                 };
-                safe_eprintln(&format!(
+                errln!(
                     "✓ Packaged    {versions}{kind_tag}{} ({} {file_word}{excl_str})",
                     fmt_bytes(bundle_bytes.len() as u64),
                     art.included_files
-                ));
+                );
                 for (side, packed) in candidate_targets.iter().zip(&art.candidates) {
                     if !side.target.is_worktree()
                         && !base_target.target.is_worktree()
                         && art.base.commit_sha == packed.commit_sha
                     {
-                        safe_eprintln(&format!(
+                        errln!(
                             "⚠ Note        `{}` and `{}` are the same commit ({}). Use `.` to test your uncommitted changes.",
                             base_target.label(),
                             side.label(),
                             &packed.commit_sha[..packed.commit_sha.len().min(7)]
-                        ));
+                        );
                     }
                 }
             }
@@ -2698,7 +2685,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 let key = format!("{}:{}", snap.phase, snap.message);
                                 if key != last_non_tty_line {
                                     let el = fmt_elapsed(snap.elapsed);
-                                    safe_eprintln(&format!("local: {} ({el})", snap.message));
+                                    errln!("local: {} ({el})", snap.message);
                                     last_non_tty_line = key;
                                 }
                             }
@@ -2710,13 +2697,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             if tty {
                                 log_view.set_visible(now_on);
                             } else if now_on {
-                                safe_eprintln(
-                                    "▸ Following   live output enabled (press f to hide)",
-                                );
+                                errln!("▸ Following   live output enabled (press f to hide)");
                             } else {
-                                safe_eprintln(
-                                    "▸ Following   live output paused (press f to resume)",
-                                );
+                                errln!("▸ Following   live output paused (press f to resume)");
                             }
                         } else if tty && log_view.is_visible() && keys.close_logs {
                             follow_active.store(false, Ordering::SeqCst);
@@ -2754,11 +2737,13 @@ fn run(cli: Cli) -> Result<(), String> {
                             if stable != last_non_tty_line {
                                 let el = fmt_elapsed(snap.elapsed);
                                 if snap.message.is_empty() {
-                                    eprintln!("▸ {}% · {} · {el}", snap.percent, snap.phase);
+                                    errln!("▸ {}% · {} · {el}", snap.percent, snap.phase);
                                 } else {
-                                    eprintln!(
+                                    errln!(
                                         "▸ {}% · {} · {} · {el}",
-                                        snap.percent, snap.phase, snap.message
+                                        snap.percent,
+                                        snap.phase,
+                                        snap.message
                                     );
                                 }
                                 last_non_tty_line = stable;
@@ -2768,7 +2753,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 )?;
                 log_view.finish_before_summary();
                 if interactive {
-                    eprintln!(
+                    errln!(
                         "✓ Took        {}\n",
                         fmt_duration_ms(total_start.elapsed().as_secs_f64() * 1000.0)
                     );
@@ -2823,7 +2808,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ));
                 }
                 if !*as_json && !art.skipped_submodules.is_empty() {
-                    eprintln!(
+                    errln!(
                         "▸ Note        These Git submodules are not checked out, so their files are not uploaded: {}. If your build needs them, run `git submodule update --init --recursive` and try again.",
                         art.skipped_submodules.join(", ")
                     );
@@ -2854,7 +2839,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let clear_line = || {
                     if tty {
-                        eprint!("\r\x1b[2K");
+                        errp!("\r\x1b[2K");
                         let _ = io::stderr().flush();
                     }
                 };
@@ -2862,7 +2847,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Err("Benchmark cancelled (Ctrl-C).".into());
                 }
                 if tty {
-                    eprint!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
+                    errp!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
                     let _ = io::stderr().flush();
                 }
                 let candidates: Vec<Value> = candidate_targets
@@ -2917,7 +2902,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         api.post_json::<_, Value>(&format!("/v1/jobs/{job_id}/cancel"), &json!({}));
                 };
                 if tty {
-                    eprint!("\r\x1b[2K▸ Uploading   code for {job_id}...");
+                    errp!("\r\x1b[2K▸ Uploading   code for {job_id}...");
                     let _ = io::stderr().flush();
                 }
                 let uploaded = if let Some(ref u) = upload_url {
@@ -2926,7 +2911,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let progress = |done: usize, total: usize| {
                         if tty {
                             let mib = |bytes: usize| bytes / (1024 * 1024);
-                            eprint!(
+                            errp!(
                                 "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
                                 mib(done),
                                 mib(total)
@@ -2945,7 +2930,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ));
                 }
                 if interactive {
-                    safe_eprintln(&format!("✓ Accepted    {job_id}"));
+                    errln!("✓ Accepted    {job_id}");
                 }
 
                 // `--detach` / `--no-wait`: return immediately with the run ID.
@@ -2974,14 +2959,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         } else {
                             out["report_url"] = json!(format!("https://verdict.build/r/{job_id}"));
                         }
-                        safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                     } else {
-                        safe_println(&format!("Run ID      {job_id}"));
-                        safe_println("Status      queued");
-                        safe_println(&format!("Follow      verdict logs -f {job_id}"));
-                        safe_println(&format!("Results     verdict results {job_id}"));
+                        outln!("Run ID      {job_id}");
+                        outln!("Status      queued");
+                        outln!("Follow      verdict logs -f {job_id}");
+                        outln!("Results     verdict results {job_id}");
                         if several {
-                            safe_println(&format!("Comparison  {}", comparison_url(&job_id)));
+                            outln!("Comparison  {}", comparison_url(&job_id));
                         }
                     }
                     return Ok(());
@@ -2995,6 +2980,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut tick: usize = 0;
                 let mut started_announced = false;
+                let mut failures = Vec::new();
                 let mut last_non_tty_line = String::new();
                 let key_guard =
                     InteractiveKeyGuard::enter(interactive && io::stdin().is_terminal());
@@ -3007,9 +2993,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     if tty {
                         view.set_visible(now_on);
                     } else if now_on {
-                        safe_eprintln("▸ Following   live output enabled (press f to hide)");
+                        errln!("▸ Following   live output enabled (press f to hide)");
                     } else {
-                        safe_eprintln("▸ Following   live output paused (press f to resume)");
+                        errln!("▸ Following   live output paused (press f to resume)");
                     }
                 };
 
@@ -3149,9 +3135,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     if user_detached {
                         stop_poller.store(true, Ordering::Relaxed);
                         log_view.finish_before_summary();
-                        safe_eprintln(&format!(
+                        errln!(
                             "✓ Detached    The run continues. Follow it with `verdict logs -f {job_id}`. Get the result with `verdict wait {job_id}`."
-                        ));
+                        );
                         return Ok(());
                     }
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
@@ -3173,11 +3159,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         stop_poller.store(true, Ordering::Relaxed);
                         log_view.finish_before_summary();
                         if interactive {
-                            safe_eprintln("▸ Cancelling  stopping the run...");
+                            errln!("▸ Cancelling  stopping the run...");
                         }
                         cancel();
                         if interactive {
-                            safe_eprintln(&format!("✗ Cancelled   {job_id}"));
+                            errln!("✗ Cancelled   {job_id}");
                         }
                         return Err(format!("Cancelled active run: {job_id}"));
                     }
@@ -3215,6 +3201,12 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     }
 
+                    if interactive && let Some(cur) = latest.as_ref().filter(|job| !is_final(job)) {
+                        for line in new_failures(cur, &mut failures) {
+                            log_view.print_header_line(&line);
+                        }
+                    }
+
                     for chunk in &drained_chunks {
                         if tty || follow_active.load(Ordering::Relaxed) {
                             log_view.push_log_chunk(chunk);
@@ -3230,12 +3222,12 @@ fn run(cli: Cli) -> Result<(), String> {
                                 exec_start.unwrap_or(queue_start).elapsed().as_secs_f64() * 1000.0,
                             );
                             if job["status"].as_str() == Some("succeeded") {
-                                eprintln!("✓ Took        {elapsed_str}\n");
+                                errln!("✓ Took        {elapsed_str}\n");
                             } else {
                                 let reason = friendly_stop_reason(
                                     job["status_reason"].as_str().unwrap_or("failed"),
                                 );
-                                safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
+                                errln!("✗ Stopped     {reason} ({elapsed_str})\n");
                             }
                         }
                         break job;
@@ -3302,7 +3294,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             if tty {
                                 log_view.draw_footer(&tty_line);
                             } else if non_tty_key != last_non_tty_line {
-                                safe_eprintln(&non_tty_line);
+                                errln!("{}", non_tty_line);
                                 last_non_tty_line = non_tty_key;
                             }
                         }
@@ -3362,32 +3354,16 @@ fn run(cli: Cli) -> Result<(), String> {
                         out["share"]["card_svg_url"] = link["card_svg_url"].clone();
                     }
                 }
-                safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 print_run(&job, &results, share.as_ref(), true);
             }
-            // With several candidates, a run succeeds when one of them has a result.
-            let run = match results.as_slice() {
-                [(view, _)] => view,
-                _ => &job,
-            };
-            if run["status"].as_str() != Some("succeeded") {
-                return Err(run_failure(run));
-            }
-            check_gate(
-                results
+            run_outcome(&job, &results, || {
+                let versions = results
                     .iter()
-                    .map(|(view, receipt)| (receipt.as_ref(), verdict_cli::candidate_name(view))),
-                *fail_on_regression,
-                fail_on_metric,
-            )?;
-            if results
-                .iter()
-                .any(|(view, _)| view["status"].as_str() != Some("succeeded"))
-            {
-                return Err("One or more candidates failed.".into());
-            }
-            Ok(())
+                    .map(|(view, receipt)| (receipt.as_ref(), verdict_cli::candidate_name(view)));
+                check_gate(versions, *fail_on_regression, fail_on_metric)
+            })
         }
         Cmd::Results {
             run_id,
@@ -3434,8 +3410,8 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             if cli.json {
                 let out = run_json(&job, &results, *all_symbols, *full_commands, *cases);
-                safe_println(&serde_json::to_string_pretty(&out).unwrap());
-                return Ok(());
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return run_outcome(&job, &results, || Ok(()));
             }
             print_run(&job, &results, None, true);
             let several = results.len() > 1;
@@ -3452,16 +3428,14 @@ fn run(cli: Cli) -> Result<(), String> {
                     continue;
                 }
                 if several {
-                    safe_println(&format!("\n=== {} ===", verdict_cli::candidate_name(view)));
+                    outln!("\n=== {} ===", verdict_cli::candidate_name(view));
                 }
                 print_cases(&rows, *cases);
             }
             if hidden_cases {
-                safe_println(&format!(
-                    "\nTo see each benchmark case, run `verdict results {run_id} --cases`."
-                ));
+                outln!("\nTo see each benchmark case, run `verdict results {run_id} --cases`.");
             }
-            Ok(())
+            run_outcome(&job, &results, || Ok(()))
         }
         Cmd::Share {
             run_id,
@@ -3488,11 +3462,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 let res: Value = api.delete_json(&format!("/v1/shares/{tok}"))?;
                 if cli.json {
-                    safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                    outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                 } else if res["already_revoked"].as_bool() == Some(true) {
-                    safe_println(&format!("Share link `{tok}` was already revoked."));
+                    outln!("Share link `{tok}` was already revoked.");
                 } else {
-                    safe_println(&format!("Revoked share link `{tok}`."));
+                    outln!("Revoked share link `{tok}`.");
                 }
                 return Ok(());
             }
@@ -3519,16 +3493,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 if cli.json {
-                    safe_println(&serde_json::to_string_pretty(&res).unwrap());
+                    outln!("{}", serde_json::to_string_pretty(&res).unwrap());
                 } else {
                     let shares = res["shares"].as_array().cloned().unwrap_or_default();
                     if shares.is_empty() {
-                        safe_println("No share links for this run.");
+                        outln!("No share links for this run.");
                     } else {
-                        safe_println(&format!(
-                            "{:<22} {:<10} {:<12} URL",
-                            "TOKEN", "STATUS", "LABEL"
-                        ));
+                        outln!("{:<22} {:<10} {:<12} URL", "TOKEN", "STATUS", "LABEL");
                         for s in shares {
                             let tok = s["token"].as_str().unwrap_or("-");
                             let st = if s["revoked"].as_bool() == Some(true) {
@@ -3540,7 +3511,7 @@ fn run(cli: Cli) -> Result<(), String> {
                                 strip_terminal_escapes(s["label"].as_str().unwrap_or("-"))
                                     .replace(['\n', '\r'], " ");
                             let url = s["share_url"].as_str().unwrap_or("-");
-                            safe_println(&format!("{tok:<22} {st:<10} {lbl_clean:<12} {url}"));
+                            outln!("{tok:<22} {st:<10} {lbl_clean:<12} {url}");
                         }
                     }
                 }
@@ -3561,8 +3532,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }),
             )?;
             if cli.json {
-                safe_println(
-                    &serde_json::to_string_pretty(&json!({
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
                         "run_id": rid,
                         "token": link["token"],
                         "share_url": link["share_url"],
@@ -3570,20 +3542,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         "include": include,
                         "label": link["label"],
                     }))
-                    .unwrap(),
+                    .unwrap()
                 );
             } else {
-                safe_println(&format!(
-                    "Share URL   {}",
-                    link["share_url"].as_str().unwrap_or("")
-                ));
+                outln!("Share URL   {}", link["share_url"].as_str().unwrap_or(""));
                 if let Some(url) = link["card_svg_url"].as_str() {
-                    safe_println(&format!("Card SVG    {url}"));
+                    outln!("Card SVG    {url}");
                 }
-                safe_println(&format!(
-                    "Token       {}",
-                    link["token"].as_str().unwrap_or("")
-                ));
+                outln!("Token       {}", link["token"].as_str().unwrap_or(""));
             }
             Ok(())
         }
@@ -3618,31 +3584,34 @@ fn run(cli: Cli) -> Result<(), String> {
                     out["build"] = build;
                 }
                 out["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
-                safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                 return Ok(());
             }
-            let st = job["status"].as_str().unwrap_or("unknown");
+            let st = run_status(&job);
             let cost = fmt_usd(job["charged_microusd"].as_i64().unwrap_or(0));
             let cores = job["cores"].as_u64().unwrap_or(1);
-            println!("Run:    {run_id}");
-            println!("Status: {st}");
+            outln!("Run:    {run_id}");
+            outln!("Status: {st}");
             if let Some(pos) = job["queue_position"].as_u64() {
-                println!("Queue:  #{pos}");
+                outln!("Queue:  #{pos}");
             }
             if let Some(msg) = job["progress"]["message"]
                 .as_str()
                 .filter(|s| !s.is_empty())
             {
                 let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
-                println!("Phase:  {pct}% · {msg}");
+                outln!("Phase:  {pct}% · {msg}");
             }
-            println!("Cores:  {cores}");
-            println!("Cost:   {cost}");
+            outln!("Cores:  {cores}");
+            outln!("Cost:   {cost}");
             if let Some(reason) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-                println!("Reason: {}", friendly_stop_reason(reason));
+                outln!("Reason: {}", friendly_stop_reason(reason));
+            }
+            for line in new_failures(&job, &mut Vec::new()) {
+                outln!("{line}");
             }
             if let Some(url) = report_link(&job) {
-                println!("Report: {url}");
+                outln!("Report: {url}");
             }
             Ok(())
         }
@@ -3661,6 +3630,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let started = Instant::now();
             let deadline = timeout.map(|s| started + Duration::from_secs(s));
             let mut last_state: Vec<String> = vec![String::new(); run_ids.len()];
+            let mut failures: Vec<Vec<usize>> = vec![Vec::new(); run_ids.len()];
             let mut final_jobs: Vec<Option<Value>> = vec![None; run_ids.len()];
 
             loop {
@@ -3681,14 +3651,19 @@ fn run(cli: Cli) -> Result<(), String> {
                     if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
                         if phase_msg.is_empty() {
-                            safe_eprintln(&format!("▸ {rid}  {st} ({el})"));
+                            errln!("▸ {rid}  {st} ({el})");
                         } else {
                             let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
-                            safe_eprintln(&format!("▸ {rid}  {pct}% · {phase_msg} ({el})"));
+                            errln!("▸ {rid}  {pct}% · {phase_msg} ({el})");
                         }
                         last_state[i] = state_key;
                     }
-                    if matches!(st.as_str(), "succeeded" | "failed" | "cancelled") {
+                    if !cli.quiet && !cli.json && !is_final(&job) {
+                        for line in new_failures(&job, &mut failures[i]) {
+                            errln!("{line}");
+                        }
+                    }
+                    if is_final(&job) {
                         final_jobs[i] = Some(job);
                     } else {
                         all_done = false;
@@ -3707,7 +3682,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .map(|(_, r)| r.as_str())
                         .collect();
                     return Err(format!(
-                        "The time to wait is over. These runs continue: {}. Check them with `verdict status <run_id>`.",
+                        "{WAIT_IS_OVER} These runs continue: {}. Check them with `verdict status <run_id>`.",
                         pending.join(", ")
                     ));
                 }
@@ -3715,45 +3690,40 @@ fn run(cli: Cli) -> Result<(), String> {
             }
 
             let mut results_json: Vec<Value> = Vec::with_capacity(run_ids.len());
-            let mut any_failed = false;
+            let mut outcome = Ok(());
             for (i, rid) in run_ids.iter().enumerate() {
                 let job = final_jobs[i].as_ref().unwrap();
-                let st = job["status"].as_str().unwrap_or("unknown");
+                let st = run_status(job);
                 let results = fetch_results(&api, job, rid)?;
-                any_failed |= st != "succeeded"
-                    || results
-                        .iter()
-                        .any(|(view, _)| view["status"] != "succeeded");
+                outcome = outcome.and_then(|()| run_outcome(job, &results, || Ok(())));
                 if cli.json {
                     results_json.push(run_json(job, &results, *all_symbols, *full_commands, false));
                     continue;
                 }
                 if run_ids.len() > 1 {
-                    safe_println(&format!("\n=== {rid} ({st}) ==="));
+                    outln!("\n=== {rid} ({st}) ===");
                 }
                 if results.iter().any(|(_, receipt)| receipt.is_some()) {
                     print_run(job, &results, None, true);
                 } else {
                     let reason = friendly_stop_reason(job["status_reason"].as_str().unwrap_or(st));
-                    safe_println(&format!("Run {rid} ended with status `{st}`: {reason}"));
+                    outln!("Run {rid} ended with status `{st}`: {reason}");
                 }
             }
             if cli.json {
                 if results_json.len() == 1 {
-                    safe_println(&serde_json::to_string_pretty(&results_json[0]).unwrap());
+                    outln!(
+                        "{}",
+                        serde_json::to_string_pretty(&results_json[0]).unwrap()
+                    );
                 } else {
-                    safe_println(
-                        &serde_json::to_string_pretty(&json!({"results": results_json})).unwrap(),
+                    outln!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({"results": results_json})).unwrap()
                     );
                 }
             }
-            if any_failed {
-                if cli.json {
-                    return Err(SILENT_JSON_FAIL.into());
-                }
-                return Err("One or more runs or candidates did not succeed.".into());
-            }
-            Ok(())
+            outcome
         }
         Cmd::Logs {
             run_id,
@@ -4027,9 +3997,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     log_view.finish_before_summary();
                     drop(key_guard);
                     if detached {
-                        safe_eprintln(&format!(
+                        errln!(
                             "✓ Detached    {run_id} continues. Follow it with `verdict logs -f {run_id}`."
-                        ));
+                        );
                     } else {
                         let _ = poller.join();
                         let st = cur_job["status"].as_str().unwrap_or("succeeded");
@@ -4037,12 +4007,12 @@ fn run(cli: Cli) -> Result<(), String> {
                             (initial_elapsed + watch_start.elapsed()).as_secs_f64() * 1000.0,
                         );
                         if st == "succeeded" {
-                            safe_eprintln(&format!("✓ Took        {elapsed_str}\n"));
+                            errln!("✓ Took        {elapsed_str}\n");
                         } else {
                             let reason = friendly_stop_reason(
                                 cur_job["status_reason"].as_str().unwrap_or(st),
                             );
-                            safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
+                            errln!("✗ Stopped     {reason} ({elapsed_str})\n");
                         }
                         if !*no_summary {
                             print_fetched_run_summary(&api, run_id, Some(&cur_job), false);
@@ -4074,7 +4044,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     if cli.json {
                         let mut out = res.clone();
                         out["raw_log"] = Value::String(clean);
-                        safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                        outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                     } else {
                         let mut out = io::stdout().lock();
                         let _ = write!(out, "{clean}");
@@ -4087,7 +4057,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             run_id,
                             tail_bytes.or(*max_bytes),
                         ) {
-                            safe_eprintln(&format!("\n{notice}"));
+                            errln!("\n{notice}");
                         }
                     }
                     return Ok(());
@@ -4102,11 +4072,27 @@ fn run(cli: Cli) -> Result<(), String> {
                     let log_limit_reached = resp
                         .header("x-verdict-log-limit-reached")
                         .is_some_and(|s| s == "true");
+                    let number = |name: &str| resp.header(name)?.parse::<u64>().ok();
+                    let lost_bytes = number("x-verdict-log-lost-bytes").unwrap_or(0);
+                    let sent_bytes = number("x-verdict-log-bytes");
+                    // A connection that closes early must not look like the end of the log.
+                    let check_size = |received: u64| match sent_bytes {
+                        Some(sent) if sent != received => Err(format!(
+                            "Could not read the full log: {received} of {sent} bytes arrived. Run the command again."
+                        )),
+                        _ => Ok(()),
+                    };
+                    let notice = verdict_cli::format_cli_partial_log_notice(
+                        &json!({"log_limit_reached": log_limit_reached, "lost_bytes": lost_bytes}),
+                        run_id,
+                        None,
+                    );
                     if cli.json || has_section_or_line_filter {
                         let mut raw_bytes = Vec::new();
                         resp.into_reader()
                             .read_to_end(&mut raw_bytes)
                             .map_err(|e| format!("Could not read the full log: {e}"))?;
+                        check_size(raw_bytes.len() as u64)?;
                         let clean_full =
                             strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
                         let filtered = if has_section_or_line_filter {
@@ -4115,16 +4101,18 @@ fn run(cli: Cli) -> Result<(), String> {
                             clean_full
                         };
                         if cli.json {
-                            safe_println(
-                                &serde_json::to_string_pretty(&json!({
+                            outln!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
                                     "run_id": run_id,
                                     "raw_log": filtered,
                                     "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
                                     "filtered": has_section_or_line_filter,
-                                    "truncated": log_limit_reached,
+                                    "truncated": log_limit_reached || lost_bytes > 0,
                                     "log_limit_reached": log_limit_reached,
+                                    "lost_bytes": lost_bytes,
                                 }))
-                                .unwrap(),
+                                .unwrap()
                             );
                         } else {
                             let mut out = io::stdout().lock();
@@ -4139,6 +4127,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut buf = [0u8; 65_536];
                         let mut carry: Vec<u8> = Vec::new();
                         let mut last_byte: Option<u8> = None;
+                        let mut received = 0u64;
                         let mut out = io::stdout().lock();
                         loop {
                             let n = reader
@@ -4147,12 +4136,16 @@ fn run(cli: Cli) -> Result<(), String> {
                             if n == 0 {
                                 break;
                             }
+                            received += n as u64;
                             last_byte = Some(buf[n - 1]);
                             carry.extend_from_slice(&buf[..n]);
                             let valid_end = match std::str::from_utf8(&carry) {
                                 Ok(valid) => {
                                     let clean = strip_terminal_escapes(valid);
-                                    let _ = out.write_all(clean.as_bytes());
+                                    if out.write_all(clean.as_bytes()).is_err() {
+                                        // The reader closed the pipe, for example `| head`.
+                                        return Ok(());
+                                    }
                                     carry.clear();
                                     continue;
                                 }
@@ -4183,10 +4176,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                         let _ = out.flush();
                         drop(out);
+                        check_size(received)?;
                         if tty && !*no_summary {
-                            println!();
+                            outln!();
                             print_fetched_run_summary(&api, run_id, None, false);
                         }
+                    }
+                    if let Some(notice) = notice.filter(|_| !cli.json) {
+                        errln!("\n{notice}");
                     }
                     return Ok(());
                 }
@@ -4195,12 +4192,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 {
                     let clean = strip_terminal_escapes(text);
                     if cli.json {
-                        safe_println(
-                            &serde_json::to_string_pretty(&json!({
+                        outln!(
+                            "{}",
+                            serde_json::to_string_pretty(&json!({
                                 "run_id": run_id,
                                 "raw_log": clean,
                             }))
-                            .unwrap(),
+                            .unwrap()
                         );
                     } else {
                         {
@@ -4211,7 +4209,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             }
                         }
                         if tty && !*no_summary {
-                            println!();
+                            outln!();
                             print_fetched_run_summary(&api, run_id, None, false);
                         }
                     }
@@ -4266,14 +4264,14 @@ fn run(cli: Cli) -> Result<(), String> {
                                     strip_terminal_escapes(ev["message"].as_str().unwrap_or(""));
                                 if *events {
                                     if phase != "output" {
-                                        safe_println(&format!("[{phase:<7}] {msg}"));
+                                        outln!("[{phase:<7}] {msg}");
                                     }
                                 } else if phase == "output" {
                                     let mut out = io::stdout().lock();
                                     let _ = write!(out, "{msg}");
                                     let _ = out.flush();
                                 } else {
-                                    safe_println(&format!("[{phase:<7}] {msg}"));
+                                    outln!("[{phase:<7}] {msg}");
                                 }
                             }
                         }
@@ -4324,14 +4322,14 @@ fn run(cli: Cli) -> Result<(), String> {
                                         );
                                         if *events {
                                             if phase != "output" {
-                                                safe_println(&format!("[{phase:<7}] {msg}"));
+                                                outln!("[{phase:<7}] {msg}");
                                             }
                                         } else if phase == "output" {
                                             let mut out = io::stdout().lock();
                                             let _ = write!(out, "{msg}");
                                             let _ = out.flush();
                                         } else {
-                                            safe_println(&format!("[{phase:<7}] {msg}"));
+                                            outln!("[{phase:<7}] {msg}");
                                         }
                                     }
                                 }
@@ -4346,15 +4344,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 std::thread::sleep(Duration::from_millis(500));
             }
             if cli.json {
-                safe_println(
-                    &serde_json::to_string_pretty(&json!({
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
                         "run_id": run_id,
                         "events": collected_events,
                     }))
-                    .unwrap(),
+                    .unwrap()
                 );
             } else if tty && !*no_summary && !*events {
-                println!();
+                outln!();
                 print_fetched_run_summary(&api, run_id, None, false);
             }
             Ok(())
@@ -4416,7 +4415,7 @@ jobs:
             }
             fs::write(&wf, yaml).map_err(|e| e.to_string())?;
             if cli.json {
-                println!(
+                outln!(
                     "{}",
                     serde_json::to_string_pretty(&json!({
                         "path": wf.display().to_string(),
@@ -4424,8 +4423,8 @@ jobs:
                     .unwrap()
                 );
             } else {
-                println!("Wrote {}", wf.display());
-                println!(
+                outln!("Wrote {}", wf.display());
+                outln!(
                     "Create a token with `verdict tokens create --name github-ci`. Save it in GitHub as the repository secret `VERDICT_TOKEN`."
                 );
             }
@@ -4470,12 +4469,12 @@ jobs:
                     },
                 )?;
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    outln!("{}", serde_json::to_string_pretty(&report).unwrap());
                 } else if report.updated.is_empty() && report.skipped_modified.is_empty() {
                     if report.up_to_date.is_empty() {
-                        println!("No Verdict skills are installed. Run `verdict skill install`.");
+                        outln!("No Verdict skills are installed. Run `verdict skill install`.");
                     } else {
-                        println!("The installed skills are up to date.");
+                        outln!("The installed skills are up to date.");
                     }
                 }
                 Ok(())
@@ -4497,7 +4496,7 @@ jobs:
                             files.join(", ")
                         )
                     })?;
-                print!("{text}");
+                outp!("{text}");
                 Ok(())
             }
             SkillCmd::Install {
@@ -4546,7 +4545,7 @@ jobs:
                     cli.json,
                 )?;
                 if cli.json {
-                    println!(
+                    outln!(
                         "{}",
                         serde_json::to_string_pretty(&json!({"installed": installed})).unwrap()
                     );
@@ -4559,13 +4558,16 @@ jobs:
         } => {
             if *print {
                 let config = verdict_cli::mcp_install::manual_config()?;
-                safe_println(&serde_json::to_string_pretty(&config).unwrap());
+                outln!("{}", serde_json::to_string_pretty(&config).unwrap());
                 return Ok(());
             }
             let results = verdict_cli::mcp_install::install(client.as_deref())?;
             let failed = results.iter().any(|r| r["status"] == "failed");
             if cli.json {
-                safe_println(&serde_json::to_string_pretty(&json!({"clients": results})).unwrap());
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"clients": results})).unwrap()
+                );
                 return if failed {
                     Err(SILENT_JSON_FAIL.into())
                 } else {
@@ -4579,7 +4581,7 @@ jobs:
                 } else {
                     "✓"
                 };
-                safe_println(&format!("{mark} {:<8} {}", text("client"), text("detail")));
+                outln!("{mark} {:<8} {}", text("client"), text("detail"));
             }
             if failed {
                 return Err("The MCP server was not added to every client.".into());
@@ -4721,6 +4723,7 @@ fn add_profile_missing_check(clean: &mut Value, receipt: &Value, profile_level: 
     }
     checks.push(json!({
         "id": PROFILE_MISSING,
+        "about": "benchmark",
         "level": "advice",
         "criterion": 8,
         "title": "The profile is missing.",
@@ -4869,7 +4872,9 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
         .iter()
         .filter(|c| !text(c, "title").is_empty())
         .partition(|c| is_advice(c));
-    let items = |list: &[&Value]| -> Vec<String> {
+    let (advice, notes): (Vec<&Value>, Vec<&Value>) =
+        advice.into_iter().partition(|c| is_about_benchmark(c));
+    let items = |list: &[&Value], action: &str| -> Vec<String> {
         let mut lines = Vec::new();
         for c in list {
             let detail = text(c, "detail");
@@ -4880,7 +4885,7 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
             );
             let fix = text(c, "fix");
             if !fix.is_empty() {
-                lines.push(format!("    How to fix: {fix}"));
+                lines.push(format!("    {action}: {fix}"));
             }
         }
         lines
@@ -4903,17 +4908,21 @@ fn weak_benchmark_lines(r: &Value) -> Vec<String> {
         } else {
             format!("  {count} can make this result wrong.")
         });
-        lines.extend(items(&problems));
+        lines.extend(items(&problems, "How to fix"));
     }
     if !advice.is_empty() {
         lines.push("Benchmark advice. These points do not change the measured times.".to_string());
-        lines.extend(items(&advice));
+        lines.extend(items(&advice, "How to fix"));
     }
     if !lines.is_empty() {
         lines.push(
             "  To fix this with your coding agent, copy the agent prompt from the report. About each issue: https://verdict.build/docs/checks"
                 .to_string(),
         );
+    }
+    if !notes.is_empty() {
+        lines.push("Notes about this result.".to_string());
+        lines.extend(items(&notes, "What to do"));
     }
     lines
 }
@@ -5426,14 +5435,14 @@ impl InlineLogView {
         if self.tty && !self.alt_active {
             // Alternate screen buffer + Alternate Scroll Mode (?1007h): trackpad/mouse wheel
             // generates Up/Down arrow keys while keeping native click-and-drag copy-paste!
-            safe_eprint("\x1b[?1049h\x1b[?1007h\x1b[2J\x1b[H");
+            errp!("\x1b[?1049h\x1b[?1007h\x1b[2J\x1b[H");
             self.alt_active = true;
         }
     }
 
     fn leave_alt(&mut self) {
         if self.alt_active {
-            safe_eprint("\x1b[?1007l\x1b[?1049l");
+            errp!("\x1b[?1007l\x1b[?1049l");
             self.alt_active = false;
         }
     }
@@ -5476,7 +5485,7 @@ impl InlineLogView {
         if !self.tty || self.drawn_rows == 0 {
             return;
         }
-        safe_eprint(&self.erase_main_footer_seq());
+        errp!("{}", self.erase_main_footer_seq());
         self.drawn_rows = 0;
     }
 
@@ -5486,7 +5495,7 @@ impl InlineLogView {
             self.leave_alt();
         }
         self.clear_main_footer();
-        safe_eprintln(line);
+        errln!("{}", line);
         if was_alt {
             self.enter_alt();
             self.render();
@@ -5499,7 +5508,7 @@ impl InlineLogView {
             self.leave_alt();
         }
         self.clear_main_footer();
-        safe_eprintln(line);
+        errln!("{}", line);
         if self.tty && !self.last_footer.is_empty() {
             if was_alt {
                 self.enter_alt();
@@ -5515,7 +5524,7 @@ impl InlineLogView {
         }
         if self.raw_follow {
             self.clear_main_footer();
-            safe_eprint(&clean);
+            errp!("{}", clean);
             if self.tty && !self.last_footer.is_empty() {
                 self.render();
             }
@@ -5609,7 +5618,7 @@ impl InlineLogView {
             frame.push_str(&clip_single_row(&base_footer, self.cols));
             frame.push_str("\x1b[?2026l");
             self.drawn_rows = 2;
-            safe_eprint(&frame);
+            errp!("{}", frame);
             return;
         }
 
@@ -5666,7 +5675,7 @@ impl InlineLogView {
         frame.push_str("\x1b[K\n");
         frame.push_str(&clip_single_row(&footer, self.cols));
         frame.push_str("\x1b[K\x1b[?2026l");
-        safe_eprint(&frame);
+        errp!("{}", frame);
     }
 
     fn finish_before_summary(&mut self) {
@@ -5761,10 +5770,10 @@ fn print_human_run_summary(
     if let Some(r) = receipt {
         let weak = weak_benchmark_lines(r);
         for line in &weak {
-            safe_println(line);
+            outln!("{}", line);
         }
         if !weak.is_empty() {
-            safe_println("");
+            outln!();
         }
         let v = &r["verdict"];
         let label = v["verdict_label"].as_str().unwrap_or("Done");
@@ -5793,7 +5802,7 @@ fn print_human_run_summary(
             _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
         };
         let mark = if footnote.is_some() { "*" } else { "" };
-        safe_println(&format!(
+        outln!(
             "{:<col_w$}{}{mark}",
             "Result",
             if one {
@@ -5801,25 +5810,25 @@ fn print_human_run_summary(
             } else {
                 fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
             }
-        ));
+        );
         if let Some(reason) = partial_reason {
             let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
             let tot_r = v["total_rounds"].as_u64().unwrap_or(0);
             let pct = (done_r * 100).checked_div(tot_r).unwrap_or(0);
-            safe_println(&format!(
+            outln!(
                 "{:<col_w$}{pct}% ({done_r}/{tot_r} rounds · {})",
                 "Progress",
                 friendly_stop_reason(reason)
-            ));
+            );
         }
         if one {
-            safe_println(&format!("{base_row:<col_w$}{base_short}"));
+            outln!("{base_row:<col_w$}{base_short}");
         } else {
-            safe_println(&format!("{:<col_w$}{}", base_row, fmt_duration_ms(base_ms)));
-            safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+            outln!("{:<col_w$}{}", base_row, fmt_duration_ms(base_ms));
+            outln!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms));
         }
         if let Some(line) = verdict_cli::instructions_summary(v) {
-            safe_println(&format!("{:<col_w$}{line}", "Instructions"));
+            outln!("{:<col_w$}{line}", "Instructions");
         }
 
         if let Some(cats) = r["categories"].as_array().filter(|a| !a.is_empty()) {
@@ -5846,16 +5855,16 @@ fn print_human_run_summary(
                     verdict_cli::fmt_profile_change(b, h, d)
                 ));
             }
-            safe_println(&format!("{:<col_w$}{}", "Runtime", parts.join(" · ")));
+            outln!("{:<col_w$}{}", "Runtime", parts.join(" · "));
         }
 
         if let Some(syms) = r["symbols"].as_array().filter(|a| !a.is_empty()) {
             let shown = syms.len().min(6);
-            safe_println(&format!(
+            outln!(
                 "{:<col_w$}top {shown} of {} symbols:",
                 "Symbols",
                 syms.len()
-            ));
+            );
             for s in syms.iter().take(shown) {
                 let sym = s["symbol"].as_str().unwrap_or("unknown");
                 let b = s["base_ms"].as_f64().unwrap_or(0.0);
@@ -5863,71 +5872,62 @@ fn print_human_run_summary(
                 let d = s["delta_pct"].as_f64().unwrap_or(0.0);
                 if one {
                     let name = truncate_display_label(sym, 38);
-                    safe_println(&format!(
-                        "{:<col_w$}  {name:<38} {}",
-                        "",
-                        fmt_duration_ms(b)
-                    ));
+                    outln!("{:<col_w$}  {name:<38} {}", "", fmt_duration_ms(b));
                     continue;
                 }
-                safe_println(&format!(
+                outln!(
                     "{:<col_w$}  {:<38} {} -> {} ({})",
                     "",
                     truncate_display_label(sym, 38),
                     fmt_duration_ms(b),
                     fmt_duration_ms(h),
                     verdict_cli::fmt_profile_change(b, h, d)
-                ));
+                );
             }
         }
     }
     if let Some(j) = job {
         let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
-        safe_println(&format!("{:<col_w$}{}", "Cost", fmt_usd(cost)));
+        outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     }
     let slug = job
         .and_then(|j| j["receipt_slug"].as_str())
         .or_else(|| receipt.and_then(|r| r["slug"].as_str()));
     if let Some(slug) = slug {
-        safe_println(&format!(
-            "{:<col_w$}https://verdict.build/r/{slug}",
-            "Report"
-        ));
+        outln!("{:<col_w$}https://verdict.build/r/{slug}", "Report");
     }
     if let Some(sh) = share
         && let Some(surl) = sh["share_url"].as_str()
     {
-        safe_println(&format!("{:<col_w$}{surl} (public)", "Public share"));
+        outln!("{:<col_w$}{surl} (public)", "Public share");
     }
     if let Some(run_id) = slug {
-        safe_println(&format!(
+        outln!(
             "{:<col_w$}run `verdict results {run_id} --json`",
             "Raw results"
-        ));
+        );
         if show_logs_hint
             && job.is_none_or(|j| j["log_retention_sec"].as_i64().unwrap_or(86_400) != 0)
         {
-            safe_println(&format!("{:<col_w$}run `verdict logs {run_id}`", "Logs"));
+            outln!("{:<col_w$}run `verdict logs {run_id}`", "Logs");
         }
     }
     if let Some(tip) = footnote {
-        safe_println(&format!("\n* {tip}"));
+        outln!("\n* {tip}");
     }
 }
 
 /// Prints the cases of a run. Without `all`, a long list shows only the first cases.
 fn print_cases(rows: &[Value], all: bool) {
-    safe_println("");
+    outln!();
     if rows.is_empty() {
-        safe_println(
-            "Cases: none found. Verdict reads the output of the common benchmark tools. A program can also print `{\"verdict_case\": \"name\", \"ns\": 512.5}` on one line for each case.",
+        outln!(
+            "{}",
+            "Cases: none found. Verdict reads the output of the common benchmark tools. A program can also print `{\"verdict_case\": \"name\", \"ns\": 512.5}` on one line for each case."
         );
         return;
     }
-    safe_println(&format!(
-        "Cases ({}, from the benchmark output)",
-        rows.len()
-    ));
+    outln!("Cases ({}, from the benchmark output)", rows.len());
     let shown = if all { rows.len() } else { rows.len().min(20) };
     for row in &rows[..shown] {
         let ms = |key: &str| row[key].as_f64().map(fmt_ns);
@@ -5937,12 +5937,12 @@ fn print_cases(rows: &[Value], all: bool) {
                 (None, Some(why)) => format!("skipped: {why}"),
                 (None, None) => "-".into(),
             };
-            safe_println(&format!(
+            outln!(
                 "  {}\n    {result}",
                 row["name"].as_str().unwrap_or_default()
-            ));
+            );
             for metric in row["metrics"].as_array().into_iter().flatten() {
-                safe_println(&format!("    {}", metric_line(metric)));
+                outln!("    {}", metric_line(metric));
             }
             continue;
         }
@@ -5979,19 +5979,19 @@ fn print_cases(rows: &[Value], all: bool) {
                 row["rounds"].as_u64().unwrap_or(0),
             )
         };
-        safe_println(&format!(
+        outln!(
             "  {}\n    {times}  {result}",
             row["name"].as_str().unwrap_or_default()
-        ));
+        );
         for metric in row["metrics"].as_array().into_iter().flatten() {
-            safe_println(&format!("    {}", metric_line(metric)));
+            outln!("    {}", metric_line(metric));
         }
     }
     if shown < rows.len() {
-        safe_println(&format!(
+        outln!(
             "  … and {} more. For all, add `--cases`.",
             rows.len() - shown
-        ));
+        );
     }
 }
 
@@ -6058,11 +6058,45 @@ fn print_fetched_run_summary(
 /// A result of a run (see `verdict_cli::result_views`) and its report, if it has one.
 type RunResult = (Value, Option<Value>);
 
-fn is_final(job: &Value) -> bool {
-    matches!(
-        job["status"].as_str(),
-        Some("succeeded" | "failed" | "cancelled")
-    )
+/// The candidates that failed since the last call. A run continues with its other candidates.
+fn new_failures(job: &Value, seen: &mut Vec<usize>) -> Vec<String> {
+    let mut lines = Vec::new();
+    for (i, view) in verdict_cli::result_views(job).iter().enumerate() {
+        if view["candidate"].is_null() || view["status"] != "failed" || seen.contains(&i) {
+            continue;
+        }
+        seen.push(i);
+        let name = truncate_display_label(verdict_cli::candidate_name(view), 40);
+        let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
+        lines.push(format!("✗ Failed      {name}: {reason}"));
+    }
+    lines
+}
+
+/// The error of a command that shows the result of a run. `verdict bench`, `verdict results` and
+/// `verdict wait` give the same exit code for the same run. The gate of `verdict bench` is
+/// `gate`: a regression is more important than a failed candidate.
+fn run_outcome(
+    job: &Value,
+    results: &[RunResult],
+    gate: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // With several candidates, a run succeeds when one of them has a result.
+    let run = match results {
+        [(view, _)] => view,
+        _ => job,
+    };
+    if run["status"] != "succeeded" {
+        return Err(run_failure(run));
+    }
+    gate()?;
+    if results
+        .iter()
+        .any(|(view, _)| view["status"] != "succeeded")
+    {
+        return Err("One or more candidates failed.".into());
+    }
+    Ok(())
 }
 
 /// The results that `id` names, with their reports.
@@ -6174,10 +6208,10 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
     }
     let weak = weak_benchmark_lines(&json!({"checks": checks}));
     for line in &weak {
-        safe_println(line);
+        outln!("{}", line);
     }
     if !weak.is_empty() {
-        safe_println("");
+        outln!();
     }
 
     let mut sorted: Vec<&RunResult> = results.iter().collect();
@@ -6195,7 +6229,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
         .fold(11, usize::max)
         + 3;
     let (base, _) = resolve_summary_labels(&results[0].0, &Value::Null);
-    safe_println(&format!("{:<col_w$}{base}", "Baseline"));
+    outln!("{:<col_w$}{base}", "Baseline");
     let mut tip = None;
     let mut partial = None;
     for (view, receipt) in sorted {
@@ -6239,36 +6273,33 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             };
             format!("Failed ({reason}){logs}")
         };
-        safe_println(&format!("{:<col_w$}{line}", name(view)));
+        outln!("{:<col_w$}{line}", name(view));
     }
-    safe_println("");
+    outln!();
     if let Some((done, total, reason)) = partial {
-        safe_println(&format!(
+        outln!(
             "{:<col_w$}{}% ({done}/{total} rounds · {})",
             "Progress",
             (done * 100).checked_div(total).unwrap_or(0),
             friendly_stop_reason(reason)
-        ));
+        );
     }
     let cost = job["charged_microusd"].as_i64().unwrap_or(0);
-    safe_println(&format!("{:<col_w$}{}", "Cost", fmt_usd(cost)));
+    outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     if let Some(id) = run_id {
-        safe_println(&format!("{:<col_w$}{}", "Comparison", comparison_url(id)));
+        outln!("{:<col_w$}{}", "Comparison", comparison_url(id));
     }
     if let Some(url) = share.and_then(|link| link["share_url"].as_str()) {
-        safe_println(&format!("{:<col_w$}{url} (public)", "Public share"));
+        outln!("{:<col_w$}{url} (public)", "Public share");
     }
     if let Some(id) = run_id {
-        safe_println(&format!(
-            "{:<col_w$}run `verdict results {id} --json`",
-            "Raw results"
-        ));
+        outln!("{:<col_w$}run `verdict results {id} --json`", "Raw results");
         if show_logs_hint && job["log_retention_sec"].as_i64() != Some(0) {
-            safe_println(&format!("{:<col_w$}run `verdict logs {id}`", "Logs"));
+            outln!("{:<col_w$}run `verdict logs {id}`", "Logs");
         }
     }
     if let Some(tip) = tip {
-        safe_println(&format!("\n* {tip}"));
+        outln!("\n* {tip}");
     }
 }
 
@@ -6386,6 +6417,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (4, "connection_lost")
     } else if e.starts_with("Run stopped early:") {
         (4, "stopped_early")
+    } else if e.starts_with(WAIT_IS_OVER) {
+        (5, "wait_timeout")
     } else if e.starts_with("Not signed in") || e.starts_with("Invalid API token") {
         (1, "auth_error")
     } else if e.starts_with("Run failed:") || e.starts_with("One or more candidates failed") {
@@ -6394,6 +6427,9 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "error")
     }
 }
+
+/// The start of the error of `verdict wait --timeout`. Nothing failed, so it has its own exit code.
+const WAIT_IS_OVER: &str = "The time to wait is over.";
 
 /// Sentinel error returned when `--json` already printed a complete structured error/status
 /// JSON object to stdout (such as `verdict doctor --json` with `"ok": false`) and only needs
@@ -6411,14 +6447,15 @@ fn main() -> ExitCode {
             let notice = e.strip_prefix(WAITLISTED);
             let text = notice.unwrap_or(&e);
             if as_json {
-                safe_eprintln(
-                    &serde_json::to_string(&json!({"error": text, "error_code": kind}))
-                        .unwrap_or_default(),
+                errln!(
+                    "{}",
+                    serde_json::to_string(&json!({"error": text, "error_code": kind}))
+                        .unwrap_or_default()
                 );
             } else if notice.is_some() {
-                safe_eprintln(text);
+                errln!("{}", text);
             } else {
-                safe_eprintln(&format!("Error: {e}"));
+                errln!("Error: {e}");
             }
             ExitCode::from(code)
         }

@@ -368,18 +368,18 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
                 "update_available": newer,
                 "managed_by": if homebrew { "homebrew" } else { "standalone" },
             });
-            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            crate::outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
             return Ok(());
         }
         if newer {
-            println!("Update available: v{CURRENT_VERSION} ({GIT_SHA}) -> {latest_tag}");
+            crate::outln!("Update available: v{CURRENT_VERSION} ({GIT_SHA}) -> {latest_tag}");
             if homebrew {
-                println!("Run `brew upgrade verdict-build/tap/verdict` to install.");
+                crate::outln!("Run `brew upgrade verdict-build/tap/verdict` to install.");
             } else {
-                println!("Run `verdict update` to install.");
+                crate::outln!("Run `verdict update` to install.");
             }
         } else {
-            println!("verdict v{CURRENT_VERSION} ({GIT_SHA}) is up to date.");
+            crate::outln!("verdict v{CURRENT_VERSION} ({GIT_SHA}) is up to date.");
         }
         return Ok(());
     }
@@ -400,11 +400,11 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
                 "updated": false,
                 "skills": skill_report,
             });
-            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            crate::outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else if skill_report.updated.is_empty() && skill_report.skipped_modified.is_empty() {
-            println!("Already up to date (v{CURRENT_VERSION}).");
+            crate::outln!("Already up to date (v{CURRENT_VERSION}).");
         } else {
-            println!("The CLI is up to date (v{CURRENT_VERSION}).");
+            crate::outln!("The CLI is up to date (v{CURRENT_VERSION}).");
         }
         return Ok(());
     }
@@ -423,7 +423,7 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
     };
 
     if !opts.as_json {
-        eprintln!("Downloading verdict {latest_tag} ({asset_name})...");
+        crate::errln!("Downloading verdict {latest_tag} ({asset_name})...");
     }
     let bin_bytes = fetch_bytes(&agent, &bin_url)?;
     let actual_sha = sha256_hex(&bin_bytes);
@@ -446,9 +446,9 @@ pub fn run_update(opts: UpdateOptions) -> Result<(), String> {
             "path": current_exe.display().to_string(),
             "skills": skill_report,
         });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
-        println!("Updated {ver_line} at {}", current_exe.display());
+        crate::outln!("Updated {ver_line} at {}", current_exe.display());
         let _ =
             sync_skills_with_new_binary(&current_exe, opts.repo_root.as_deref(), opts.force, false);
     }
@@ -506,18 +506,18 @@ fn update_from_source(
                 "source_commit": checkout_sha,
                 "update_available": differs,
             });
-            println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            crate::outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
         } else if differs {
-            println!(
+            crate::outln!(
                 "The checkout {} is at commit {checkout_sha}. The installed CLI is {GIT_SHA}.",
                 repo_dir.display()
             );
-            println!(
+            crate::outln!(
                 "Run `verdict update --from-source {}` to rebuild and install.",
                 repo_dir.display()
             );
         } else {
-            println!(
+            crate::outln!(
                 "The installed CLI ({GIT_SHA}) is up to date with the checkout ({checkout_sha})."
             );
         }
@@ -527,7 +527,7 @@ fn update_from_source(
     check_target_writable(current_exe)?;
 
     if !as_json {
-        eprintln!("Building {}...", repo_dir.display());
+        crate::errln!("Building {}...", repo_dir.display());
     }
     let status = Command::new("cargo")
         .args(["build", "--release", "--manifest-path"])
@@ -555,9 +555,9 @@ fn update_from_source(
             "path": current_exe.display().to_string(),
             "skills": skill_report,
         });
-        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+        crate::outln!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
-        println!("Updated {ver_line} at {}", current_exe.display());
+        crate::outln!("Updated {ver_line} at {}", current_exe.display());
         let _ = sync_skills_with_new_binary(current_exe, repo_root, force, false);
     }
     Ok(())

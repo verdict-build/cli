@@ -465,7 +465,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "run_id": run_id,
         "repo": job["repo"],
         "baseline": base,
-        "status": status,
+        "status": crate::run_status(job),
         "cores": job["cores"],
         "rounds": job["rounds"],
         "cost_usd": microusd_to_usd(charged),
@@ -1246,12 +1246,16 @@ fn filtered_log_page(
 ) -> Result<Value, String> {
     let resp = api.get_stream(&format!("/v1/jobs/{id}/raw-logs/stream"))?;
     let limit_reached = resp.header("x-verdict-log-limit-reached") == Some("true");
+    let lost_bytes = resp
+        .header("x-verdict-log-lost-bytes")
+        .and_then(|n| n.parse::<u64>().ok());
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
         .map_err(|e| format!("Could not read the full log: {e}"))?;
     let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
     page["log_limit_reached"] = json!(limit_reached);
+    page["lost_bytes"] = json!(lost_bytes.unwrap_or(0));
     Ok(page)
 }
 
@@ -2021,7 +2025,8 @@ fn dispatch_tool(
                     let end_byte = returned_offset.saturating_add(returned_bytes);
                     let remaining_bytes = total_bytes.saturating_sub(end_byte);
                     let is_subset = returned_bytes < total_bytes || returned_offset > 0 || has_more;
-                    let truncated = is_subset || log_limit_reached;
+                    let lost_bytes = raw["lost_bytes"].as_u64().unwrap_or(0);
+                    let truncated = is_subset || log_limit_reached || lost_bytes > 0;
 
                     // Repeat the filters, so that the offsets of the next call count the same text.
                     let mut same = String::new();
@@ -2072,6 +2077,8 @@ fn dispatch_tool(
                         "next_offset": next_offset,
                         "truncated": truncated,
                         "log_limit_reached": log_limit_reached,
+                        "lost_bytes": lost_bytes,
+                        "incomplete": crate::lost_log_notice(lost_bytes),
                         "how_to_read_more": how_to_read_more,
                         "expires_at": raw["expires_at"],
                     }));
