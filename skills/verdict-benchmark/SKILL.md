@@ -64,7 +64,7 @@ verdict bench main . --rounds 10 --detach --json   # returns run_id
 verdict wait <run_id> --json                       # prints the result
 ```
 
-A command with several candidates also has one `run_id`. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
+A command with several candidates also has one `run_id`. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
 
 To find a lost run ID, use `verdict runs --json`. If other agents use the same account, name your runs with `verdict bench --repo <name>` and filter with `verdict runs --repo <name>`.
 
@@ -74,8 +74,8 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 
 `next_step` is the short answer: `action` is `fix_benchmark`, `run_more_rounds` or `report_result`, and `reason` says why. When `next_step.ask_user` is present, put that question to the user in your reply. Do not leave it out, even when the verdict is clear.
 
-1. `status` must be `succeeded`. If not, go to "Handle a failure". A candidate that fails leaves the run, and the others continue.
-2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them, and ask if you should fix the benchmark.
+1. `status` must be `succeeded` or `partial`. If not, go to "Handle a failure". `partial` means that one or more candidates failed and the others have a result: `status` and `status_reason` of each candidate say which. A failed candidate shows as `failed` in `verdict status` at once, while the others continue.
+2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them. If `about` is `benchmark`, ask if you should fix the benchmark. If `about` is `result`, the benchmark is good and the entry tells you something about the result: report it, and do not ask.
    - `problem`: the result can be wrong. Do not trust the verdict. Fix the benchmark, then run it again.
    - `advice`: the measured times stay valid, so you can use the verdict. The benchmark can still be better.
    - No `level`: treat it as a `problem`, except `profile_missing`, which is advice.
@@ -125,13 +125,15 @@ verdict logs <run_id> --side "candidate 2"    # with several candidates: the one
 
 A failed build or round costs credits, so do not retry without a change. An infrastructure failure is not charged: run it again.
 
-With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `verdict bench`:
+With `--json`, errors go to stderr as `{"error", "error_code"}`. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
 
 - 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
 - 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse.
 - 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`.
 
-`verdict wait` exits with 1 if a run or one of its candidates did not succeed.
+- 5: the time of `verdict wait --timeout` is over. Nothing failed, and the run continues.
+
+In all cases, stdout has the results that exist.
 
 ## Protect the user
 

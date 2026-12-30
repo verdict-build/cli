@@ -365,6 +365,13 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 )
             }
         }
+        ("GET", "/v1/jobs/run_active") => (
+            200,
+            json!({"id": "run_active", "status": "running", "charged_microusd": 0, "created_at": 0, "candidates": [
+                {"id": "run_active", "ref": "good", "label": "good", "status": "running", "status_reason": ""},
+                {"id": "run_active_2", "ref": "broken", "label": "broken", "status": "failed", "status_reason": "build failed"},
+            ]}),
+        ),
         ("GET", "/v1/jobs/run_cases") => (
             200,
             json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
@@ -1198,6 +1205,7 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         .collect();
     assert_eq!(refs, ["small", "big", "broken"]);
     assert_eq!(all["results"][2]["status"], "failed");
+    assert_eq!(all["status"], "partial");
 
     // The ID of one candidate gives only its result.
     let big = json_of(&run(&["results", "run_many_2", "--json"]));
@@ -1212,6 +1220,24 @@ fn a_run_with_several_candidates_shows_all_of_them() {
     assert_eq!(json_of(&wait)["results"], all["results"]);
     let status = json_of(&run(&["status", "run_many", "--json"]));
     assert_eq!(status["candidates"][1]["ref"], "big");
+    assert_eq!(status["status"], "partial");
+    let text = stdout_of(&run(&["status", "run_many"]));
+    assert!(
+        text.contains("Status: partial") && text.contains("✗ Failed      broken"),
+        "{text}"
+    );
+
+    // Each command that shows the result has the same exit code. One good candidate is a success.
+    for command in ["results", "wait"] {
+        for json in [&[][..], &["--json"]] {
+            let code = |id| run(&[&[command, id], json].concat()).status.code();
+            assert_eq!(
+                (code("run_many"), code("run_many_2")),
+                (Some(1), Some(0)),
+                "{command}"
+            );
+        }
+    }
 
     let share = json_of(&run(&["share", "run_many", "--json"]));
     assert_eq!(share["share_url"], "https://verdict.build/s/c_1");
@@ -1228,6 +1254,7 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         "big"
     );
     let status = tool_json(&replies[&2]);
+    assert_eq!(status["status"], "partial");
     assert_eq!(status["candidates"][0]["comparison"]["delta_pct"], -2.0);
     assert_eq!(status["candidates"][2]["status"], "failed");
 }
@@ -2005,4 +2032,51 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         stdout_of(&out),
         "=== build (baseline) ===\ngo version go1.27.5\n"
     );
+}
+
+/// `verdict runs | head -3` stopped with a panic, because the reader closed the pipe.
+#[test]
+fn no_command_fails_when_the_reader_closes_the_pipe() {
+    let (api, _, _) = spawn_mock_api();
+    let commands: [&[&str]; 9] = [
+        &["runs"],
+        &["runs", "--json"],
+        &["status", "run_one"],
+        &["results", "run_one"],
+        &["wait", "run_one"],
+        &["logs", "run_cases"],
+        &["balance"],
+        &["plans"],
+        &["image"],
+    ];
+    for args in commands {
+        let (reader, stdout) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+            .env("VERDICT_API_URL", format!("http://{api}"))
+            .env("VERDICT_TOKEN", TOKEN_PRO)
+            .args(args)
+            .stdout(stdout)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{args:?}: {}", stderr_of(&out));
+        assert!(!stderr_of(&out).contains("panicked"), "{args:?}");
+    }
+}
+
+#[test]
+fn a_wait_that_ends_too_early_is_not_a_failed_run() {
+    let (api, _, _) = spawn_mock_api();
+    let out = run_verdict(
+        api,
+        TOKEN_PRO,
+        Path::new("/"),
+        &["wait", "run_active", "--timeout", "1"],
+    );
+    assert_eq!(out.status.code(), Some(5));
+    let text = stderr_of(&out);
+    // The failure of a candidate shows while the run continues.
+    assert!(text.contains("✗ Failed      broken: "), "{text}");
+    assert!(text.contains("These runs continue: run_active."), "{text}");
 }

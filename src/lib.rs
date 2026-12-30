@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod api;
 pub mod bundle;
@@ -7,6 +8,7 @@ pub mod details;
 pub mod local_run;
 pub mod mcp;
 pub mod mcp_install;
+pub mod output;
 pub mod skills;
 pub mod update;
 
@@ -97,6 +99,15 @@ pub fn log_side(side: &str) -> Result<LogSide, String> {
 /// The notice after a partial log (`verdict logs --tail-bytes` or `--offset`), with CLI flags.
 /// The `notice` text of the API names HTTP parameters, so the CLI does not show it.
 /// `limit` is the byte count that the user asked for.
+pub fn lost_log_notice(lost_bytes: u64) -> Option<String> {
+    (lost_bytes > 0).then(|| {
+        format!(
+            "The log is not complete: {lost_bytes} bytes could not be stored. The log has a mark at each missing part."
+        )
+    })
+}
+
+/// The notice for a log that is not complete.
 pub fn format_cli_partial_log_notice(
     res: &Value,
     run_id: &str,
@@ -128,6 +139,7 @@ pub fn format_cli_partial_log_notice(
     if res["log_limit_reached"].as_bool().unwrap_or(false) {
         parts.push("The run reached the 2 GiB log limit. Later output was not saved.".to_string());
     }
+    parts.extend(lost_log_notice(res["lost_bytes"].as_u64().unwrap_or(0)));
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
@@ -209,6 +221,34 @@ pub fn views_of(job: &Value, id: &str) -> Vec<Value> {
     views
 }
 
+/// The state of a run for the customer. `partial`: the run is finished, and some of its candidates
+/// failed. All commands and tools show a run with this function.
+pub fn run_status(job: &Value) -> &str {
+    let status = job["status"].as_str().unwrap_or("unknown");
+    let one_failed = || {
+        let candidates = job["candidates"].as_array();
+        candidates.is_some_and(|list| list.iter().any(|c| c["status"] == "failed"))
+    };
+    if status == "succeeded" && one_failed() {
+        "partial"
+    } else {
+        status
+    }
+}
+
+/// True when the API will not change the state of the run again.
+pub fn is_final(job: &Value) -> bool {
+    matches!(
+        job["status"].as_str(),
+        Some("succeeded" | "failed" | "cancelled")
+    )
+}
+
+/// What the result of a run says about its benchmark, and not about the measured code.
+pub fn is_about_benchmark(check: &Value) -> bool {
+    check["about"] != "result"
+}
+
 /// The name of the candidate of a view. Empty for a run of one version.
 pub fn candidate_name(view: &Value) -> &str {
     let text = |key: &str| {
@@ -288,7 +328,7 @@ pub fn several_results(
     let text = |key: &str| first[key].as_str().filter(|s| !s.is_empty());
     let mut out = json!({
         "run_id": job["id"],
-        "status": job["status"],
+        "status": run_status(job),
         "repo": job["repo"],
         "baseline": text("base_label").or_else(|| text("base_ref")),
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,

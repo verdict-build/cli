@@ -245,6 +245,18 @@ fn submodule_object_dirs() -> &'static std::sync::Mutex<BTreeSet<String>> {
 }
 
 fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, String> {
+    git_with_input(repo, args, extra_env, String::new())
+}
+
+/// Runs git with this text on its input.
+fn git_with_input(
+    repo: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    input: String,
+) -> Result<String, String> {
+    use std::io::Write;
+    use std::process::Stdio;
     let mut cmd = Command::new("git");
     cmd.args(args).current_dir(repo);
     let alternates: Vec<String> = submodule_object_dirs()
@@ -258,9 +270,28 @@ fn git_out(repo: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Str
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("Could not run git: {e}"))?;
+    let error = |e| format!("Could not run git: {e}");
+    let stdin = if input.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    };
+    let mut child = cmd
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(error)?;
+    // Git writes its output while it reads, so another thread writes the input. If git stops
+    // early, its exit status has the error.
+    let writer = child
+        .stdin
+        .take()
+        .map(|mut stdin| std::thread::spawn(move || stdin.write_all(input.as_bytes())));
+    let out = child.wait_with_output().map_err(error)?;
+    if let Some(writer) = writer {
+        let _ = writer.join();
+    }
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         if stderr.is_empty() {
@@ -536,6 +567,9 @@ fn stage_mounts_into_index(
             };
 
         let secret_patterns = untracked_secret_patterns(exclude_patterns);
+        // One git process reads all files, because a mount can have thousands of them.
+        let mut files: Vec<(PathBuf, String)> = Vec::new();
+        let mut entries = String::new();
         for (abs_path, dest_rel, not_tracked) in pairs {
             if is_excluded_path(&dest_rel, exclude_patterns)
                 || (not_tracked && is_excluded_path(&dest_rel, &secret_patterns))
@@ -543,46 +577,48 @@ fn stage_mounts_into_index(
                 excluded_set.insert(dest_rel);
                 continue;
             }
-            let mode = file_git_mode(&abs_path);
-            let blob_sha = if mode == "120000" {
-                let target = fs::read_link(&abs_path)
-                    .map_err(|e| format!("Could not read `{}`: {e}", abs_path.display()))?;
-                let mut cmd = Command::new("git");
-                cmd.args(["hash-object", "-w", "--stdin"])
-                    .current_dir(repo_root)
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::piped());
-                let mut child = cmd.spawn().map_err(|e| format!("Could not run git: {e}"))?;
-                if let Some(mut stdin) = child.stdin.take() {
-                    use std::io::Write;
-                    let _ = stdin.write_all(target.to_string_lossy().as_bytes());
-                }
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| format!("Could not run git: {e}"))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "Could not add the symbolic link `{}`: {}",
-                        abs_path.display(),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
-                String::from_utf8_lossy(&out.stdout).trim().to_string()
-            } else {
-                let abs_s = abs_path.to_string_lossy().to_string();
-                git_out(repo_root, &["hash-object", "-w", "--", &abs_s], &[])?
-                    .trim()
-                    .to_string()
-            };
-            let cacheinfo = format!("{mode},{blob_sha},{dest_rel}");
-            git_out(
-                repo_root,
-                &["update-index", "--add", "--cacheinfo", &cacheinfo],
-                &[("GIT_INDEX_FILE", idx_str)],
-            )?;
             added += 1;
+            let abs = abs_path.to_string_lossy();
+            let mode = file_git_mode(&abs_path);
+            let sha = if mode == "120000" {
+                let target =
+                    fs::read_link(&abs_path).map_err(|e| format!("Could not read `{abs}`: {e}"))?;
+                let target = target.to_string_lossy().into_owned();
+                git_with_input(repo_root, &["hash-object", "-w", "--stdin"], &[], target)?
+            } else if abs.starts_with('"') || abs.contains('\n') {
+                // Git reads such a name in a list of names in another way.
+                git_out(repo_root, &["hash-object", "-w", "--", &abs], &[])?
+            } else {
+                files.push((abs_path, dest_rel));
+                continue;
+            };
+            entries.push_str(&format!("{mode} {}\t{dest_rel}\0", sha.trim()));
         }
+        let names: String = files
+            .iter()
+            .map(|(abs, _)| format!("{}\n", abs.to_string_lossy()))
+            .collect();
+        let shas = git_with_input(
+            repo_root,
+            &["hash-object", "-w", "--stdin-paths"],
+            &[],
+            names,
+        )?;
+        if shas.lines().count() != files.len() {
+            return Err(format!(
+                "Could not read all files of the mount `{}`.",
+                m.source.display()
+            ));
+        }
+        for ((abs, dest_rel), sha) in files.iter().zip(shas.lines()) {
+            entries.push_str(&format!("{} {sha}\t{dest_rel}\0", file_git_mode(abs)));
+        }
+        git_with_input(
+            repo_root,
+            &["update-index", "-z", "--index-info"],
+            &[("GIT_INDEX_FILE", idx_str)],
+            entries,
+        )?;
     }
     Ok(added)
 }
@@ -886,12 +922,30 @@ pub fn create_clean_bundle(
         repo: repo_root,
         refs: Vec::new(),
     };
-    for (i, source) in std::iter::once(&base).chain(candidates).enumerate() {
+    let sources: Vec<&VersionSource> = std::iter::once(&base).chain(candidates).collect();
+    for (i, source) in sources.iter().enumerate() {
         // Unique refs for each run: two commands in one repository do not collide.
         let name = match i {
             0 => format!("{nonce}-base"),
             _ => format!("{nonce}-c{i}"),
         };
+        // Candidates that differ only in their commands have the same files: pack them one time.
+        let same = sources[..i]
+            .iter()
+            .position(|s| s.target == source.target && s.mounts == source.mounts);
+        if let Some(same) = same {
+            let first: &PackedVersion = &versions[same];
+            let ref_in_bundle = format!("refs/verdict/snap-{name}");
+            let args = ["update-ref", &ref_in_bundle, &first.ref_in_bundle];
+            git_out(repo_root, &args, &[])?;
+            ref_guard.refs.push(ref_in_bundle.clone());
+            versions.push(PackedVersion {
+                ref_in_bundle,
+                commit_sha: first.commit_sha.clone(),
+                dirty: first.dirty,
+            });
+            continue;
+        }
         let (orphan, commit_sha, dirty, included, excluded) = resolve_target_commit(
             repo_root,
             source.target,
@@ -1180,5 +1234,65 @@ mod tests {
         }
         assert_eq!(heads.lines().count(), 3);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn identical_versions_and_mounts_are_packed_one_time() {
+        use super::{DiffTarget, MountSpec, VersionSource, create_clean_bundle};
+        let dir = std::env::temp_dir().join(format!("verdict-pack-once-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (repo, extra) = (dir.join("repo"), dir.join("extra"));
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(extra.join("sub")).unwrap();
+        git(&repo, &["init", "-q"]);
+        fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "one"]);
+        for i in 0..300 {
+            fs::write(extra.join(format!("sub/file {i}.txt")), format!("{i}\n")).unwrap();
+        }
+        fs::write(extra.join("\"quoted\nname\".txt"), "odd\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sub/file 1.txt", extra.join("link")).unwrap();
+
+        let target = DiffTarget::GitRef("HEAD".into());
+        let mounts = [MountSpec {
+            source: extra.clone(),
+            dest_subdir: "m".into(),
+        }];
+        let with = VersionSource {
+            target: &target,
+            mounts: &mounts,
+        };
+        let without = VersionSource {
+            target: &target,
+            mounts: &[],
+        };
+        let bundle = dir.join("out.bundle");
+        let art = create_clean_bundle(&repo, with, &[with, without, with], &[], &bundle).unwrap();
+        assert_eq!(art.candidates.len(), 3);
+
+        let clone = dir.join("clone");
+        fs::create_dir_all(&clone).unwrap();
+        git(&clone, &["init", "-q"]);
+        let path = bundle.to_str().unwrap();
+        git(
+            &clone,
+            &["fetch", "-q", path, "refs/verdict/*:refs/verdict/*"],
+        );
+        let tree =
+            |r: &str| git_out(&clone, &["rev-parse", &format!("{r}^{{tree}}")], &[]).unwrap();
+        let [a, b, c] = [0, 1, 2].map(|i| tree(&art.candidates[i].ref_in_bundle));
+        assert_eq!((&a, &a), (&tree(&art.base.ref_in_bundle), &c));
+        assert_ne!(a, b);
+        let show = |file: &str| {
+            let name = format!("{}:m/{file}", art.base.ref_in_bundle);
+            git_out(&clone, &["show", &name], &[]).unwrap()
+        };
+        assert_eq!(show("sub/file 299.txt"), "299\n");
+        assert_eq!(show("\"quoted\nname\".txt"), "odd\n");
+        #[cfg(unix)]
+        assert_eq!(show("link"), "sub/file 1.txt");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

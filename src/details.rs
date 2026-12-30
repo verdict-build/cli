@@ -342,12 +342,15 @@ pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
 pub fn set_next_step(out: &mut Value) {
     let checks = out["checks"].as_array().cloned().unwrap_or_default();
     let titles = |advice: bool| -> Vec<String> {
-        let of_level = checks.iter().filter(|c| crate::is_advice(c) == advice);
+        let of_level = checks
+            .iter()
+            .filter(|c| crate::is_about_benchmark(c) && crate::is_advice(c) == advice);
         of_level
             .filter_map(|c| c["title"].as_str().map(str::to_string))
             .collect()
     };
     let (problems, advice) = (titles(false), titles(true));
+    let notes = checks.iter().any(|c| !crate::is_about_benchmark(c));
     let completed = out["rounds"]["completed"].as_u64().unwrap_or(0);
     out["next_step"] = if !problems.is_empty() {
         json!({
@@ -371,6 +374,11 @@ pub fn set_next_step(out: &mut Value) {
                 "The measured times are valid, but the benchmark can tell more. {} Do you want me to improve it?",
                 advice.join(" ")
             ),
+        })
+    } else if notes {
+        json!({
+            "action": "report_result",
+            "reason": "The measured times are valid. Report them together with the notes in `checks`. The benchmark needs no change.",
         })
     } else if out.get("candidate").is_none() {
         json!({
@@ -545,6 +553,19 @@ mod tests {
                 .contains("The work varies.")
         );
         assert!(step(json!([]), 10).get("ask_user").is_none());
+
+        // The user has nothing to decide about a result of a good benchmark.
+        let note = json!({"id": "metrics_worse", "about": "result", "level": "advice", "title": "One metric is worse."});
+        let only_note = step(json!([note]), 10);
+        assert!(only_note.get("ask_user").is_none(), "{only_note}");
+        assert!(
+            only_note["reason"]
+                .as_str()
+                .unwrap()
+                .contains("notes in `checks`")
+        );
+        let both = step(json!([note, advice]), 10);
+        assert!(!both["ask_user"].as_str().unwrap().contains("metric"));
     }
 
     #[test]
