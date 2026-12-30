@@ -35,7 +35,7 @@ verdict bench main . --rounds 10 --json    # the measurement
 
 Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 seconds, change the amount of work and probe again. Local time does not predict remote time. The default is 10 rounds.
 
-A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
+A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all in one command: `verdict bench main feat/a feat/b --rounds 10`. This is one run: each round measures the baseline and every candidate once, so you can compare all of them with each other. It has one ID, one cost and one time limit. Do not start a run for each candidate.
 
 - To compare settings of the same code, for example libraries, runtimes or compiler options, name them in `verdict.toml`:
 
@@ -48,7 +48,7 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
   env = { JSON_LIBRARY = "yyjson" }
   ```
 
-  `verdict bench` runs all of them on the current files, and `verdict bench --candidates yyjson` runs only the ones that you name. With MCP, leave out `baseline`. Each candidate is a separate run with its own cost. `build` and `bench` get the variables of their version and must use them. Versions in the command, such as `verdict bench main .`, win over the file.
+  `verdict bench` runs all of them on the current files, and `verdict bench --candidates yyjson` runs only the ones that you name. With MCP, leave out `baseline`. All of them are in one run. `build` and `bench` get the variables of their version and must use them. Versions in the command, such as `verdict bench main .`, win over the file.
 - `--env KEY=VALUE` sets a variable for `build` and `bench` on all versions, for example the amount of work. It wins over the same variable in `verdict.toml`.
 - `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions. To use it in each run, add `mount = ["<path>:<subdir>"]` to `verdict.toml`. That path starts at the root of the repository.
 - `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
@@ -64,17 +64,17 @@ verdict bench main . --rounds 10 --detach --json   # returns run_id
 verdict wait <run_id> --json                       # prints the result
 ```
 
-With several candidates, `--detach` returns the IDs in `runs`. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
+A command with several candidates also has one `run_id`. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
 
 To find a lost run ID, use `verdict runs --json`. If other agents use the same account, name your runs with `verdict bench --repo <name>` and filter with `verdict runs --repo <name>`.
 
 ## Decide
 
-Read the JSON in this order. With several candidates, each entry in `results` has these fields.
+Read the JSON in this order. With several candidates, the fields of the run (`run_id`, `status`, `cost_usd`, `comparison_url`) are at the top, and each entry in `results` has the fields below for one candidate, the fastest first. `position` is the place of the candidate in the command.
 
 `next_step` is the short answer: `action` is `fix_benchmark`, `run_more_rounds` or `report_result`, and `reason` says why. When `next_step.ask_user` is present, put that question to the user in your reply. Do not leave it out, even when the verdict is clear.
 
-1. `status` must be `succeeded`. If not, go to "Handle a failure".
+1. `status` must be `succeeded`. If not, go to "Handle a failure". A candidate that fails leaves the run, and the others continue.
 2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them, and ask if you should fix the benchmark.
    - `problem`: the result can be wrong. Do not trust the verdict. Fix the benchmark, then run it again.
    - `advice`: the measured times stay valid, so you can use the verdict. The benchmark can still be better.
@@ -120,6 +120,7 @@ Read `status_reason`, then the part of the log that you need:
 ```bash
 verdict logs <run_id> --phase build --side candidate --tail 100
 verdict logs <run_id> --phase bench --round 1 --grep error
+verdict logs <run_id> --side "candidate 2"    # with several candidates: the one with `position` 2
 ```
 
 A failed build or round costs credits, so do not retry without a change. An infrastructure failure is not charged: run it again.
@@ -130,12 +131,12 @@ With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `
 - 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse.
 - 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`.
 
-`verdict wait` exits with 1 if a run did not succeed.
+`verdict wait` exits with 1 if a run or one of its candidates did not succeed.
 
 ## Protect the user
 
 - Secrets: a remote run uploads the files of both versions. The upload follows Git: it has every file that Git tracks, also a committed `.env` or key, and no file that Git ignores. For `.` and worktrees, it also has new files that Git does not track yet, except files that look like a secret. To upload such a new file, commit it or add a `!` pattern to `exclude` (`verdict.toml`), and only when the user confirms that it holds no secret. The files of a submodule are uploaded only if it is checked out (`git submodule update --init --recursive`). The JSON field `bundle.excluded_files` lists what was left out. The report shows commands and `--env` values, so never put a secret there.
-- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, or `max_usd` in `verdict.toml` for each command, and use it when they want a limit. The candidates share it evenly.
+- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, or `max_usd` in `verdict.toml` for each command, and use it when they want a limit. The limit is for the whole run, with all candidates.
 - Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
 - Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`.
 - CI: when the user wants a check on each pull request, run `verdict init-ci`. They add the `VERDICT_TOKEN` secret themselves.

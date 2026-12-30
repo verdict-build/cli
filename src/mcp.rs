@@ -306,6 +306,76 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     out
 }
 
+/// The full result of one view of a run (see `crate::result_views`).
+fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
+    let [all_symbols, full_commands, all_cases] = all;
+    let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
+    clean["status"] = view["status"].clone();
+    clean["cost_usd"] = json!(microusd_to_usd(
+        view["charged_microusd"].as_i64().unwrap_or(0)
+    ));
+    if let Some(bc) = view["build_cmd"].as_str().filter(|s| !s.is_empty()) {
+        apply_mcp_command_field(&mut clean, "build_cmd", bc, full_commands);
+    }
+    for (side, sha) in [
+        ("baseline", &view["base_commit_sha"]),
+        ("candidate", &view["candidate"]["commit_sha"]),
+    ] {
+        if let Some(sha) = sha.as_str().filter(|s| !s.is_empty())
+            && let Some(obj) = clean.get_mut(side).and_then(Value::as_object_mut)
+        {
+            obj.insert("commit".into(), Value::String(sha.to_string()));
+        }
+    }
+    if let Some(build) = crate::build_json(view) {
+        clean["build"] = build;
+    }
+    clean["logs_truncated"] = json!(view["logs_truncated"].as_bool().unwrap_or(false));
+    if let Some(c_at) = view["created_at"].as_i64() {
+        clean["created_at"] = json!(c_at);
+        clean["created_at_iso"] = json!(crate::iso_utc(c_at));
+    }
+    if let Some(r) = view["status_reason"].as_str().filter(|s| !s.is_empty()) {
+        clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
+    }
+    if view["status"].as_str() != Some("succeeded") {
+        clean["stopped_early"] = json!(true);
+        if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
+            comp.insert("verdict".into(), Value::Null);
+        }
+    }
+    // The hint of a shortened command must name the MCP argument.
+    for field in ["bench_cmd", "build_cmd"] {
+        if clean[format!("{field}_truncated")] == json!(true)
+            && let Some(cmd) = clean[field].as_str()
+        {
+            clean[field] = json!(cmd.replace(
+                "pass `--full-commands` for",
+                "pass `full_commands: true` for"
+            ));
+        }
+    }
+    if all_cases {
+        let rows = crate::details::receipt_cases(receipt).unwrap_or_default();
+        let total = rows
+            .len()
+            .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
+        clean["cases"] = json!([]);
+        crate::details::add_cases(&mut clean, rows, total, true);
+    }
+    clean
+}
+
+/// The report of a view, or `None` when the view has none.
+fn view_receipt(api: &ApiClient, view: &Value) -> Result<Option<Value>, ToolDispatchErr> {
+    view["receipt_slug"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|slug| api.get_json(&format!("/v1/receipts/{slug}")))
+        .transpose()
+        .map_err(ToolDispatchErr::ToolError)
+}
+
 /// An agent must not raise the spend limit of its human. Billing is read-only here.
 const ADDITIONAL_USAGE_AGENT_NOTE: &str = "You cannot change billing. Give the human this link: https://verdict.build/dashboard/billing. On the Free plan, `verdict_checkout` gives a link to subscribe.";
 
@@ -391,15 +461,10 @@ fn sanitize_job_summary(job: &Value) -> Value {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| job["base_ref"].as_str().unwrap_or(""));
-    let head = job["head_label"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| job["head_ref"].as_str().unwrap_or(""));
     let mut obj = json!({
         "run_id": run_id,
         "repo": job["repo"],
         "baseline": base,
-        "candidate": head,
         "status": status,
         "cores": job["cores"],
         "rounds": job["rounds"],
@@ -407,11 +472,6 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "created_at": job["created_at"],
         "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
-    if head.is_empty()
-        && let Some(obj) = obj.as_object_mut()
-    {
-        obj.remove("candidate");
-    }
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);
     }
@@ -428,10 +488,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
     if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
         obj["progress"] = job["progress"].clone();
     }
-    if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
-        obj["report_url"] = Value::String(format!("https://verdict.build/r/{slug}"));
-        obj["report_access"] = json!("private");
-    }
+    crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj
 }
 
@@ -962,7 +1019,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Compare two or more versions of the code, and find out which one is faster. With only `baseline`, it measures that version on its own. Without `baseline`, it runs the baseline and the candidates that `verdict.toml` names. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
+            "Compare two or more versions of the code, and find out which one is faster. With only `baseline`, it measures that version on its own. Without `baseline`, it runs the baseline and the candidates that `verdict.toml` names. This uploads the code and uses credits, unless `local` is true. The call starts one run, also with several candidates, and returns its ID immediately. Read the result later with `verdict_results`.",
             [false, false, false, true],
             json!({
                 "type": "object",
@@ -972,7 +1029,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `baseline`. Each one is a separate run with its own cost. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
+                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
                     },
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
@@ -992,7 +1049,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
-                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Several candidates share the limit equally. Default: `max_usd` in `verdict.toml`, or no limit."},
+                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
@@ -1003,7 +1060,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function of the profile. By default, you get the most important ones."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public link that shows this profile. This needs `wait: true` and the same `profile`. For a link that shows only the times, use `verdict_share`."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
-                    "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run IDs immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the runs finish. Many clients stop a call after 60 seconds, which can cancel the run."}
+                    "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run ID immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the run is finished. Many clients stop a call after 60 seconds, which can cancel the run."}
                 },
                 "required": ["repo_path"]
             }),
@@ -1026,7 +1083,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_results",
             "Read Benchmark Result",
-            "Read the result of a finished run. You get the verdict, the change with its 99% confidence interval, the times and the profile. If `checks` is not empty, the benchmark is weak. Fix it before you trust the result.",
+            "Read the result of a finished run. You get the verdict, the change with its 99% confidence interval, the times and the profile. With several candidates, `results` has one entry for each of them, the fastest first. If `checks` is not empty, the benchmark is weak. Fix it before you trust the result.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1059,7 +1116,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "max_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Return at most this many bytes. Default: 65536."},
                     "tail_bytes": {"type": "integer", "minimum": 1024, "maximum": 2097152, "description": "Return this many bytes from the end of the log. If you set this, `offset` and `max_bytes` have no effect."},
                     "phase": {"type": "string", "enum": ["build", "bench", "profile", "unpack"], "description": "Return only this phase of the run."},
-                    "side": {"type": "string", "enum": ["baseline", "candidate"], "description": "Return only the output of this version."},
+                    "side": {"type": "string", "description": "Return only the output of this version: `baseline` or `candidate`. With several candidates, `candidate 2` is the second one in the command."},
                     "round": {"type": "integer", "minimum": 1, "description": "Return only this round."},
                     "grep": {"type": "string", "description": "Return only the lines that contain exactly this text."},
                     "tail_lines": {"type": "integer", "minimum": 1, "description": "Return only this many lines from the end. The other filters apply first."},
@@ -1570,7 +1627,7 @@ fn dispatch_tool(
                     });
                 let err_msg = with_additional_usage_note(err_msg);
                 // Preserve structured partial / multi-candidate stdout JSON so agents NEVER lose
-                // run_ids, costs, or succeeded candidates when one candidate fails!
+                // the run ID, the cost or the good candidates when one candidate fails!
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
                     if let Some(obj) = parsed.as_object_mut() {
                         obj.insert("error".into(), Value::String(mcp_words(&err_msg)));
@@ -1676,101 +1733,46 @@ fn dispatch_tool(
                     ToolDispatchErr::ToolError("`full_commands` must be a boolean.".into())
                 })?,
             };
-            let job_res = api.get_json::<Value>(&format!("/v1/jobs/{id}"));
-            match api.get_json::<Value>(&format!("/v1/receipts/{id}")) {
-                Ok(raw) => {
-                    let mut clean =
-                        format_clean_receipt_json_opts(&raw, all_symbols, full_commands);
-                    if let Ok(job) = job_res {
-                        clean["status"] = job["status"].clone();
-                        clean["cost_usd"] = json!(microusd_to_usd(
-                            job["charged_microusd"].as_i64().unwrap_or(0)
-                        ));
-                        if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
-                            apply_mcp_command_field(&mut clean, "build_cmd", bc, full_commands);
-                        }
-                        if let Some(sha) = job["base_commit_sha"].as_str().filter(|s| !s.is_empty())
-                            && let Some(obj) =
-                                clean.get_mut("baseline").and_then(Value::as_object_mut)
-                        {
-                            obj.insert("commit".into(), Value::String(sha.to_string()));
-                        }
-                        if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
-                            && let Some(obj) =
-                                clean.get_mut("candidate").and_then(Value::as_object_mut)
-                        {
-                            obj.insert("commit".into(), Value::String(sha.to_string()));
-                        }
-                        if let Some(build) = crate::build_json(&job) {
-                            clean["build"] = build;
-                        }
-                        clean["logs_truncated"] =
-                            json!(job["logs_truncated"].as_bool().unwrap_or(false));
-                        if let Some(c_at) = job["created_at"].as_i64() {
-                            clean["created_at"] = json!(c_at);
-                            clean["created_at_iso"] = json!(crate::iso_utc(c_at));
-                        }
-                        if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-                            clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
-                        }
-                        if job["status"].as_str() != Some("succeeded") {
-                            clean["stopped_early"] = json!(true);
-                            if let Some(comp) =
-                                clean.get_mut("comparison").and_then(Value::as_object_mut)
-                            {
-                                comp.insert("verdict".into(), Value::Null);
-                            }
-                        }
-                    }
-                    // The hint of a shortened command must name the MCP argument.
-                    for field in ["bench_cmd", "build_cmd"] {
-                        if clean[format!("{field}_truncated")] == json!(true)
-                            && let Some(cmd) = clean[field].as_str()
-                        {
-                            clean[field] = json!(cmd.replace(
-                                "pass `--full-commands` for",
-                                "pass `full_commands: true` for"
-                            ));
-                        }
-                    }
-                    if args.get("cases").and_then(Value::as_bool) == Some(true) {
-                        let rows = crate::details::receipt_cases(&raw).unwrap_or_default();
-                        let total = rows
-                            .len()
-                            .max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
-                        clean["cases"] = json!([]);
-                        crate::details::add_cases(&mut clean, rows, total, true);
-                    }
-                    Ok(clean)
-                }
-                Err(_) => match job_res {
-                    Ok(job) => {
-                        let st = job["status"].as_str().unwrap_or("unknown");
-                        let msg = match st {
-                            "queued" => match job["queue_position"].as_u64() {
-                                Some(pos) => format!(
-                                    "Run `{id}` is queued (position {pos}). Call `verdict_status` until it is finished."
-                                ),
-                                None => format!(
-                                    "Run `{id}` is queued. Call `verdict_status` until it is finished."
-                                ),
-                            },
-                            "running" | "terminating" => format!(
-                                "Run `{id}` is not finished. Call `verdict_status` until it is finished."
-                            ),
-                            "failed" | "cancelled" => {
-                                let reason = friendly_mcp_stop_reason(
-                                    job["status_reason"].as_str().unwrap_or("failed"),
-                                );
-                                format!("Run `{id}` has no result ({st}: {reason}).")
-                            }
-                            _ => format!("Run `{id}` has no result yet."),
-                        };
-                        Err(ToolDispatchErr::ToolError(msg))
-                    }
-                    Err(e) => Err(ToolDispatchErr::ToolError(crate::run_error(&id, e))),
-                },
+            let all_cases = args.get("cases").and_then(Value::as_bool) == Some(true);
+            let job: Value = api
+                .get_json(&format!("/v1/jobs/{id}"))
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
+            let views = crate::views_of(&job, &id);
+            let mut rows = Vec::with_capacity(views.len());
+            for view in &views {
+                let row = view_receipt(api, view)?
+                    .map(|r| result_json(view, &r, [all_symbols, full_commands, all_cases]));
+                rows.push((view, row));
             }
+            if rows.iter().any(|(_, row)| row.is_some()) {
+                if rows.len() > 1 {
+                    return Ok(crate::several_results(&job, rows, friendly_mcp_stop_reason));
+                }
+                return Ok(rows.remove(0).1.unwrap_or_default());
+            }
+            let view = views.first().unwrap_or(&job);
+            let st = view["status"].as_str().unwrap_or("unknown");
+            let msg = match st {
+                "queued" => match job["queue_position"].as_u64() {
+                    Some(pos) => format!(
+                        "Run `{id}` is queued (position {pos}). Call `verdict_status` until it is finished."
+                    ),
+                    None => {
+                        format!("Run `{id}` is queued. Call `verdict_status` until it is finished.")
+                    }
+                },
+                "running" | "terminating" => format!(
+                    "Run `{id}` is not finished. Call `verdict_status` until it is finished."
+                ),
+                "failed" | "cancelled" => {
+                    let reason = friendly_mcp_stop_reason(
+                        view["status_reason"].as_str().unwrap_or("failed"),
+                    );
+                    format!("Run `{id}` has no result ({st}: {reason}).")
+                }
+                _ => format!("Run `{id}` has no result yet."),
+            };
+            Err(ToolDispatchErr::ToolError(msg))
         }
         "verdict_balance" => {
             let raw: Value = api
@@ -1819,20 +1821,27 @@ fn dispatch_tool(
                 .get_json(&format!("/v1/jobs/{id}"))
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             let mut summary = sanitize_job_summary(&job);
-            if let Some(build) = crate::build_json(&job) {
+            let views = crate::views_of(&job, &id);
+            let build_view = if views.len() == 1 { &views[0] } else { &job };
+            if let Some(build) = crate::build_json(build_view) {
                 summary["build"] = build;
             }
             summary["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
-            if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty())
-                && let Ok(receipt) = api.get_json::<Value>(&format!("/v1/receipts/{slug}"))
-            {
+            for (i, view) in views.iter().enumerate() {
+                let Ok(Some(receipt)) = view_receipt(api, view) else {
+                    continue;
+                };
                 let clean = format_clean_receipt_json(&receipt);
                 summary["baseline_median_ms"] = clean["baseline"]["median_ms"].clone();
+                let out = match summary["candidates"].get_mut(i) {
+                    Some(row) if views.len() > 1 => row,
+                    _ => &mut summary,
+                };
                 if !crate::is_one_version(&receipt) {
-                    summary["comparison"] = clean["comparison"].clone();
-                    summary["candidate_median_ms"] = clean["candidate"]["median_ms"].clone();
+                    out["comparison"] = clean["comparison"].clone();
+                    out["candidate_median_ms"] = clean["candidate"]["median_ms"].clone();
                 }
-                summary["checks"] = clean["checks"].clone();
+                out["checks"] = clean["checks"].clone();
             }
             Ok(summary)
         }
@@ -1848,21 +1857,32 @@ fn dispatch_tool(
                 .get("hide_repo")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let job: Value = api
+                .get_json(&format!("/v1/jobs/{id}"))
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
+            // A run with several candidates has one link for all of them.
+            let target = match crate::views_of(&job, &id).len() {
+                1 => "receipts",
+                _ => "comparisons",
+            };
             let link: Value = api
                 .post_json(
-                    &format!("/v1/receipts/{id}/shares"),
+                    &format!("/v1/{target}/{id}/shares"),
                     &json!({"disclosure_level": level_wire, "label": label, "hide_repo": hide_repo}),
                 )
                 .map_err(ToolDispatchErr::ToolError)?;
-            Ok(json!({
+            let mut out = json!({
                 "run_id": id,
                 "token": link["token"],
                 "share_url": link["share_url"],
-                "card_svg_url": link["card_svg_url"],
                 "include": inc_raw,
                 "label": link["label"],
                 "hide_repo": link["hide_repo"],
-            }))
+            });
+            if link["card_svg_url"].is_string() {
+                out["card_svg_url"] = link["card_svg_url"].clone();
+            }
+            Ok(out)
         }
         "verdict_share_revoke" => {
             let raw_tok = args

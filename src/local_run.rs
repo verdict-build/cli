@@ -24,11 +24,60 @@ pub struct ProgressSnapshot<'a> {
 }
 
 pub struct LocalRunOutcome {
-    pub receipt: Value,
-    pub elapsed: Duration,
     pub cpu_model: String,
     pub build_base_ms: Option<f64>,
-    pub build_head_ms: Option<f64>,
+    /// One for each candidate, in the order of the command. A run of one version has one, with
+    /// the report of that version.
+    pub results: Vec<LocalResult>,
+}
+
+pub struct LocalResult {
+    pub build_ms: Option<f64>,
+    /// The report, or why the candidate failed.
+    pub receipt: Result<Value, String>,
+}
+
+/// One version of a local run.
+struct Version {
+    dir: PathBuf,
+    /// ` (candidate 2)` after a title of the log. The only version needs no name.
+    suffix: String,
+    build_ms: Option<f64>,
+    samples: Vec<f64>,
+    failure: Option<String>,
+}
+
+/// The order of `n` versions in round `round`, the same as in a remote run: each version has each
+/// place equally often, and comes after each other version equally often. Two versions alternate.
+fn round_order(n: usize, round: usize) -> Vec<usize> {
+    let place = |i: usize| {
+        if i % 2 == 1 {
+            i.div_ceil(2)
+        } else {
+            (n - i / 2) % n
+        }
+    };
+    let mut order: Vec<usize> = (0..n).map(|i| (place(i) + round % n) % n).collect();
+    if n % 2 == 1 && (round / n) % 2 == 1 {
+        order.reverse();
+    }
+    order
+}
+
+/// Takes a failed candidate out of the run. An error ends the run: the baseline or the last
+/// candidate failed, or the time limit is over.
+fn drop_version(
+    versions: &mut [Version],
+    side: usize,
+    reason: String,
+    deadline: Option<Instant>,
+) -> Result<(), String> {
+    versions[side].failure = Some(reason.clone());
+    let timed_out = deadline.is_some_and(|d| Instant::now() >= d);
+    if side == 0 || timed_out || versions[1..].iter().all(|v| v.failure.is_some()) {
+        return Err(reason);
+    }
+    Ok(())
 }
 
 /// A temporary folder. It goes away with this value.
@@ -505,13 +554,13 @@ fn median_range(samples: &[f64]) -> Option<(f64, f64)> {
     Some((sorted[k], sorted[sorted.len() - 1 - k]))
 }
 
-/// Execute a local A/B benchmark run emitting identical progress snapshots and receipt JSON
-/// as remote Verdict workers, so both code paths share the exact same renderer.
+/// Runs the baseline and all candidates on this computer, in the same rounds. The progress and the
+/// reports have the same form as those of a remote run.
 #[allow(clippy::too_many_arguments)]
-pub fn run_local_diff<F>(
+pub fn run_local<F>(
     repo_name: &str,
     base_label: &str,
-    cand_label: &str,
+    candidate_labels: &[&str],
     art: &BundleArtifact,
     bundle_bytes: &[u8],
     build_cmd: &str,
@@ -520,7 +569,6 @@ pub fn run_local_diff<F>(
     rounds: usize,
     timeout_sec: u64,
     follow_logs: &AtomicBool,
-    tag: &str,
     mut on_progress: F,
 ) -> Result<LocalRunOutcome, String>
 where
@@ -535,12 +583,10 @@ where
     let cpu_model = detect_local_cpu_model();
     let mut tick = 0usize;
 
-    let ws = TempWorkspace::create(tag)?;
+    let ws = TempWorkspace::create("run")?;
     let bundle_file = ws.root.join("repo.bundle");
     fs::write(&bundle_file, bundle_bytes)
         .map_err(|e| format!("Could not write a temporary file: {e}"))?;
-    let base_dir = ws.root.join("base_ws").join("repo");
-    let cand_dir = ws.root.join("head_ws").join("repo");
 
     on_progress(&ProgressSnapshot {
         percent: 5,
@@ -550,161 +596,99 @@ where
         tick,
     });
     tick = tick.wrapping_add(1);
-    unpack_ref(&bundle_file, &art.base_ref_in_bundle, &base_dir)?;
-    // Without a name for the candidate, the run measures only the base.
-    let one = cand_label.is_empty();
-    if !one {
-        unpack_ref(&bundle_file, &art.head_ref_in_bundle, &cand_dir)?;
+    let mut versions = Vec::with_capacity(art.candidates.len() + 1);
+    for (i, packed) in std::iter::once(&art.base)
+        .chain(&art.candidates)
+        .enumerate()
+    {
+        let dir = ws.root.join(format!("v{i}")).join("repo");
+        unpack_ref(&bundle_file, &packed.ref_in_bundle, &dir)?;
+        versions.push(Version {
+            dir,
+            suffix: match (i, art.candidates.len()) {
+                (_, 0) => String::new(),
+                (0, _) => " (baseline)".into(),
+                (_, 1) => " (candidate)".into(),
+                (n, _) => format!(" (candidate {n})"),
+            },
+            build_ms: None,
+            samples: Vec::new(),
+            failure: None,
+        });
     }
-    let side = |name: &str| {
-        if one {
-            String::new()
-        } else {
-            format!(" ({name})")
-        }
-    };
 
-    let base_build_dur = run_shell_cmd_with_progress(
-        &base_dir,
-        build_cmd,
-        12,
-        "build",
-        if one {
-            "Building"
-        } else {
-            "Building the baseline"
-        },
-        &format!("build{}", side("baseline")),
-        follow_logs,
-        deadline,
-        exec_start,
-        &mut tick,
-        &mut on_progress,
-    )?;
-    let head_build_dur = run_shell_cmd_with_progress(
-        &cand_dir,
-        if one { "" } else { build_cmd },
-        18,
-        "build",
-        "Building the candidate",
-        "build (candidate)",
-        follow_logs,
-        deadline,
-        exec_start,
-        &mut tick,
-        &mut on_progress,
-    )?;
-    let (build_base_ms, build_head_ms) = if build_cmd.trim().is_empty() {
-        (None, None)
-    } else {
-        (
-            Some((base_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
-            (!one).then(|| (head_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
-        )
-    };
+    let has_build = !build_cmd.trim().is_empty();
+    for side in 0..versions.len() {
+        let version = &versions[side];
+        let name = version.suffix.trim().trim_matches(['(', ')']);
+        let message = match name {
+            "" => "Building".to_string(),
+            name => format!("Building the {name}"),
+        };
+        let built = run_shell_cmd_with_progress(
+            &version.dir,
+            build_cmd,
+            12 + side * 6 / versions.len(),
+            "build",
+            &message,
+            &format!("build{}", version.suffix),
+            follow_logs,
+            deadline,
+            exec_start,
+            &mut tick,
+            &mut on_progress,
+        );
+        match built {
+            Ok(time) => {
+                versions[side].build_ms =
+                    has_build.then(|| (time.as_secs_f64() * 100_000.0).round() / 100.0);
+            }
+            Err(reason) => drop_version(&mut versions, side, reason, deadline)?,
+        }
+    }
 
     let pairs = rounds.clamp(1, 500);
-    let mut base_ms = Vec::with_capacity(pairs);
-    let mut cand_ms = Vec::with_capacity(pairs);
     let settle = Duration::from_millis(250);
-
     for p in 0..pairs {
-        let round_num = p + 1;
-        let pct_start = (20 + (p * 75) / pairs).min(95);
-        let pct_mid = (20 + ((p * 2 + 1) * 75) / (pairs * 2)).min(95);
-        let (b, c) = if one || p % 2 == 0 {
-            let msg_b = format!("Round {round_num}/{pairs}{}", side("baseline"));
-            let b = run_shell_cmd_with_progress(
-                &base_dir,
-                bench_cmd,
-                pct_start,
-                "bench",
-                &msg_b,
-                &format!("round {round_num}/{pairs}{}", side("baseline")),
-                follow_logs,
-                deadline,
-                exec_start,
-                &mut tick,
-                &mut on_progress,
-            )?;
-            if one {
-                base_ms.push(b.as_secs_f64() * 1000.0);
-                on_progress(&ProgressSnapshot {
-                    percent: (20 + (round_num * 75) / pairs).min(95),
-                    phase: "bench",
-                    message: &format!("Round {round_num}/{pairs} complete"),
-                    elapsed: exec_start.elapsed(),
-                    tick,
-                });
-                tick = tick.wrapping_add(1);
-                if round_num < pairs {
-                    std::thread::sleep(settle);
-                }
-                continue;
+        let round = format!("{}/{pairs}", p + 1);
+        let alive: Vec<usize> = (0..versions.len())
+            .filter(|&i| versions[i].failure.is_none())
+            .collect();
+        for (place, i) in round_order(alive.len(), p).into_iter().enumerate() {
+            let side = alive[i];
+            if place > 0 {
+                std::thread::sleep(settle);
             }
-            std::thread::sleep(settle);
-            let msg_c = format!("Round {round_num}/{pairs} (candidate)");
-            let c = run_shell_cmd_with_progress(
-                &cand_dir,
+            let version = &versions[side];
+            let ran = run_shell_cmd_with_progress(
+                &version.dir,
                 bench_cmd,
-                pct_mid,
+                (20 + (p * alive.len() + place) * 75 / (pairs * alive.len())).min(95),
                 "bench",
-                &msg_c,
-                &format!("round {round_num}/{pairs} (candidate)"),
+                &format!("Round {round}{}", version.suffix),
+                &format!("round {round}{}", version.suffix),
                 follow_logs,
                 deadline,
                 exec_start,
                 &mut tick,
                 &mut on_progress,
-            )?;
-            (b, c)
-        } else {
-            let msg_c = format!("Round {round_num}/{pairs} (candidate)");
-            let c = run_shell_cmd_with_progress(
-                &cand_dir,
-                bench_cmd,
-                pct_start,
-                "bench",
-                &msg_c,
-                &format!("round {round_num}/{pairs} (candidate)"),
-                follow_logs,
-                deadline,
-                exec_start,
-                &mut tick,
-                &mut on_progress,
-            )?;
-            std::thread::sleep(settle);
-            let msg_b = format!("Round {round_num}/{pairs}{}", side("baseline"));
-            let b = run_shell_cmd_with_progress(
-                &base_dir,
-                bench_cmd,
-                pct_mid,
-                "bench",
-                &msg_b,
-                &format!("round {round_num}/{pairs}{}", side("baseline")),
-                follow_logs,
-                deadline,
-                exec_start,
-                &mut tick,
-                &mut on_progress,
-            )?;
-            (b, c)
+            );
+            match ran {
+                Ok(time) => versions[side].samples.push(time.as_secs_f64() * 1000.0),
+                Err(reason) => drop_version(&mut versions, side, reason, deadline)?,
+            }
+        }
+        let change = match versions.as_slice() {
+            [base, candidate] => match (base.samples.last(), candidate.samples.last()) {
+                (Some(b), Some(c)) if *b > 0.0 => format!(" ({:+.1}%)", (c - b) / b * 100.0),
+                _ => String::new(),
+            },
+            _ => String::new(),
         };
-        let b_ms = b.as_secs_f64() * 1000.0;
-        let c_ms = c.as_secs_f64() * 1000.0;
-        base_ms.push(b_ms);
-        cand_ms.push(c_ms);
-        let delta = if b_ms > 0.0 {
-            ((c_ms - b_ms) / b_ms) * 100.0
-        } else {
-            0.0
-        };
-        let pct_done = (20 + (round_num * 75) / pairs).min(95);
-        let done_msg = format!("Round {round_num}/{pairs} complete ({:+.1}%)", delta);
         on_progress(&ProgressSnapshot {
-            percent: pct_done,
+            percent: (20 + ((p + 1) * 75) / pairs).min(95),
             phase: "bench",
-            message: &done_msg,
+            message: &format!("Round {round} complete{change}"),
             elapsed: exec_start.elapsed(),
             tick,
         });
@@ -714,70 +698,115 @@ where
         }
     }
 
-    let stats = compare_paired(&base_ms, &cand_ms);
-    let range = median_range(&base_ms);
-
-    let mut receipt = json!({
-        "slug": Value::Null,
-        "repo": repo_name,
-        "base_ref": base_label,
-        "head_ref": cand_label,
-        "bench_cmd": bench_cmd,
-        "disclosure_level": "level0",
-        "verdict": {
+    let receipt = |head_ref: &str, verdict: Value| {
+        json!({
+            "slug": Value::Null,
+            "repo": repo_name,
+            "base_ref": base_label,
+            "head_ref": head_ref,
+            "bench_cmd": bench_cmd,
+            "disclosure_level": "level0",
+            "verdict": verdict,
+            "hardware": {
+                "cpu_model": cpu_model,
+                "physical_cores": cores,
+                "clock_ghz_locked": Value::Null,
+                "smt_disabled": false,
+                "resctrl_l3_mask": "none",
+                "mbm_breaker_active": false,
+                "network_disabled_during_bench": false,
+                "locked_harness_sha256": Value::Null
+            }
+        })
+    };
+    let candidates = versions.split_off(1);
+    let base = versions.remove(0);
+    let base_ms = &base.samples;
+    let results = if candidates.is_empty() {
+        let range = median_range(base_ms);
+        let verdict = json!({
             "benchmark_name": bench_cmd,
-            "speedup_ratio": stats.speedup_ratio,
-            "delta_pct": stats.delta_pct,
-            "ci99_low_pct": stats.ci99_low_pct,
-            "ci99_high_pct": stats.ci99_high_pct,
-            "p_value": stats.p_value,
-            "base_median_ms": median(&base_ms),
-            "head_median_ms": median(&cand_ms),
-            "base_rsd_pct": rsd_pct(&base_ms),
-            "head_rsd_pct": rsd_pct(&cand_ms),
-            "base_samples_ms": base_ms,
-            "head_samples_ms": cand_ms,
-            "verdict_label": stats.label,
-            "completed_rounds": pairs as u32,
-            "total_rounds": pairs as u32,
-            "partial_reason": Value::Null
-        },
-        "hardware": {
-            "cpu_model": cpu_model,
-            "physical_cores": cores,
-            "clock_ghz_locked": Value::Null,
-            "smt_disabled": false,
-            "resctrl_l3_mask": "none",
-            "mbm_breaker_active": false,
-            "network_disabled_during_bench": false,
-            "locked_harness_sha256": Value::Null
-        }
-    });
-
-    if one {
-        // The same fields as the report of a run with one version.
-        receipt["verdict"] = json!({
-            "benchmark_name": bench_cmd,
-            "base_median_ms": median(&base_ms),
+            "base_median_ms": median(base_ms),
             "median_ci99_low_ms": range.map(|r| r.0),
             "median_ci99_high_ms": range.map(|r| r.1),
-            "base_rsd_pct": rsd_pct(&base_ms),
+            "base_rsd_pct": rsd_pct(base_ms),
             "base_samples_ms": base_ms,
             "verdict_label": "Measured",
             "completed_rounds": pairs as u32,
             "total_rounds": pairs as u32,
             "partial_reason": Value::Null
         });
-    }
-
-    // Unused import guard for io on non-TTY
-    let _ = io::ErrorKind::Other;
+        vec![LocalResult {
+            build_ms: None,
+            receipt: Ok(receipt("", verdict)),
+        }]
+    } else {
+        let result = |(candidate, label): (Version, &&str)| {
+            let build_ms = candidate.build_ms;
+            if let Some(reason) = candidate.failure {
+                return LocalResult {
+                    build_ms,
+                    receipt: Err(reason),
+                };
+            }
+            let head_ms = &candidate.samples;
+            let stats = compare_paired(base_ms, head_ms);
+            let verdict = json!({
+                "benchmark_name": bench_cmd,
+                "speedup_ratio": stats.speedup_ratio,
+                "delta_pct": stats.delta_pct,
+                "ci99_low_pct": stats.ci99_low_pct,
+                "ci99_high_pct": stats.ci99_high_pct,
+                "p_value": stats.p_value,
+                "base_median_ms": median(base_ms),
+                "head_median_ms": median(head_ms),
+                "base_rsd_pct": rsd_pct(base_ms),
+                "head_rsd_pct": rsd_pct(head_ms),
+                "base_samples_ms": base_ms,
+                "head_samples_ms": head_ms,
+                "verdict_label": stats.label,
+                "completed_rounds": pairs as u32,
+                "total_rounds": pairs as u32,
+                "partial_reason": Value::Null
+            });
+            LocalResult {
+                build_ms,
+                receipt: Ok(receipt(label, verdict)),
+            }
+        };
+        candidates
+            .into_iter()
+            .zip(candidate_labels)
+            .map(result)
+            .collect()
+    };
 
     Ok(LocalRunOutcome {
-        receipt,
-        elapsed: exec_start.elapsed(),
+        build_base_ms: base.build_ms,
+        results,
         cpu_model,
-        build_base_ms,
-        build_head_ms,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::round_order;
+
+    #[test]
+    fn each_version_has_each_place_equally_often() {
+        assert_eq!(round_order(1, 3), [0]);
+        assert_eq!(
+            (round_order(2, 0), round_order(2, 1)),
+            (vec![0, 1], vec![1, 0])
+        );
+        for n in 2..7 {
+            let mut places = vec![vec![0; n]; n];
+            for round in 0..2 * n {
+                for (place, version) in round_order(n, round).into_iter().enumerate() {
+                    places[version][place] += 1;
+                }
+            }
+            assert!(places.iter().flatten().all(|&count| count == 2), "{n}");
+        }
+    }
 }

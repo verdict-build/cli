@@ -141,6 +141,17 @@ fn mock_balance(token: &str) -> Value {
 }
 
 /// The answer of the mock API to a change of the additional usage settings.
+fn mock_receipt(slug: &str, head: &str, delta: f64) -> Value {
+    json!({
+        "slug": slug, "base_ref": "main", "head_ref": head, "bench_cmd": "./kv.test",
+        "hardware": {"cpu_model": "Test CPU", "physical_cores": 1},
+        "verdict": {"verdict_label": if delta < 0.0 { "Faster" } else { "Slower" }, "completed_rounds": 10,
+            "total_rounds": 10, "base_median_ms": 100.0, "head_median_ms": 100.0 + delta, "delta_pct": delta,
+            "speedup_ratio": 100.0 / (100.0 + delta), "ci99_low_pct": delta - 0.5, "ci99_high_pct": delta + 0.5},
+        "checks": [{"id": "short_rounds", "level": "problem", "title": "The rounds are short.", "detail": "50 ms.", "fix": "Do more work."}]
+    })
+}
+
 fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -229,8 +240,40 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "status": "succeeded",
                 "status_reason": "",
                 "charged_microusd": 1250,
-                "receipt_slug": "verdict-myrepo-abc123"
+                "base_label": "main",
+                "build_cache_hit": false,
+                "candidates": [{
+                    "id": "job_mock_01", "ref": "opt", "label": "opt", "commit_sha": "c1", "status": "succeeded",
+                    "status_reason": "", "build_ms": 5.0, "receipt_slug": "verdict-myrepo-abc123"
+                }]
             }),
+        ),
+        ("GET", "/v1/receipts/verdict-myrepo-abc123") => {
+            (200, mock_receipt("verdict-myrepo-abc123", "opt", -20.0))
+        }
+        ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
+            let candidate = |id: &str, label: &str, ok: bool| {
+                json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "build_ms": 5.0,
+                    "status": if ok { "succeeded" } else { "failed" },
+                    "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
+                    "receipt_slug": ok.then_some(id)})
+            };
+            (
+                200,
+                json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
+                "receipt_slug": null, "created_at": 0, "base_label": "main", "build_base_ms": 5.0, "build_cache_hit": false,
+                "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
+                    candidate("run_many", "small", true),
+                    candidate("run_many_2", "big", true),
+                    candidate("run_many_3", "broken", false),
+                ]}),
+            )
+        }
+        ("GET", "/v1/receipts/run_many") => (200, mock_receipt("run_many", "small", -2.0)),
+        ("GET", "/v1/receipts/run_many_2") => (200, mock_receipt("run_many_2", "big", 30.0)),
+        ("POST", "/v1/comparisons/run_many/shares") => (
+            200,
+            json!({"token": "c_1", "share_url": "https://verdict.build/s/c_1", "label": ""}),
         ),
         ("POST", "/v1/receipts/verdict-myrepo-abc123/shares") => (
             200,
@@ -324,7 +367,8 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         }
         ("GET", "/v1/jobs/run_cases") => (
             200,
-            json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_cases", "created_at": 0}),
+            json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
+                "candidates": [{"id": "run_cases", "ref": "b", "label": "b", "status": "succeeded", "status_reason": "", "receipt_slug": "run_cases"}]}),
         ),
         ("GET", "/v1/receipts/run_cases") => (
             200,
@@ -343,7 +387,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_one") => (
             200,
             json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_one", "created_at": 0,
-                "base_ref": "main", "head_ref": "", "base_label": "main", "head_label": "", "build_base_ms": 5.0, "build_cache_hit": false}),
+                "base_ref": "main", "base_label": "main", "candidates": [], "build_base_ms": 5.0, "build_cache_hit": false}),
         ),
         ("GET", "/v1/receipts/run_one") => (
             200,
@@ -600,7 +644,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
-        .args(["bench", "main", "opt", "opt2", "--json"])
+        .args(["bench", "main", "opt", "opt2", "--json", "--detach"])
         .output()
         .unwrap();
     assert!(
@@ -610,7 +654,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     );
     let parsed3: Value = serde_json::from_slice(&out3.stdout).unwrap();
     assert_eq!(parsed3["baseline"], "main");
-    assert_eq!(parsed3["results"].as_array().unwrap().len(), 2);
+    assert_eq!(parsed3["candidates"], json!(["opt", "opt2"]));
 
     // 3. `verdict balance` human output
     let bal_out = Command::new(bin)
@@ -1051,16 +1095,9 @@ fn repo_config_defaults_mounts_and_image() {
         .filter(|(path, _)| path == "/v1/jobs")
         .map(|(_, body)| body.clone())
         .collect();
-    let labels: Vec<_> = jobs
-        .iter()
-        .map(|j| {
-            (
-                j["base_label"].as_str().unwrap(),
-                j["head_label"].as_str().unwrap(),
-            )
-        })
-        .collect();
-    assert_eq!(labels, [("main", "opt")]);
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0]["base_label"], "main");
+    assert_eq!(jobs[0]["candidates"][0]["label"], "opt");
     assert_eq!(jobs[0]["build_cmd"], "true");
     assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
@@ -1097,9 +1134,7 @@ fn one_version_runs_without_a_comparison() {
         job
     };
     assert_eq!(job["base_label"], "main");
-    for empty in ["head_ref", "head_label", "head_commit_sha"] {
-        assert_eq!(job[empty], "", "{empty}");
-    }
+    assert_eq!(job["candidates"], json!([]));
 
     let gate = ["bench", "main", "--fail-on-regression"];
     let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
@@ -1134,6 +1169,70 @@ fn one_version_runs_without_a_comparison() {
 }
 
 #[test]
+fn a_run_with_several_candidates_shows_all_of_them() {
+    let (api, _, posts) = spawn_mock_api();
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, Path::new("/"), args);
+
+    let text = stdout_of(&run(&["results", "run_many"]));
+    let place = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}: {text}"));
+    assert!(place("\nsmall ") < place("\nbig "));
+    assert!(place("\nbig ") < place("\nbroken "));
+    place("`verdict logs run_many --side \"candidate 3\"`");
+    place("https://verdict.build/compare/run_many\n");
+    place("$1.25");
+    // All candidates have the same problem of the benchmark: the text has it once.
+    assert_eq!(text.matches("The rounds are short.").count(), 1, "{text}");
+
+    let json_of =
+        |out: &std::process::Output| -> Value { serde_json::from_str(&stdout_of(out)).unwrap() };
+    let all = json_of(&run(&["results", "run_many", "--json"]));
+    assert_eq!(
+        (&all["run_id"], &all["cost_usd"]),
+        (&json!("run_many"), &json!(1.25))
+    );
+    let refs: Vec<_> = all["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["candidate"]["ref"])
+        .collect();
+    assert_eq!(refs, ["small", "big", "broken"]);
+    assert_eq!(all["results"][2]["status"], "failed");
+
+    // The ID of one candidate gives only its result.
+    let big = json_of(&run(&["results", "run_many_2", "--json"]));
+    assert_eq!(
+        (&big["run_id"], &big["candidate_id"]),
+        (&json!("run_many"), &json!("run_many_2"))
+    );
+    assert_eq!(big["candidate"]["ref"], "big");
+
+    let wait = run(&["wait", "run_many", "--json"]);
+    assert_eq!(wait.status.code(), Some(1), "one candidate failed");
+    assert_eq!(json_of(&wait)["results"], all["results"]);
+    let status = json_of(&run(&["status", "run_many", "--json"]));
+    assert_eq!(status["candidates"][1]["ref"], "big");
+
+    let share = json_of(&run(&["share", "run_many", "--json"]));
+    assert_eq!(share["share_url"], "https://verdict.build/s/c_1");
+    assert_eq!(posts.lock().unwrap().len(), 1);
+
+    let call = |id, name: &str| {
+        let params = json!({"name": name, "arguments": {"run_id": "run_many"}});
+        (id, "tools/call", params)
+    };
+    let calls = [call(1, "verdict_results"), call(2, "verdict_status")];
+    let replies = mcp_exchange(api, TOKEN_PRO, &calls);
+    assert_eq!(
+        tool_json(&replies[&1])["results"][1]["candidate"]["ref"],
+        "big"
+    );
+    let status = tool_json(&replies[&2]);
+    assert_eq!(status["candidates"][0]["comparison"]["delta_pct"], -2.0);
+    assert_eq!(status["candidates"][2]["status"], "failed");
+}
+
+#[test]
 fn verdict_toml_names_the_baseline_and_the_candidates() {
     let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-named-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1153,17 +1252,15 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .collect();
         (stderr_of(&out), jobs)
     };
-    let labels = |jobs: &[Value]| -> Vec<(String, String)> {
-        let label = |job: &Value, key: &str| job[key].as_str().unwrap().to_string();
-        jobs.iter()
-            .map(|j| (label(j, "base_label"), label(j, "head_label")))
-            .collect()
-    };
-    let pairs = |names: &[(&str, &str)]| -> Vec<(String, String)> {
-        names
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect()
+    // One command is always one run. The names of its versions, the baseline first.
+    let labels = |jobs: &[Value]| -> String {
+        assert_eq!(jobs.len(), 1);
+        let candidates = jobs[0]["candidates"].as_array().unwrap();
+        let names = candidates.iter().map(|c| c["label"].as_str().unwrap());
+        std::iter::once(jobs[0]["base_label"].as_str().unwrap())
+            .chain(names)
+            .collect::<Vec<_>>()
+            .join(" ")
     };
 
     // Without a baseline in the file, the command must name a version.
@@ -1178,7 +1275,7 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     );
     fs::write(&config, &only_baseline).unwrap();
     let (err, jobs) = bench(TOKEN_PRO, &[]);
-    assert_eq!(labels(&jobs), pairs(&[("simdjson", "")]), "{err}");
+    assert_eq!(labels(&jobs), "simdjson", "{err}");
     assert_eq!(jobs[0]["max_microusd"], 2_000_000);
     assert!(
         err.contains("No command and no file of your project uses `LIB`"),
@@ -1195,23 +1292,24 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     fs::write(repo.join("lib.txt"), "LIB BUF\n").unwrap();
     let (err, jobs) = bench(TOKEN_PRO, &["--env", "N=5"]);
     // The candidates keep the order of the file.
-    let both = pairs(&[("simdjson", "yyjson"), ("simdjson", "rapidjson")]);
-    assert_eq!(labels(&jobs), both, "{err}");
+    assert_eq!(labels(&jobs), "simdjson yyjson rapidjson", "{err}");
+    let refs = jobs[0]["candidates"].as_array().unwrap();
+    assert_ne!(refs[0]["ref"], refs[1]["ref"]);
     assert!(!err.contains("No command and no file"), "{err}");
     assert!(err.contains("rapidjson: BUF=1 LIB=rapid json"), "{err}");
-    assert_eq!(jobs[0]["max_microusd"], 1_000_000);
+    assert_eq!(jobs[0]["max_microusd"], 2_000_000);
     for (key, command) in [("build_cmd", "true"), ("bench_cmd", "sh bench.sh")] {
         let expected = format!(". ./.verdict-settings || exit 1\nexport N='5'\n{command}");
-        assert_eq!(jobs[1][key], expected.as_str());
+        assert_eq!(jobs[0][key], expected.as_str());
     }
 
     let (err, jobs) = bench(TOKEN_PRO, &["--candidates", "rapidjson", "--max-usd", "1"]);
-    assert_eq!(labels(&jobs), pairs(&[("simdjson", "rapidjson")]), "{err}");
+    assert_eq!(labels(&jobs), "simdjson rapidjson", "{err}");
     assert_eq!(jobs[0]["max_microusd"], 1_000_000);
 
     // Versions in the command win over the file.
     let (err, jobs) = bench(TOKEN_PRO, &["main", "opt"]);
-    assert_eq!(labels(&jobs), pairs(&[("main", "opt")]), "{err}");
+    assert_eq!(labels(&jobs), "main opt", "{err}");
     assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
     for (args, part) in [
@@ -1313,16 +1411,15 @@ fn balance_and_bench_limits_follow_the_plan() {
         "{empty_err}"
     );
 
-    // Pro plan, credits used, additional usage on: the run starts.
-    let usage = run_verdict(
-        api,
-        TOKEN_PRO_USAGE,
-        &repo,
-        &["bench", "main", "opt", "opt2", "--json"],
-    );
+    // Pro plan, credits used, additional usage on: the run starts. Two candidates are one run.
+    let args = ["bench", "main", "opt", "opt2", "--detach", "--json"];
+    let usage = run_verdict(api, TOKEN_PRO_USAGE, &repo, &args);
     assert!(usage.status.success(), "{}", stderr_of(&usage));
-    let parsed: Value = serde_json::from_slice(&usage.stdout).unwrap();
-    assert_eq!(parsed["results"].as_array().unwrap().len(), 2);
+    let queued: Value = serde_json::from_slice(&usage.stdout).unwrap();
+    assert_eq!(queued["run_id"], "job_mock_01");
+    assert_eq!(queued["candidates"], json!(["opt", "opt2"]));
+    let compare = "https://verdict.build/compare/job_mock_01";
+    assert_eq!(queued["comparison_url"], compare);
 
     // Pro plan, credits used, additional usage off: the error points to the billing page.
     let off = run_verdict(
@@ -1728,7 +1825,7 @@ fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
     // `verdict_results` reads the run and then the result: only the first request counts.
     let results: Vec<&LoggedRequest> = mcp
         .iter()
-        .filter(|r| r.path.ends_with("job_mock_01"))
+        .filter(|r| r.path.ends_with("job_mock_01") || r.path.ends_with("abc123"))
         .collect();
     assert!(
         results.len() >= 2,

@@ -68,12 +68,28 @@ pub fn validate_log_phase(phase: &str) -> Result<(), String> {
     }
 }
 
-/// Checks the `--side` value of `verdict logs`.
-pub fn validate_log_side(side: &str) -> Result<(), String> {
-    match side.trim().to_ascii_lowercase().as_str() {
-        "baseline" | "base" | "candidate" | "head" | "cand" => Ok(()),
+/// The part of a run that `verdict logs --side` selects.
+#[derive(Debug)]
+pub enum LogSide {
+    Baseline,
+    Candidates,
+    /// The place of the candidate in the command, from 1.
+    Candidate(usize),
+}
+
+/// Reads the `--side` value of `verdict logs`.
+pub fn log_side(side: &str) -> Result<LogSide, String> {
+    let low = side.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "baseline" | "base" => return Ok(LogSide::Baseline),
+        "candidate" | "head" | "cand" => return Ok(LogSide::Candidates),
+        _ => {}
+    }
+    let number = low.strip_prefix("candidate").unwrap_or(&low).trim();
+    match number.parse() {
+        Ok(n) if n > 0 => Ok(LogSide::Candidate(n)),
         _ => Err(format!(
-            "Invalid `--side` `{side}`. Use `baseline` or `candidate`."
+            "Invalid `--side` `{side}`. Use `baseline`, `candidate`, or `candidate 2` for the second candidate."
         )),
     }
 }
@@ -150,26 +166,187 @@ pub fn profile_label(profile_level: &Value) -> Option<&'static str> {
     }
 }
 
-/// True for a run, a receipt or a result with one version: nothing is compared.
-pub fn is_one_version(run: &Value) -> bool {
-    run["head_ref"].as_str() == Some("")
+/// True for a receipt with one version: nothing is compared.
+pub fn is_one_version(receipt: &Value) -> bool {
+    receipt["head_ref"].as_str() == Some("")
+}
+
+/// The page that compares all candidates of a run.
+pub fn comparison_url(run_id: &str) -> String {
+    format!("https://verdict.build/compare/{run_id}")
+}
+
+/// One value for each result that a run can have. For a run with candidates, each value has the
+/// fields of the run, and the status, the reason and the report of one candidate, which is in
+/// `candidate`. A run of one version has only itself.
+pub fn result_views(job: &Value) -> Vec<Value> {
+    let candidates = job["candidates"].as_array().filter(|c| !c.is_empty());
+    let Some(candidates) = candidates else {
+        return vec![job.clone()];
+    };
+    let mut run = job.clone();
+    run.as_object_mut().map(|run| run.remove("candidates"));
+    let view = |(i, candidate): (usize, &Value)| {
+        let mut view = run.clone();
+        for key in ["status", "status_reason", "receipt_slug", "result"] {
+            view[key] = candidate[key].clone();
+        }
+        view["candidate"] = candidate.clone();
+        view["candidate"]["position"] = json!(i + 1);
+        view
+    };
+    candidates.iter().enumerate().map(view).collect()
+}
+
+/// The results that an ID names: all of a run, or one candidate for an ID such as `run_1a2b_2`.
+pub fn views_of(job: &Value, id: &str) -> Vec<Value> {
+    let mut views = result_views(job);
+    if job["id"] != id
+        && let Some(i) = views.iter().position(|v| v["candidate"]["id"] == id)
+    {
+        return vec![views.swap_remove(i)];
+    }
+    views
+}
+
+/// The name of the candidate of a view. Empty for a run of one version.
+pub fn candidate_name(view: &Value) -> &str {
+    let text = |key: &str| {
+        view["candidate"][key]
+            .as_str()
+            .filter(|text| !text.is_empty())
+    };
+    text("label").or_else(|| text("ref")).unwrap_or_default()
+}
+
+/// Adds the candidates of a run to its summary: `candidate` for one, and `candidates` with their
+/// status for more. `reason` makes a stored failure reason readable.
+pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> String) {
+    let report = |view: &Value| {
+        let slug = view["receipt_slug"].as_str().filter(|s| !s.is_empty())?;
+        Some(format!("https://verdict.build/r/{slug}"))
+    };
+    let views = result_views(job);
+    if let [view] = views.as_slice() {
+        if !candidate_name(view).is_empty() {
+            out["candidate"] = json!(candidate_name(view));
+        }
+        if let Some(url) = report(view) {
+            out["report_url"] = json!(url);
+            out["report_access"] = json!("private");
+        }
+        return;
+    }
+    let row = |view: &Value| {
+        let mut row = json!({
+            "candidate_id": view["candidate"]["id"],
+            "position": view["candidate"]["position"],
+            "ref": candidate_name(view),
+            "status": view["status"],
+        });
+        if view["status"] == "failed" {
+            row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
+        }
+        if let Some(url) = report(view) {
+            row["report_url"] = json!(url);
+        }
+        row
+    };
+    out["candidates"] = views.iter().map(row).collect();
+    if views.iter().any(|view| report(view).is_some()) {
+        out["comparison_url"] = json!(comparison_url(job["id"].as_str().unwrap_or("")));
+        out["report_access"] = json!("private");
+    }
+}
+
+/// The fields of a result that are the same for all candidates of a run.
+const RUN_FIELDS: [&str; 13] = [
+    "bench_cmd",
+    "bench_cmd_bytes",
+    "bench_cmd_sha256",
+    "bench_cmd_truncated",
+    "build_cmd",
+    "build_cmd_bytes",
+    "build_cmd_sha256",
+    "build_cmd_truncated",
+    "hardware",
+    "image_version",
+    "created_at",
+    "created_at_iso",
+    "logs_truncated",
+];
+
+/// The result of a run with more than one candidate: the fields of the run, and one entry in
+/// `results` for each candidate, the fastest first. `rows` has the result of each view, or `None`
+/// for a candidate without a report.
+pub fn several_results(
+    job: &Value,
+    rows: Vec<(&Value, Option<Value>)>,
+    reason: impl Fn(&str) -> String,
+) -> Value {
+    let first = rows.first().map_or(&Value::Null, |(view, _)| *view);
+    let text = |key: &str| first[key].as_str().filter(|s| !s.is_empty());
+    let mut out = json!({
+        "run_id": job["id"],
+        "status": job["status"],
+        "repo": job["repo"],
+        "baseline": text("base_label").or_else(|| text("base_ref")),
+        "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
+    });
+    if let Some(id) = job["id"].as_str() {
+        out["comparison_url"] = json!(comparison_url(id));
+    }
+    let mut results = Vec::with_capacity(rows.len());
+    for (view, row) in rows {
+        let candidate = &view["candidate"];
+        let mut row = row.unwrap_or_else(|| {
+            let mut row = json!({
+                "candidate": {"ref": candidate_name(view), "commit": candidate["commit_sha"]},
+                "status": view["status"],
+            });
+            if view["status"] != "succeeded" {
+                row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
+                row["stopped_early"] = json!(true);
+            }
+            row
+        });
+        if let Some(fields) = row.as_object_mut() {
+            // The cost and the ID of the run are for all candidates together.
+            fields.remove("run_id");
+            fields.remove("cost_usd");
+            for key in RUN_FIELDS {
+                if let Some(value) = fields.remove(key) {
+                    out[key] = value;
+                }
+            }
+        }
+        row["candidate_id"] = candidate["id"].clone();
+        row["position"] = candidate["position"].clone();
+        results.push(row);
+    }
+    let delta = |row: &Value| {
+        row["comparison"]["delta_pct"]
+            .as_f64()
+            .unwrap_or(f64::INFINITY)
+    };
+    results.sort_by(|a, b| delta(a).total_cmp(&delta(b)));
+    out["results"] = Value::Array(results);
+    out
 }
 
 /// The `build` object of a run in JSON output: the time of each side and the cache state.
-/// `None` when the run has no build data.
-pub fn build_json(job: &Value) -> Option<Value> {
-    let hit = job["build_cache_hit"].as_bool();
-    if !job["build_base_ms"].is_number() && !job["build_head_ms"].is_number() && hit.is_none() {
+/// `None` when the run has no build data. Only a view of a candidate has `candidate_ms`.
+pub fn build_json(view: &Value) -> Option<Value> {
+    let hit = view["build_cache_hit"].as_bool();
+    let candidate = &view["candidate"];
+    if !view["build_base_ms"].is_number() && !candidate["build_ms"].is_number() && hit.is_none() {
         return None;
     }
-    if is_one_version(job) {
-        return Some(json!({"baseline_ms": job["build_base_ms"], "cache_hit": hit}));
+    let mut build = json!({"baseline_ms": view["build_base_ms"], "cache_hit": hit});
+    if candidate.is_null() {
+        return Some(build);
     }
-    let mut build = json!({
-        "baseline_ms": job["build_base_ms"],
-        "candidate_ms": job["build_head_ms"],
-        "cache_hit": hit,
-    });
+    build["candidate_ms"] = candidate["build_ms"].clone();
     if let Some(hit) = hit {
         build["cache_note"] = json!(if hit {
             "The run started with a saved cache of this repository. `baseline_ms` is 0 when the baseline build came from that cache."
@@ -204,7 +381,10 @@ impl LogFilter {
     /// Reject a value that can match no section. An empty result would hide the mistake.
     pub fn validate(&self) -> Result<(), String> {
         self.phase.as_deref().map_or(Ok(()), validate_log_phase)?;
-        self.side.as_deref().map_or(Ok(()), validate_log_side)
+        match &self.side {
+            Some(side) => log_side(side).map(|_| ()),
+            None => Ok(()),
+        }
     }
 
     fn header_matches(&self, inner: &str) -> bool {
@@ -226,11 +406,17 @@ impl LogFilter {
             return false;
         }
         if let Some(s) = &self.side {
-            let needle = match s.trim().to_ascii_lowercase().as_str() {
-                "base" | "baseline" => "(baseline)",
-                _ => "(candidate)",
+            let found = match log_side(s) {
+                Ok(LogSide::Baseline) => low.contains("(baseline)"),
+                Ok(LogSide::Candidates) => low.contains("(candidate"),
+                // The log of a run with one candidate gives it no number.
+                Ok(LogSide::Candidate(n)) => {
+                    low.contains(&format!("(candidate {n})"))
+                        || (n == 1 && low.contains("(candidate)"))
+                }
+                Err(_) => false,
             };
-            if !low.contains(needle) {
+            if !found {
                 return false;
             }
         }
@@ -665,8 +851,17 @@ mod tests {
         ] {
             assert!(validate_log_phase(p).is_ok(), "{p}");
         }
-        for s in ["baseline", "base", "candidate", "head", "cand", "HEAD"] {
-            assert!(validate_log_side(s).is_ok(), "{s}");
+        for s in [
+            "baseline",
+            "base",
+            "candidate",
+            "head",
+            "cand",
+            "HEAD",
+            "candidate 2",
+            "3",
+        ] {
+            assert!(log_side(s).is_ok(), "{s}");
         }
         assert!(
             validate_log_phase("bogus")
@@ -675,7 +870,7 @@ mod tests {
         );
         assert!(validate_log_phase("").is_err());
         assert!(
-            validate_log_side("left")
+            log_side("left")
                 .unwrap_err()
                 .starts_with("Invalid `--side` `left`")
         );
@@ -838,6 +1033,82 @@ BenchA 11 ns/op
     }
 
     #[test]
+    fn a_side_can_be_one_of_several_candidates() {
+        let select = |log: &str, side: &str| {
+            let filter = LogFilter {
+                side: Some(side.into()),
+                ..Default::default()
+            };
+            filter.apply(log)
+        };
+        let log = "=== build (baseline) ===\na\n=== build (candidate 1) ===\nb\n=== build (candidate 2) ===\nc\n=== build (candidate 12) ===\nd\n";
+        assert_eq!(select(log, "2"), "=== build (candidate 2) ===\nc\n");
+        assert_eq!(select(log, "Candidate 2"), select(log, "2"));
+        assert_eq!(select(log, "candidate").matches("===\n").count(), 3);
+        let one = "=== build (candidate) ===\nb\n";
+        assert_eq!(select(one, "candidate 1"), one);
+        assert!(log_side("candidate 0").is_err());
+    }
+
+    #[test]
+    fn a_run_with_several_candidates_has_one_result_with_one_cost() {
+        let job = json!({
+            "id": "run_1", "repo": "kv", "status": "succeeded", "status_reason": "",
+            "base_label": "main", "charged_microusd": 2_500_000, "build_base_ms": 5.0,
+            "candidates": [
+                {"id": "run_1", "label": "a", "status": "succeeded", "receipt_slug": "run_1", "build_ms": 6.0},
+                {"id": "run_1_2", "label": "b", "status": "failed", "status_reason": "exit 2", "receipt_slug": null},
+                {"id": "run_1_3", "label": "c", "status": "succeeded", "receipt_slug": "run_1_3"},
+            ],
+        });
+        let views = result_views(&job);
+        assert_eq!(views[0]["candidate"]["position"], 1);
+        assert_eq!(build_json(&views[0]).unwrap()["candidate_ms"], 6.0);
+        assert!(build_json(&job).unwrap().get("candidate_ms").is_none());
+        // The ID of the run names all candidates. The ID of another candidate names only that one.
+        assert_eq!(views_of(&job, "run_1").len(), 3);
+        let only = views_of(&job, "run_1_3");
+        assert_eq!((only.len(), candidate_name(&only[0])), (1, "c"));
+
+        let row = |delta: f64| {
+            json!({"run_id": "x", "cost_usd": 2.5, "bench_cmd": "b", "status": "succeeded",
+                "comparison": {"delta_pct": delta}})
+        };
+        let rows = vec![
+            (&views[0], Some(row(-1.0))),
+            (&views[1], None),
+            (&views[2], Some(row(-9.0))),
+        ];
+        let out = several_results(&job, rows, str::to_uppercase);
+        assert_eq!(
+            (&out["run_id"], &out["cost_usd"]),
+            (&json!("run_1"), &json!(2.5))
+        );
+        assert_eq!(out["bench_cmd"], "b");
+        assert_eq!(out["comparison_url"], "https://verdict.build/compare/run_1");
+        let list = out["results"].as_array().unwrap();
+        let order: Vec<_> = list
+            .iter()
+            .map(|r| r["position"].as_u64().unwrap())
+            .collect();
+        assert_eq!(order, [3, 1, 2]);
+        assert_eq!(list[2]["status_reason"], "EXIT 2");
+        assert!(
+            list.iter()
+                .all(|r| r.get("cost_usd").is_none() && r.get("run_id").is_none())
+        );
+
+        let mut summary = json!({});
+        add_candidates(&mut summary, &job, str::to_uppercase);
+        assert_eq!(
+            summary["candidates"][1],
+            json!({"candidate_id": "run_1_2", "position": 2,
+            "ref": "b", "status": "failed", "status_reason": "EXIT 2"})
+        );
+        assert!(summary.get("candidate").is_none());
+    }
+
+    #[test]
     fn a_time_limit_can_have_a_unit() {
         assert_eq!(parse_seconds("90"), Ok(90));
         assert_eq!(parse_seconds("20m"), Ok(1200));
@@ -850,14 +1121,16 @@ BenchA 11 ns/op
     #[test]
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
-        let cold = build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false})).unwrap();
+        let cold =
+            build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false, "candidate": {}}))
+                .unwrap();
         assert!(
             cold["cache_note"]
                 .as_str()
                 .unwrap()
                 .contains("without a saved cache")
         );
-        let warm = build_json(&json!({"build_cache_hit": true})).unwrap();
+        let warm = build_json(&json!({"build_cache_hit": true, "candidate": {}})).unwrap();
         assert!(
             warm["cache_note"]
                 .as_str()

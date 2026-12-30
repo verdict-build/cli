@@ -216,12 +216,24 @@ pub struct BundleArtifact {
     pub skipped_denied: usize,
     pub excluded_samples: Vec<String>,
     pub skipped_submodules: Vec<String>,
-    pub base_commit_sha: String,
-    pub head_commit_sha: String,
-    pub base_dirty: bool,
-    pub head_dirty: bool,
-    pub base_ref_in_bundle: String,
-    pub head_ref_in_bundle: String,
+    pub base: PackedVersion,
+    /// In the order of the command. Empty for a run of one version.
+    pub candidates: Vec<PackedVersion>,
+}
+
+/// One version in the upload.
+#[derive(Clone, Debug)]
+pub struct PackedVersion {
+    pub ref_in_bundle: String,
+    pub commit_sha: String,
+    pub dirty: bool,
+}
+
+/// A version to pack, with the files that `--mount` copies into it.
+#[derive(Clone, Copy)]
+pub struct VersionSource<'a> {
+    pub target: &'a DiffTarget,
+    pub mounts: &'a [MountSpec],
 }
 
 /// The object folders of the submodules whose files go into the upload. Git reads their objects
@@ -853,78 +865,56 @@ impl Drop for SnapRefGuard<'_> {
     }
 }
 
-/// Package any explicit `(base_target, head_target)` pair (refs, `.`, or git worktrees)
-/// into a single clean, history-free `git bundle` following the user's explicit `exclude_patterns`.
-pub fn create_clean_bundle_targets(
+/// Packs the baseline and all candidates into one clean `git bundle` without history. The user's
+/// `exclude_patterns` decide which files stay out.
+pub fn create_clean_bundle(
     repo_root: &Path,
-    base_target: &DiffTarget,
-    head_target: &DiffTarget,
+    base: VersionSource,
+    candidates: &[VersionSource],
     exclude_patterns: &[String],
-    out_bundle: &Path,
-) -> Result<BundleArtifact, String> {
-    create_clean_bundle_targets_with_mounts(
-        repo_root,
-        base_target,
-        head_target,
-        exclude_patterns,
-        [&[], &[]],
-        out_bundle,
-    )
-}
-
-/// Package `(base_target, head_target)` plus the mounts of each side.
-pub fn create_clean_bundle_targets_with_mounts(
-    repo_root: &Path,
-    base_target: &DiffTarget,
-    head_target: &DiffTarget,
-    exclude_patterns: &[String],
-    [base_mounts, head_mounts]: [&[MountSpec]; 2],
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
     let nonce = unique_run_nonce();
-    let (base_orphan, base_real_sha, base_dirty, _, mut excluded_set) = resolve_target_commit(
-        repo_root,
-        base_target,
-        &format!("{nonce}-base"),
-        exclude_patterns,
-        base_mounts,
-    )?;
-    let (head_orphan, head_real_sha, head_dirty, head_included, head_excluded) =
-        resolve_target_commit(
-            repo_root,
-            head_target,
-            &format!("{nonce}-head"),
-            exclude_patterns,
-            head_mounts,
-        )?;
-    excluded_set.extend(head_excluded);
-    let skipped_denied = excluded_set.len();
-    // Preserve the complete list of excluded files — never silently truncate to 20.
-    let excluded_samples: Vec<String> = excluded_set.into_iter().collect();
+    let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     // The submodules whose files are not in the upload (not checked out, or the commit is not
     // there), so that the user knows.
     let mut skipped_submodules: BTreeSet<String> = BTreeSet::new();
-    for commit in [&base_orphan, &head_orphan] {
-        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", commit], &[]).unwrap_or_default();
-        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
-            let (meta, path) = line.split_once('\t')?;
-            meta.starts_with("160000 ").then(|| path.to_string())
-        }));
-    }
-    let skipped_submodules: Vec<String> = skipped_submodules.into_iter().collect();
-
-    // Per-run unique snapshot refs eliminate concurrent `verdict bench` races in the same repo!
-    let base_ref = format!("refs/verdict/snap-{nonce}-base");
-    let head_ref = format!("refs/verdict/snap-{nonce}-head");
+    // A version with many files has the most to upload, so its count describes the upload.
+    let mut included_files = 0;
+    let mut versions = Vec::with_capacity(candidates.len() + 1);
     let mut ref_guard = SnapRefGuard {
         repo: repo_root,
         refs: Vec::new(),
     };
-
-    git_out(repo_root, &["update-ref", &base_ref, &base_orphan], &[])?;
-    ref_guard.refs.push(base_ref.clone());
-    git_out(repo_root, &["update-ref", &head_ref, &head_orphan], &[])?;
-    ref_guard.refs.push(head_ref.clone());
+    for (i, source) in std::iter::once(&base).chain(candidates).enumerate() {
+        // Unique refs for each run: two commands in one repository do not collide.
+        let name = match i {
+            0 => format!("{nonce}-base"),
+            _ => format!("{nonce}-c{i}"),
+        };
+        let (orphan, commit_sha, dirty, included, excluded) = resolve_target_commit(
+            repo_root,
+            source.target,
+            &name,
+            exclude_patterns,
+            source.mounts,
+        )?;
+        excluded_set.extend(excluded);
+        included_files = included_files.max(included);
+        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", &orphan], &[]).unwrap_or_default();
+        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
+            let (meta, path) = line.split_once('\t')?;
+            meta.starts_with("160000 ").then(|| path.to_string())
+        }));
+        let ref_in_bundle = format!("refs/verdict/snap-{name}");
+        git_out(repo_root, &["update-ref", &ref_in_bundle, &orphan], &[])?;
+        ref_guard.refs.push(ref_in_bundle.clone());
+        versions.push(PackedVersion {
+            ref_in_bundle,
+            commit_sha,
+            dirty,
+        });
+    }
 
     let abs_out = if out_bundle.is_absolute() {
         out_bundle.to_path_buf()
@@ -934,29 +924,24 @@ pub fn create_clean_bundle_targets_with_mounts(
             .join(out_bundle)
     };
     let out_str = abs_out.to_string_lossy().to_string();
-    git_out(
-        repo_root,
-        &["bundle", "create", &out_str, &base_ref, &head_ref],
-        &[],
-    )?;
+    let mut args = vec!["bundle", "create", &out_str];
+    args.extend(ref_guard.refs.iter().map(String::as_str));
+    git_out(repo_root, &args, &[])?;
     drop(ref_guard);
 
     let bytes = fs::metadata(&abs_out)
         .map_err(|e| format!("Could not read the packaged code: {e}"))?
         .len();
+    let candidates = versions.split_off(1);
     Ok(BundleArtifact {
         bundle_path: abs_out,
         bytes,
-        included_files: head_included,
-        skipped_denied,
-        excluded_samples,
-        skipped_submodules,
-        base_commit_sha: base_real_sha,
-        head_commit_sha: head_real_sha,
-        base_dirty,
-        head_dirty,
-        base_ref_in_bundle: base_ref,
-        head_ref_in_bundle: head_ref,
+        included_files,
+        skipped_denied: excluded_set.len(),
+        excluded_samples: excluded_set.into_iter().collect(),
+        skipped_submodules: skipped_submodules.into_iter().collect(),
+        base: versions.remove(0),
+        candidates,
     })
 }
 
@@ -1082,8 +1067,11 @@ mod tests {
             super::parse_diff_target(&app, &app, "."),
         ] {
             let out = tmp.join("out.bundle");
-            let art =
-                super::create_clean_bundle_targets(&app, &target, &target, &[], &out).unwrap();
+            let version = super::VersionSource {
+                target: &target,
+                mounts: &[],
+            };
+            let art = super::create_clean_bundle(&app, version, &[version], &[], &out).unwrap();
             assert_eq!(art.skipped_submodules, vec!["vendor/gone".to_string()]);
             let check = tmp.join("check");
             let _ = fs::remove_dir_all(&check);
@@ -1096,7 +1084,7 @@ mod tests {
                     "fetch",
                     "-q",
                     &bundle,
-                    &format!("{}:refs/heads/got", art.head_ref_in_bundle),
+                    &format!("{}:refs/heads/got", art.candidates[0].ref_in_bundle),
                 ],
             );
             git(&check, &["checkout", "-q", "got"]);
@@ -1156,7 +1144,7 @@ mod tests {
     }
 
     #[test]
-    fn each_side_can_have_its_own_mount() {
+    fn each_version_can_have_its_own_mount() {
         let root =
             std::env::temp_dir().join(format!("verdict-sides-{}", super::unique_run_nonce()));
         fs::create_dir_all(&root).unwrap();
@@ -1170,30 +1158,27 @@ mod tests {
                 dest_subdir: ".verdict-side".into(),
             }
         };
-        let (one, two) = (mount("one"), mount("two"));
+        let mounts = [[mount("one")], [mount("two")], [mount("three")]];
         let here = super::parse_diff_target(&root, &root, ".");
         let out = root.join(".git/out.bundle");
-        super::create_clean_bundle_targets_with_mounts(
-            &root,
-            &here,
-            &here,
-            &[],
-            [&[one], &[two]],
-            &out,
-        )
-        .unwrap();
+        let version = |i: usize| super::VersionSource {
+            target: &here,
+            mounts: &mounts[i],
+        };
+        super::create_clean_bundle(&root, version(0), &[version(1), version(2)], &[], &out)
+            .unwrap();
         let heads = git_out(
             &root,
             &["bundle", "list-heads", &out.to_string_lossy()],
             &[],
         )
         .unwrap();
-        for (line, value) in heads.lines().zip(["one", "two"]) {
+        for (line, value) in heads.lines().zip(["one", "two", "three"]) {
             let commit = line.split(' ').next().unwrap();
             let file = git_out(&root, &["show", &format!("{commit}:.verdict-side")], &[]).unwrap();
             assert_eq!(file, value);
         }
-        assert_eq!(heads.lines().count(), 2);
+        assert_eq!(heads.lines().count(), 3);
         let _ = fs::remove_dir_all(&root);
     }
 }

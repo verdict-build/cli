@@ -14,16 +14,16 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    DiffTarget, MountSpec, create_clean_bundle_targets_with_mounts, parse_config_mount,
+    DiffTarget, MountSpec, VersionSource, create_clean_bundle, parse_config_mount,
     parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
 use verdict_cli::local_run::{
-    TempWorkspace, detect_local_cpu_model, local_host_warning, run_local_diff,
+    TempWorkspace, detect_local_cpu_model, local_host_warning, run_local,
 };
 use verdict_cli::mcp;
 use verdict_cli::update::{self, UpdateOptions};
-use verdict_cli::{PROFILE_MISSING, is_advice};
+use verdict_cli::{PROFILE_MISSING, comparison_url, is_advice};
 
 const CLI_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -84,13 +84,13 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, as two runs\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
         /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree. Without it, Verdict runs the baseline and the candidates of `verdict.toml`.
         #[arg(value_name = "BASELINE")]
         base: Option<String>,
-        /// The version to test, written in the same way. You can list more than one: each one is a separate run against the baseline, with its own cost. Without a candidate, Verdict measures only the baseline.
+        /// The version to test, written in the same way. You can list more than one: all of them run together, in the same rounds, and you get one result for each. Without a candidate, Verdict measures only the baseline.
         #[arg(value_name = "CANDIDATE")]
         candidates: Vec<String>,
         /// Run only these candidates of `verdict.toml`, with commas between the names. Default: all of them.
@@ -153,7 +153,7 @@ enum Cmd {
         /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
         #[arg(help_heading = "Limits", long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
-        /// The most that this command can cost, in US dollars. Several candidates share the limit equally. Default: `max_usd` in `verdict.toml`, or no limit.
+        /// The most that this command can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit.
         #[arg(help_heading = "Limits", long)]
         max_usd: Option<f64>,
         /// Run on this computer, to check that your commands work. Nothing is uploaded and it costs nothing. Do not use these times to compare speed.
@@ -268,7 +268,7 @@ enum Cmd {
     },
     /// Read what your build and benchmark printed.
     #[command(
-        after_help = "Examples:\n  verdict logs run_9f0d39a5c5 --phase build                   The output of the build\n  verdict logs run_9f0d39a5c5 --side candidate --tail 50      The last lines of the candidate\n  verdict logs run_9f0d39a5c5 --follow                        New output until the run finishes"
+        after_help = "Examples:\n  verdict logs run_9f0d39a5c5 --phase build                   The output of the build\n  verdict logs run_9f0d39a5c5 --side candidate --tail 50      The last lines of the candidate\n  verdict logs run_9f0d39a5c5 --side \"candidate 2\"            Only the second of several candidates\n  verdict logs run_9f0d39a5c5 --follow                        New output until the run finishes"
     )]
     Logs {
         /// Run ID, for example `run_9f0d39a5c5`.
@@ -282,7 +282,7 @@ enum Cmd {
         /// Show only one phase: `build`, `bench`, `profile` or `unpack`.
         #[arg(long, visible_alias = "step")]
         phase: Option<String>,
-        /// Show only one side: `baseline` or `candidate`. A run of one version has no sides.
+        /// Show only one side: `baseline` or `candidate`. With several candidates, `candidate 2` is the second one in your command. A run of one version has no sides.
         #[arg(long)]
         side: Option<String>,
         /// Show only this round.
@@ -1042,9 +1042,16 @@ fn friendly_stop_reason(raw: &str) -> String {
     }
 }
 
-/// The page that compares all candidates of a command. The ID of each of its runs finds it.
-fn comparison_url(run_id: &str) -> String {
-    format!("https://verdict.build/compare/{run_id}")
+/// The page of a finished run: its report, or the comparison of its candidates.
+fn report_link(job: &Value) -> Option<String> {
+    let views = verdict_cli::result_views(job);
+    let slug = views
+        .iter()
+        .find_map(|view| view["receipt_slug"].as_str())?;
+    Some(match views.len() {
+        1 => format!("https://verdict.build/r/{slug}"),
+        _ => comparison_url(job["id"].as_str().unwrap_or(slug)),
+    })
 }
 
 fn sanitize_run_json(j: &Value) -> Value {
@@ -1055,15 +1062,10 @@ fn sanitize_run_json(j: &Value) -> Value {
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| j["base_ref"].as_str().unwrap_or(""));
-    let head = j["head_label"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| j["head_ref"].as_str().unwrap_or(""));
     let mut obj = json!({
         "run_id": run_id,
         "repo": j["repo"],
         "baseline": base,
-        "candidate": head,
         "status": j["status"],
         "cores": j["cores"],
         "rounds": j["rounds"],
@@ -1071,21 +1073,13 @@ fn sanitize_run_json(j: &Value) -> Value {
         "created_at": j["created_at"],
         "created_at_iso": j["created_at"].as_i64().map(verdict_cli::iso_utc),
     });
-    if head.is_empty()
-        && let Some(obj) = obj.as_object_mut()
-    {
-        obj.remove("candidate");
-    }
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
     }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
-    if let Some(slug) = j["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
-        obj["report_url"] = Value::String(format!("https://verdict.build/r/{slug}"));
-        obj["report_access"] = json!("private");
-    }
+    verdict_cli::add_candidates(&mut obj, j, friendly_stop_reason);
     obj
 }
 
@@ -1469,14 +1463,22 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             for j in &jobs {
                 let id = j["id"].as_str().unwrap_or("-");
-                let result = run_result(j);
+                let views = verdict_cli::result_views(j);
+                let result = match views.as_slice() {
+                    [view] => run_result(view),
+                    _ if j["status"] == "succeeded" => format!("{} candidates", views.len()),
+                    _ => j["status"].as_str().unwrap_or("-").to_string(),
+                };
                 let cores = j["cores"].as_u64().unwrap_or(1);
                 let cost = fmt_usd(j["charged_microusd"].as_i64().unwrap_or(0));
-                let report = j["receipt_slug"]
-                    .as_str()
-                    .map(|s| format!("https://verdict.build/r/{s}"))
-                    .unwrap_or_else(|| "-".into());
+                let report = report_link(j).unwrap_or_else(|| "-".into());
                 println!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
+                if views.len() > 1 && j["status"] == "succeeded" {
+                    for view in &views {
+                        let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
+                        safe_println(&format!("  {name:<26} {}", run_result(view)));
+                    }
+                }
             }
             if has_more_remaining {
                 if let Some(t) = total {
@@ -2332,7 +2334,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ));
                 }
             }
-            let max_microusd_validated = match max_usd.or(cfg.max_usd) {
+            let max_microusd = match max_usd.or(cfg.max_usd) {
                 Some(u) => Some(parse_max_usd_microusd(u)?),
                 None => None,
             };
@@ -2373,24 +2375,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some((_, chosen)) => chosen.len(),
                 None => deduped_candidates.len(),
             };
-            // M-04: Enforce at least $0.0001 (100 micro-USD) per candidate so tiny caps cannot
-            // exceed the total ceiling or spin up unbilled micro-runs.
-            let per_cand_max_microusd = match max_microusd_validated {
-                Some(total) => {
-                    let count = candidate_count.max(1) as u64;
-                    let min_total = count.saturating_mul(100);
-                    if total < min_total {
-                        return Err(format!(
-                            "`--max-usd` is too low. Use at least {} for {} candidate(s).",
-                            fmt_usd(min_total as i64),
-                            count
-                        ));
-                    }
-                    Some(total / count)
-                }
-                None => None,
-            };
-
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
             let term_dumb = std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
@@ -2405,12 +2389,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            let mut bench_header_lines: Vec<String> = Vec::new();
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
                     let line = format!("⚠ Note        {warn}");
                     safe_eprintln(&line);
-                    bench_header_lines.push(line);
                 }
             } else if let Some((ref api, _)) = api_and_upload {
                 // Fail fast on auth and zero credits BEFORE packaging or uploading bundles;
@@ -2445,7 +2427,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         title_plan(plan)
                     );
                     safe_eprintln(&line);
-                    bench_header_lines.push(line);
                 }
                 // Fail fast on the plan candidate limit before packaging the bundles. The limit
                 // comes from the server's plan list; the server also enforces it.
@@ -2487,6 +2468,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 fn label(&self) -> &str {
                     &self.label
                 }
+                fn source(&self) -> VersionSource<'_> {
+                    VersionSource {
+                        target: &self.target,
+                        mounts: &self.mounts,
+                    }
+                }
             }
             let version = |raw: &str| {
                 let target = parse_diff_target(&cwd, &repo_root, raw);
@@ -2498,7 +2485,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             // The files with the settings of each version. The folder goes away after the run.
             let settings_dir;
-            let (base_target, mut candidate_targets): (Side, Vec<Side>) = match &from_file {
+            let (base_target, candidate_targets): (Side, Vec<Side>) = match &from_file {
                 None => {
                     let base = base.as_deref().unwrap_or(".");
                     let candidates = deduped_candidates.iter().map(|raw| version(raw));
@@ -2524,15 +2511,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     (sides.remove(0), sides)
                 }
             };
-            if one_version {
-                // The upload has the only version two times, and git stores its files one time.
-                candidate_targets.push(Side {
-                    label: String::new(),
-                    target: base_target.target.clone(),
-                    mounts: base_target.mounts.clone(),
-                });
-            }
-
             if interactive {
                 let target_desc = if one_version {
                     String::new()
@@ -2550,17 +2528,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     format!(" · {effective_rounds} rounds")
                 };
-                let cap_desc = match (max_microusd_validated, per_cand_max_microusd) {
-                    (Some(tot), Some(per)) if candidate_targets.len() > 1 => {
-                        format!(
-                            " · max {} total ({}/candidate)",
-                            fmt_usd(tot as i64),
-                            fmt_usd(per as i64)
-                        )
-                    }
-                    (Some(tot), _) => format!(" · max {}", fmt_usd(tot as i64)),
-                    _ => String::new(),
-                };
+                let cap_desc = max_microusd
+                    .map(|limit| format!(" · max {}", fmt_usd(limit as i64)))
+                    .unwrap_or_default();
                 let local_desc = if *local { " · local" } else { "" };
                 let cfg_line = format!(
                     "✓ Config      {}{} · {}{}{}{}{}",
@@ -2573,7 +2543,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     local_desc
                 );
                 safe_eprintln(&cfg_line);
-                bench_header_lines.push(cfg_line);
                 if let Some((baseline, chosen)) = &from_file {
                     let mut lines = Vec::new();
                     for named in std::iter::once(baseline).chain(chosen) {
@@ -2605,262 +2574,198 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     for line in lines {
                         safe_eprintln(&line);
-                        bench_header_lines.push(line);
                     }
                 }
                 if !cfg.mount.is_empty() {
                     let line =
                         format!("✓ Mounts      {} (from verdict.toml)", cfg.mount.join(", "));
                     safe_eprintln(&line);
-                    bench_header_lines.push(line);
                 }
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     let tip_line = format!("⚠ Tip         {tip}");
                     safe_eprintln(&tip_line);
-                    bench_header_lines.push(tip_line);
                 }
             }
 
-            struct PreparedRun {
-                label: String,
-                bundle_bytes: Vec<u8>,
-                art: verdict_cli::bundle::BundleArtifact,
-            }
-            let effective_excludes = cfg.exclude.clone();
-            // Fail fast: verify every ref/worktree and build all clean bundles before submitting any job!
-            let mut prepared = Vec::with_capacity(candidate_targets.len());
-            for (idx, target) in candidate_targets.iter().enumerate() {
-                let label = target.label();
-                if tty {
-                    let and = if one_version { "" } else { " & " };
-                    safe_eprint(&format!(
-                        "\r\x1b[2K▸ Packaging   {}{and}{label}...",
-                        base_target.label()
-                    ));
-                }
-                let tmp_bundle = std::env::temp_dir().join(format!(
-                    "verdict-upload-{}-{idx}.bundle",
-                    std::process::id()
+            // Fail fast: read each version and pack the code before the run starts.
+            if tty {
+                let others = match candidate_targets.as_slice() {
+                    [] => String::new(),
+                    [one] => format!(" & {}", one.label()),
+                    more => format!(" & {} candidates", more.len()),
+                };
+                safe_eprint(&format!(
+                    "\r\x1b[2K▸ Packaging   {}{others}...",
+                    base_target.label()
                 ));
-                let art = create_clean_bundle_targets_with_mounts(
-                    &repo_root,
-                    &base_target.target,
-                    &target.target,
-                    &effective_excludes,
-                    [&base_target.mounts, &target.mounts],
-                    &tmp_bundle,
-                )
-                .inspect_err(|_| {
-                    if tty {
-                        safe_eprintln("\r\x1b[2K✗ Packaging   failed");
-                    }
-                })?;
-                let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
-                let _ = fs::remove_file(&art.bundle_path);
-                if interactive {
-                    if tty {
-                        safe_eprint("\r\x1b[2K");
-                    }
-                    let size_str = fmt_bytes(bundle_bytes.len() as u64);
-                    let kind_tag = if target.target.is_worktree() {
-                        "worktree · "
-                    } else {
-                        ""
-                    };
-                    let excl_str = if art.skipped_denied > 0 {
-                        let shown: Vec<&str> = art
-                            .excluded_samples
-                            .iter()
-                            .take(5)
-                            .map(String::as_str)
-                            .collect();
-                        let sample_list = if shown.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", shown.join(", "))
-                        };
-                        format!(", {} excluded{sample_list}", art.skipped_denied)
-                    } else {
-                        String::new()
-                    };
-                    let file_word = if art.included_files == 1 {
-                        "file"
-                    } else {
-                        "files"
-                    };
-                    let pkg_line = if candidate_targets.len() == 1 {
-                        format!(
-                            "✓ Packaged    {kind_tag}{size_str} ({} {file_word}{excl_str})",
-                            art.included_files
-                        )
-                    } else {
-                        format!(
-                            "✓ Packaged    {label} · {kind_tag}{size_str} ({} {file_word}{excl_str})",
-                            art.included_files
-                        )
-                    };
-                    safe_eprintln(&pkg_line);
-                    bench_header_lines.push(pkg_line);
-                    if !one_version
-                        && !target.target.is_worktree()
+            }
+            let tmp_bundle =
+                std::env::temp_dir().join(format!("verdict-upload-{}.bundle", std::process::id()));
+            let sources: Vec<VersionSource> = candidate_targets.iter().map(Side::source).collect();
+            let art = create_clean_bundle(
+                &repo_root,
+                base_target.source(),
+                &sources,
+                &cfg.exclude,
+                &tmp_bundle,
+            )
+            .inspect_err(|_| {
+                if tty {
+                    safe_eprintln("\r\x1b[2K✗ Packaging   failed");
+                }
+            })?;
+            let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
+            let _ = fs::remove_file(&art.bundle_path);
+            if interactive {
+                if tty {
+                    safe_eprint("\r\x1b[2K");
+                }
+                let versions = match candidate_targets.len() {
+                    0 | 1 => String::new(),
+                    n => format!("{} versions · ", n + 1),
+                };
+                let last = candidate_targets.last().unwrap_or(&base_target);
+                let kind_tag = if candidate_targets.len() < 2 && last.target.is_worktree() {
+                    "worktree · "
+                } else {
+                    ""
+                };
+                let excl_str = if art.skipped_denied > 0 {
+                    let shown: Vec<&str> = art
+                        .excluded_samples
+                        .iter()
+                        .take(5)
+                        .map(String::as_str)
+                        .collect();
+                    format!(", {} excluded ({})", art.skipped_denied, shown.join(", "))
+                } else {
+                    String::new()
+                };
+                let file_word = if art.included_files == 1 {
+                    "file"
+                } else {
+                    "files"
+                };
+                safe_eprintln(&format!(
+                    "✓ Packaged    {versions}{kind_tag}{} ({} {file_word}{excl_str})",
+                    fmt_bytes(bundle_bytes.len() as u64),
+                    art.included_files
+                ));
+                for (side, packed) in candidate_targets.iter().zip(&art.candidates) {
+                    if !side.target.is_worktree()
                         && !base_target.target.is_worktree()
-                        && art.base_commit_sha == art.head_commit_sha
+                        && art.base.commit_sha == packed.commit_sha
                     {
-                        let short = &art.base_commit_sha[..art.base_commit_sha.len().min(7)];
-                        let note_line = format!(
-                            "⚠ Note        `{}` and `{label}` are the same commit ({short}). Use `.` to test your uncommitted changes.",
-                            base_target.label()
-                        );
-                        safe_eprintln(&note_line);
-                        bench_header_lines.push(note_line);
+                        safe_eprintln(&format!(
+                            "⚠ Note        `{}` and `{}` are the same commit ({}). Use `.` to test your uncommitted changes.",
+                            base_target.label(),
+                            side.label(),
+                            &packed.commit_sha[..packed.commit_sha.len().min(7)]
+                        ));
                     }
                 }
-                prepared.push(PreparedRun {
-                    label: label.to_string(),
-                    bundle_bytes,
-                    art,
-                });
             }
 
-            struct FinishedCandidate {
-                label: String,
-                job: Value,
-                receipt: Option<Value>,
-                share: Option<Value>,
-                report_url: Option<String>,
-                art: verdict_cli::bundle::BundleArtifact,
-            }
-
-            let mut finished: Vec<FinishedCandidate> = if *local {
+            let (job, results, share) = if *local {
                 let cpu_model = detect_local_cpu_model();
                 let total_start = Instant::now();
-                let mut out = Vec::with_capacity(prepared.len());
                 let mut last_non_tty_line = String::new();
                 let key_guard =
                     InteractiveKeyGuard::enter(interactive && io::stdin().is_terminal());
                 let follow_active = AtomicBool::new(*follow && interactive);
                 let mut log_view = InlineLogView::new(tty, *follow && interactive, *follow);
-                for (idx, prep) in prepared.into_iter().enumerate() {
-                    if interactive {
-                        let exec_line = if candidate_targets.len() == 1 {
-                            format!("▸ Running on  {cpu_model} (local)")
-                        } else {
-                            format!("▸ Running on  {cpu_model} (local · {})", prep.label)
-                        };
-                        log_view.print_header_line(&exec_line);
-                    }
-                    let outcome = run_local_diff(
-                        &repo_name,
-                        base_target.label(),
-                        &prep.label,
-                        &prep.art,
-                        &prep.bundle_bytes,
-                        &cfg.build,
-                        &cfg.bench,
-                        cfg.cores,
-                        effective_rounds as usize,
-                        effective_timeout,
-                        &follow_active,
-                        &format!("{idx}"),
-                        |snap| {
-                            if !interactive {
-                                // In `--local --json` (unless `--quiet`), emit concise line-buffered
-                                // milestone progress on stderr so long local runs never look hung.
-                                if *as_json && !cli.quiet && snap.phase != "output" {
-                                    let key = format!("{}:{}", snap.phase, snap.message);
-                                    if key != last_non_tty_line {
-                                        let el = fmt_elapsed(snap.elapsed);
-                                        safe_eprintln(&format!("local: {} ({el})", snap.message));
-                                        last_non_tty_line = key;
-                                    }
-                                }
-                                return;
-                            }
-                            let keys = key_guard.poll_keys();
-                            if keys.toggle_follow {
-                                let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
-                                if tty {
-                                    log_view.set_visible(now_on);
-                                } else if now_on {
-                                    safe_eprintln(
-                                        "▸ Following   live output enabled (press f to hide)",
-                                    );
-                                } else {
-                                    safe_eprintln(
-                                        "▸ Following   live output paused (press f to resume)",
-                                    );
-                                }
-                            } else if tty && log_view.is_visible() && keys.close_logs {
-                                follow_active.store(false, Ordering::SeqCst);
-                                log_view.set_visible(false);
-                            } else if tty && log_view.is_visible() && keys.scroll_delta != 0 {
-                                log_view.scroll_by(keys.scroll_delta);
-                            } else if tty && log_view.is_visible() && keys.scroll_top {
-                                log_view.scroll_to_top();
-                            } else if tty && log_view.is_visible() && keys.scroll_bottom {
-                                log_view.scroll_to_bottom();
-                            }
-                            if snap.phase == "output" {
-                                if tty || follow_active.load(Ordering::Relaxed) {
-                                    log_view.push_log_chunk(snap.message);
-                                }
-                                return;
-                            }
-                            if tty {
-                                let hint = key_guard
-                                    .is_active()
-                                    .then(|| follow_active.load(Ordering::Relaxed));
-                                let line = render_live_progress_line(
-                                    snap.tick,
-                                    snap.percent,
-                                    snap.phase,
-                                    snap.message,
-                                    snap.elapsed,
-                                    hint,
-                                    false,
-                                    log_view.cols,
-                                );
-                                log_view.draw_footer(&line);
-                            } else {
-                                let stable = format!("{}|{}", snap.phase, snap.message);
-                                if stable != last_non_tty_line {
-                                    let el = fmt_elapsed(snap.elapsed);
-                                    if snap.message.is_empty() {
-                                        eprintln!("▸ {}% · {} · {el}", snap.percent, snap.phase);
-                                    } else {
-                                        eprintln!(
-                                            "▸ {}% · {} · {} · {el}",
-                                            snap.percent, snap.phase, snap.message
-                                        );
-                                    }
-                                    last_non_tty_line = stable;
-                                }
-                            }
-                        },
-                    )?;
-                    out.push(FinishedCandidate {
-                        label: prep.label.clone(),
-                        job: json!({
-                            "id": Value::Null,
-                            "head_ref": prep.label,
-                            "status": "succeeded",
-                            "status_reason": "",
-                            "charged_microusd": 0,
-                            "receipt_slug": Value::Null,
-                            "local": true,
-                            "worker_cpu_model": outcome.cpu_model,
-                            "build_cmd": cfg.build,
-                            "build_base_ms": outcome.build_base_ms,
-                            "build_head_ms": outcome.build_head_ms,
-                            "build_cache_hit": Value::Null,
-                            "logs_truncated": false,
-                        }),
-                        receipt: Some(outcome.receipt),
-                        share: None,
-                        report_url: None,
-                        art: prep.art,
-                    });
+                if interactive {
+                    log_view.print_header_line(&format!("▸ Running on  {cpu_model} (local)"));
                 }
+                let labels: Vec<&str> = candidate_targets.iter().map(Side::label).collect();
+                let outcome = run_local(
+                    &repo_name,
+                    base_target.label(),
+                    &labels,
+                    &art,
+                    &bundle_bytes,
+                    &cfg.build,
+                    &cfg.bench,
+                    cfg.cores,
+                    effective_rounds as usize,
+                    effective_timeout,
+                    &follow_active,
+                    |snap| {
+                        if !interactive {
+                            // In `--local --json` (unless `--quiet`), emit concise line-buffered
+                            // milestone progress on stderr so long local runs never look hung.
+                            if *as_json && !cli.quiet && snap.phase != "output" {
+                                let key = format!("{}:{}", snap.phase, snap.message);
+                                if key != last_non_tty_line {
+                                    let el = fmt_elapsed(snap.elapsed);
+                                    safe_eprintln(&format!("local: {} ({el})", snap.message));
+                                    last_non_tty_line = key;
+                                }
+                            }
+                            return;
+                        }
+                        let keys = key_guard.poll_keys();
+                        if keys.toggle_follow {
+                            let now_on = !follow_active.fetch_xor(true, Ordering::SeqCst);
+                            if tty {
+                                log_view.set_visible(now_on);
+                            } else if now_on {
+                                safe_eprintln(
+                                    "▸ Following   live output enabled (press f to hide)",
+                                );
+                            } else {
+                                safe_eprintln(
+                                    "▸ Following   live output paused (press f to resume)",
+                                );
+                            }
+                        } else if tty && log_view.is_visible() && keys.close_logs {
+                            follow_active.store(false, Ordering::SeqCst);
+                            log_view.set_visible(false);
+                        } else if tty && log_view.is_visible() && keys.scroll_delta != 0 {
+                            log_view.scroll_by(keys.scroll_delta);
+                        } else if tty && log_view.is_visible() && keys.scroll_top {
+                            log_view.scroll_to_top();
+                        } else if tty && log_view.is_visible() && keys.scroll_bottom {
+                            log_view.scroll_to_bottom();
+                        }
+                        if snap.phase == "output" {
+                            if tty || follow_active.load(Ordering::Relaxed) {
+                                log_view.push_log_chunk(snap.message);
+                            }
+                            return;
+                        }
+                        if tty {
+                            let hint = key_guard
+                                .is_active()
+                                .then(|| follow_active.load(Ordering::Relaxed));
+                            let line = render_live_progress_line(
+                                snap.tick,
+                                snap.percent,
+                                snap.phase,
+                                snap.message,
+                                snap.elapsed,
+                                hint,
+                                false,
+                                log_view.cols,
+                            );
+                            log_view.draw_footer(&line);
+                        } else {
+                            let stable = format!("{}|{}", snap.phase, snap.message);
+                            if stable != last_non_tty_line {
+                                let el = fmt_elapsed(snap.elapsed);
+                                if snap.message.is_empty() {
+                                    eprintln!("▸ {}% · {} · {el}", snap.percent, snap.phase);
+                                } else {
+                                    eprintln!(
+                                        "▸ {}% · {} · {} · {el}",
+                                        snap.percent, snap.phase, snap.message
+                                    );
+                                }
+                                last_non_tty_line = stable;
+                            }
+                        }
+                    },
+                )?;
                 log_view.finish_before_summary();
                 if interactive {
                     eprintln!(
@@ -2868,29 +2773,60 @@ fn run(cli: Cli) -> Result<(), String> {
                         fmt_duration_ms(total_start.elapsed().as_secs_f64() * 1000.0)
                     );
                 }
-                out
+                // The same form as a remote run, so that one renderer shows both.
+                let candidates: Vec<Value> = labels
+                    .iter()
+                    .zip(&outcome.results)
+                    .map(|(label, result)| {
+                        let failure = result.receipt.as_ref().err();
+                        json!({
+                            "id": Value::Null,
+                            "label": label,
+                            "status": if failure.is_some() { "failed" } else { "succeeded" },
+                            "status_reason": failure.map_or("", String::as_str),
+                            "build_ms": result.build_ms,
+                            "receipt_slug": Value::Null,
+                        })
+                    })
+                    .collect();
+                let job = json!({
+                    "id": Value::Null,
+                    "repo": repo_name,
+                    "status": "succeeded",
+                    "status_reason": "",
+                    "charged_microusd": 0,
+                    "cores": cfg.cores,
+                    "receipt_slug": Value::Null,
+                    "local": true,
+                    "worker_cpu_model": outcome.cpu_model,
+                    "base_label": base_target.label(),
+                    "build_cmd": cfg.build,
+                    "build_base_ms": outcome.build_base_ms,
+                    "build_cache_hit": Value::Null,
+                    "logs_truncated": false,
+                    "candidates": candidates,
+                });
+                let receipts = outcome.results.into_iter().map(|r| r.receipt.ok());
+                let results: Vec<RunResult> = verdict_cli::result_views(&job)
+                    .into_iter()
+                    .zip(receipts)
+                    .collect();
+                (job, results, None)
             } else {
                 let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
 
                 // Check the upload limit before the service makes a job, so that no job stays without code.
-                for prep in &prepared {
-                    if prep.bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
-                        let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
-                        return Err(format!(
-                            "The packaged code of `{}` is {mb:.1} MiB. The upload limit is 2 GiB. Add large files to `exclude` in `verdict.toml`.",
-                            if one_version {
-                                base_target.label()
-                            } else {
-                                &prep.label
-                            }
-                        ));
-                    }
-                    if !*as_json && !prep.art.skipped_submodules.is_empty() {
-                        eprintln!(
-                            "▸ Note        These Git submodules are not checked out, so their files are not uploaded: {}. If your build needs them, run `git submodule update --init --recursive` and try again.",
-                            prep.art.skipped_submodules.join(", ")
-                        );
-                    }
+                if bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
+                    let mb = (bundle_bytes.len() as f64) / (1024.0 * 1024.0);
+                    return Err(format!(
+                        "The packaged code is {mb:.1} MiB. The upload limit is 2 GiB. Add large files to `exclude` in `verdict.toml`."
+                    ));
+                }
+                if !*as_json && !art.skipped_submodules.is_empty() {
+                    eprintln!(
+                        "▸ Note        These Git submodules are not checked out, so their files are not uploaded: {}. If your build needs them, run `git submodule update --init --recursive` and try again.",
+                        art.skipped_submodules.join(", ")
+                    );
                 }
 
                 // Install Ctrl-C / SIGTERM handler:
@@ -2912,218 +2848,158 @@ fn run(cli: Cli) -> Result<(), String> {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos();
-                let batch_id = format!("batch-{}-{run_stamp}", std::process::id());
-                let batch_size = prepared.len() as u32;
-                let mut submitted: Vec<(PreparedRun, String)> = Vec::with_capacity(prepared.len());
-                let multi_cand = prepared.len() > 1;
-                for (idx, prep) in prepared.into_iter().enumerate() {
+                let interrupted = || {
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
-                    if hits >= 2 || (!require_double_ctrlc && hits >= 1) {
-                        if interactive {
-                            eprintln!("▸ Cancelling  stopping the active runs...");
-                        }
-                        for (_, jid) in &submitted {
-                            let _ = api.post_json::<_, Value>(
-                                &format!("/v1/jobs/{jid}/cancel"),
-                                &json!({}),
-                            );
-                        }
-                        return Err("Benchmark cancelled (Ctrl-C).".into());
-                    }
+                    hits >= 2 || (!require_double_ctrlc && hits >= 1)
+                };
+                let clear_line = || {
                     if tty {
-                        let name = if one_version {
-                            base_target.label()
-                        } else {
-                            &prep.label
-                        };
-                        eprint!("\r\x1b[2K▸ Submitting  {name}...");
+                        eprint!("\r\x1b[2K");
                         let _ = io::stderr().flush();
                     }
-                    let idem = format!("cli-{}-{run_stamp}-{idx}", std::process::id());
-                    let job: Value = api
-                        .post_json(
-                            "/v1/jobs",
-                            &json!({
-                                "idempotency_key": idem,
-                                "repo": repo_name,
-                                "base_ref": prep.art.base_ref_in_bundle,
-                                "base_commit_sha": prep.art.base_commit_sha,
-                                "head_commit_sha": if one_version { "" } else { &prep.art.head_commit_sha },
-                                "base_dirty": prep.art.base_dirty,
-                                "base_label": base_target.label(),
-                                // Empty: the run measures only the base.
-                                "head_ref": if one_version { "" } else { &prep.art.head_ref_in_bundle },
-                                "head_label": prep.label,
-                                "batch_id": batch_id,
-                                "batch_size": batch_size,
-                                "build_cmd": cfg.build,
-                                "bench_cmd": cfg.bench,
-                                "locked_paths": [],
-                                // Internal test switch: sends the run to machines of one type.
-                                // Customers do not set it; `default` matches each machine.
-                                "hardware_profile": std::env::var("VERDICT_HARDWARE_PROFILE")
-                                    .ok()
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or_else(|| "default".to_string()),
-                                "cores": cfg.cores,
-                                "rounds": effective_rounds,
-                                "timeout_sec": effective_timeout,
-                                "log_retention_sec": effective_log_retention_sec,
-                                "profile_level": profile_wire,
-                                "max_microusd": per_cand_max_microusd,
-                                "await_bundle": upload_url.is_none(),
-                                "build_cache": cfg.build_cache && !*no_build_cache,
-                            }),
-                        )
-                        .inspect_err(|_| {
-                            if tty {
-                                eprint!("\r\x1b[2K");
-                                let _ = io::stderr().flush();
-                            }
-                        })?;
-                    let job_id = job["id"]
-                        .as_str()
-                        .ok_or("Verdict returned no run ID. Try again.")?
-                        .to_string();
-                    if tty {
-                        eprint!("\r\x1b[2K▸ Uploading   code for {job_id}...");
-                        let _ = io::stderr().flush();
-                    }
-                    let upload_res = if let Some(ref u) = upload_url {
-                        let up = ApiClient::new(u, None);
-                        up.put_bytes(&format!("/upload/{job_id}"), &prep.bundle_bytes)
-                    } else {
-                        let progress = |done: usize, total: usize| {
-                            if tty {
-                                let mib = |bytes: usize| bytes / (1024 * 1024);
-                                eprint!(
-                                    "\r\x1b[2K▸ Uploading   bundle for {job_id}... {} of {} MiB",
-                                    mib(done),
-                                    mib(total)
-                                );
-                                let _ = io::stderr().flush();
-                            }
-                        };
-                        api.put_bundle(&job_id, &prep.bundle_bytes, &progress)
-                    };
-                    if let Err(e) = upload_res {
-                        // Immediately cancel the server job so failed uploads never leave orphan queued runs!
-                        let _ = api.post_json::<_, Value>(
-                            &format!("/v1/jobs/{job_id}/cancel"),
-                            &json!({}),
-                        );
-                        for (_, prev_id) in &submitted {
-                            let _ = api.post_json::<_, Value>(
-                                &format!("/v1/jobs/{prev_id}/cancel"),
-                                &json!({}),
-                            );
-                        }
+                };
+                if interrupted() {
+                    return Err("Benchmark cancelled (Ctrl-C).".into());
+                }
+                if tty {
+                    eprint!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
+                    let _ = io::stderr().flush();
+                }
+                let candidates: Vec<Value> = candidate_targets
+                    .iter()
+                    .zip(&art.candidates)
+                    .map(|(side, packed)| {
+                        json!({
+                            "ref": packed.ref_in_bundle,
+                            "label": side.label(),
+                            "commit_sha": packed.commit_sha,
+                        })
+                    })
+                    .collect();
+                let accepted: Value = api
+                    .post_json(
+                        "/v1/jobs",
+                        &json!({
+                            "idempotency_key": format!("cli-{}-{run_stamp}", std::process::id()),
+                            "repo": repo_name,
+                            "base_ref": art.base.ref_in_bundle,
+                            "base_commit_sha": art.base.commit_sha,
+                            "base_dirty": art.base.dirty,
+                            "base_label": base_target.label(),
+                            // Empty: the run measures only the base.
+                            "candidates": candidates,
+                            "build_cmd": cfg.build,
+                            "bench_cmd": cfg.bench,
+                            "locked_paths": [],
+                            // Internal test switch: sends the run to machines of one type.
+                            // Customers do not set it; `default` matches each machine.
+                            "hardware_profile": std::env::var("VERDICT_HARDWARE_PROFILE")
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| "default".to_string()),
+                            "cores": cfg.cores,
+                            "rounds": effective_rounds,
+                            "timeout_sec": effective_timeout,
+                            "log_retention_sec": effective_log_retention_sec,
+                            "profile_level": profile_wire,
+                            "max_microusd": max_microusd,
+                            "await_bundle": upload_url.is_none(),
+                            "build_cache": cfg.build_cache && !*no_build_cache,
+                        }),
+                    )
+                    .inspect_err(|_| clear_line())?;
+                let job_id = accepted["id"]
+                    .as_str()
+                    .ok_or("Verdict returned no run ID. Try again.")?
+                    .to_string();
+                let cancel = || {
+                    let _ =
+                        api.post_json::<_, Value>(&format!("/v1/jobs/{job_id}/cancel"), &json!({}));
+                };
+                if tty {
+                    eprint!("\r\x1b[2K▸ Uploading   code for {job_id}...");
+                    let _ = io::stderr().flush();
+                }
+                let uploaded = if let Some(ref u) = upload_url {
+                    ApiClient::new(u, None).put_bytes(&format!("/upload/{job_id}"), &bundle_bytes)
+                } else {
+                    let progress = |done: usize, total: usize| {
                         if tty {
-                            eprint!("\r\x1b[2K");
+                            let mib = |bytes: usize| bytes / (1024 * 1024);
+                            eprint!(
+                                "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
+                                mib(done),
+                                mib(total)
+                            );
                             let _ = io::stderr().flush();
                         }
-                        return Err(format!(
-                            "The code upload failed, so run {job_id} is cancelled. {e}"
-                        ));
-                    }
-                    if interactive {
-                        if tty {
-                            eprint!("\r\x1b[2K");
-                        }
-                        let acc_line = if multi_cand {
-                            format!("✓ Accepted    {job_id} ({})", prep.label)
-                        } else {
-                            format!("✓ Accepted    {job_id}")
-                        };
-                        safe_eprintln(&acc_line);
-                        bench_header_lines.push(acc_line);
-                    }
-                    submitted.push((prep, job_id));
+                    };
+                    api.put_bundle(&job_id, &bundle_bytes, &progress)
+                };
+                clear_line();
+                if let Err(e) = uploaded {
+                    // A run without its code must not stay in the queue.
+                    cancel();
+                    return Err(format!(
+                        "The code upload failed, so run {job_id} is cancelled. {e}"
+                    ));
+                }
+                if interactive {
+                    safe_eprintln(&format!("✓ Accepted    {job_id}"));
                 }
 
-                // `--detach` / `--no-wait`: return immediately with run ID(s) without blocking!
+                // `--detach` / `--no-wait`: return immediately with the run ID.
                 if *detach {
+                    let several = candidate_targets.len() > 1;
                     if *as_json {
-                        if submitted.len() == 1 {
-                            let (prep, jid) = &submitted[0];
-                            let mut out = json!({
-                                "run_id": jid,
-                                "status": "queued",
-                                "repo": repo_name,
-                                "baseline": base_target.label(),
-                                "candidate": prep.label,
-                                "cores": cfg.cores,
-                                "rounds": effective_rounds,
-                                "report_url": format!("https://verdict.build/r/{jid}"),
-                                "report_access": "private",
-                                "bundle": { "skipped_submodules": prep.art.skipped_submodules },
-                            });
-                            if one_version && let Some(out) = out.as_object_mut() {
-                                out.remove("candidate");
+                        let mut out = json!({
+                            "run_id": job_id,
+                            "status": "queued",
+                            "repo": repo_name,
+                            "baseline": base_target.label(),
+                            "cores": cfg.cores,
+                            "rounds": effective_rounds,
+                            "report_access": "private",
+                            "bundle": { "skipped_submodules": art.skipped_submodules },
+                        });
+                        match candidate_targets.as_slice() {
+                            [] => {}
+                            [one] => out["candidate"] = json!(one.label()),
+                            more => {
+                                out["candidates"] = more.iter().map(Side::label).collect();
                             }
-                            safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                        }
+                        if several {
+                            out["comparison_url"] = json!(comparison_url(&job_id));
                         } else {
-                            let runs: Vec<Value> = submitted
-                                .iter()
-                                .map(|(prep, jid)| {
-                                    json!({
-                                        "run_id": jid,
-                                        "candidate_label": prep.label,
-                                        "status": "queued",
-                                        "report_url": format!("https://verdict.build/r/{jid}"),
-                                        "report_access": "private",
-                                        "bundle": { "skipped_submodules": prep.art.skipped_submodules },
-                                    })
-                                })
-                                .collect();
-                            safe_println(
-                                &serde_json::to_string_pretty(&json!({
-                                    "baseline": base_target.label(),
-                                    "status": "queued",
-                                    "comparison_url": comparison_url(&submitted[0].1),
-                                    "runs": runs,
-                                }))
-                                .unwrap(),
-                            );
+                            out["report_url"] = json!(format!("https://verdict.build/r/{job_id}"));
                         }
+                        safe_println(&serde_json::to_string_pretty(&out).unwrap());
                     } else {
-                        for (prep, jid) in &submitted {
-                            if submitted.len() == 1 {
-                                safe_println(&format!("Run ID      {jid}"));
-                                safe_println("Status      queued");
-                                safe_println(&format!("Follow      verdict logs -f {jid}"));
-                                safe_println(&format!("Results     verdict results {jid}"));
-                            } else {
-                                safe_println(&format!(
-                                    "{jid} ({}) · queued · `verdict results {jid}`",
-                                    prep.label
-                                ));
-                            }
-                        }
-                        if submitted.len() > 1 {
-                            safe_println(&format!(
-                                "All candidates: {}",
-                                comparison_url(&submitted[0].1)
-                            ));
+                        safe_println(&format!("Run ID      {job_id}"));
+                        safe_println("Status      queued");
+                        safe_println(&format!("Follow      verdict logs -f {job_id}"));
+                        safe_println(&format!("Results     verdict results {job_id}"));
+                        if several {
+                            safe_println(&format!("Comparison  {}", comparison_url(&job_id)));
                         }
                     }
                     return Ok(());
                 }
 
-                // Poll all submitted jobs on a dedicated background thread so the foreground UI loop
+                // Poll the run on a dedicated background thread so the foreground UI loop
                 // stays 100+ Hz responsive for trackpad/keyboard scrolling and instant Ctrl-C handling
                 // without ever blocking on HTTPS round-trips!
                 let queue_start = Instant::now();
                 let mut exec_start: Option<Instant> = None;
                 let spinner = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let mut tick: usize = 0;
-                let mut started_announced: Vec<bool> = vec![false; submitted.len()];
+                let mut started_announced = false;
                 let mut last_non_tty_line = String::new();
                 let key_guard =
                     InteractiveKeyGuard::enter(interactive && io::stdin().is_terminal());
                 let follow_active = Arc::new(AtomicBool::new(*follow && interactive));
                 let mut log_view = InlineLogView::new(tty, *follow && interactive, *follow);
-                let _ = bench_header_lines;
                 let mut user_confirmed_cancel = false;
                 let mut user_detached = false;
                 let toggle_follow_view = |follow_flag: &AtomicBool, view: &mut InlineLogView| {
@@ -3138,15 +3014,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
 
                 struct RemotePollState {
-                    latest: Vec<Option<Value>>,
-                    completed: Vec<Option<Value>>,
+                    job: Option<Value>,
                     log_chunks: Vec<String>,
                     fatal_err: Option<String>,
                     dirty: bool,
                 }
                 let poll_state = Arc::new(std::sync::Mutex::new(RemotePollState {
-                    latest: vec![None; submitted.len()],
-                    completed: vec![None; submitted.len()],
+                    job: None,
                     log_chunks: Vec::new(),
                     fatal_err: None,
                     dirty: false,
@@ -3154,132 +3028,80 @@ fn run(cli: Cli) -> Result<(), String> {
                 let stop_poller = Arc::new(AtomicBool::new(false));
                 let poller_handle = {
                     let api_bg = api.clone();
-                    let job_ids: Vec<String> =
-                        submitted.iter().map(|(_, jid)| jid.clone()).collect();
+                    let job_id = job_id.clone();
                     let follow_bg = Arc::clone(&follow_active);
                     let state_bg = Arc::clone(&poll_state);
                     let stop_bg = Arc::clone(&stop_poller);
                     std::thread::spawn(move || {
-                        let mut last_log_offset: Vec<u64> = vec![0; job_ids.len()];
-                        let mut last_event_id: Vec<i64> = vec![0; job_ids.len()];
-                        let mut stream_supported: Vec<bool> = vec![true; job_ids.len()];
-                        let mut done_flags: Vec<bool> = vec![false; job_ids.len()];
+                        let mut last_log_offset = 0u64;
+                        let mut last_event_id = 0i64;
+                        let mut stream_supported = true;
                         while !stop_bg.load(Ordering::Relaxed) {
-                            let mut any_pending = false;
-                            for (i, job_id) in job_ids.iter().enumerate() {
-                                if stop_bg.load(Ordering::Relaxed) {
+                            let cur = match api_bg
+                                .get_json_with_retry::<Value>(&format!("/v1/jobs/{job_id}"), 15)
+                            {
+                                Ok(cur) => cur,
+                                Err(e) => {
+                                    if let Ok(mut s) = state_bg.lock() {
+                                        s.fatal_err = Some(format!(
+                                            "Lost connection while monitoring `{job_id}`. {e} The run continues: follow it with `verdict logs -f {job_id}`."
+                                        ));
+                                        s.dirty = true;
+                                    }
                                     return;
                                 }
-                                if done_flags[i] {
-                                    continue;
-                                }
-                                match api_bg
-                                    .get_json_with_retry::<Value>(&format!("/v1/jobs/{job_id}"), 15)
-                                {
-                                    Ok(cur) => {
-                                        let st = cur["status"].as_str().unwrap_or("").to_string();
-                                        let mut new_chunks = Vec::new();
-                                        if follow_bg.load(Ordering::Relaxed) && interactive {
-                                            if stream_supported[i] {
-                                                match api_bg.get_stream(&format!(
-                                                    "/v1/jobs/{job_id}/raw-logs/stream?offset={}",
-                                                    last_log_offset[i]
-                                                )) {
-                                                    Ok(resp) => {
-                                                        use std::io::Read;
-                                                        let mut buf = Vec::new();
-                                                        if resp
-                                                            .into_reader()
-                                                            .read_to_end(&mut buf)
-                                                            .is_ok()
-                                                            && !buf.is_empty()
-                                                        {
-                                                            last_log_offset[i] += buf.len() as u64;
-                                                            new_chunks.push(
-                                                                String::from_utf8_lossy(&buf)
-                                                                    .into_owned(),
-                                                            );
-                                                        }
-                                                    }
-                                                    Err(_) => {
-                                                        stream_supported[i] = false;
-                                                    }
-                                                }
-                                            }
-                                            if !stream_supported[i] {
-                                                while let Ok(ev_resp) =
-                                                    api_bg.get_json::<Value>(&format!(
-                                                        "/v1/jobs/{job_id}/logs?after={}",
-                                                        last_event_id[i]
-                                                    ))
-                                                {
-                                                    let Some(evs) = ev_resp["events"].as_array()
-                                                    else {
-                                                        break;
-                                                    };
-                                                    for ev in evs {
-                                                        let eid = ev["id"]
-                                                            .as_i64()
-                                                            .unwrap_or(last_event_id[i]);
-                                                        if eid > last_event_id[i] {
-                                                            last_event_id[i] = eid;
-                                                        }
-                                                        if ev["phase"].as_str() == Some("output")
-                                                            && let Some(chunk) =
-                                                                ev["message"].as_str()
-                                                        {
-                                                            new_chunks.push(chunk.to_string());
-                                                        }
-                                                    }
-                                                    if !ev_resp["has_more"]
-                                                        .as_bool()
-                                                        .unwrap_or(false)
-                                                    {
-                                                        break;
-                                                    }
-                                                }
+                            };
+                            let mut new_chunks = Vec::new();
+                            if follow_bg.load(Ordering::Relaxed) && interactive {
+                                if stream_supported {
+                                    match api_bg.get_stream(&format!(
+                                        "/v1/jobs/{job_id}/raw-logs/stream?offset={last_log_offset}"
+                                    )) {
+                                        Ok(resp) => {
+                                            use std::io::Read;
+                                            let mut buf = Vec::new();
+                                            if resp.into_reader().read_to_end(&mut buf).is_ok()
+                                                && !buf.is_empty()
+                                            {
+                                                last_log_offset += buf.len() as u64;
+                                                new_chunks.push(
+                                                    String::from_utf8_lossy(&buf).into_owned(),
+                                                );
                                             }
                                         }
-                                        let is_term = matches!(
-                                            st.as_str(),
-                                            "succeeded" | "failed" | "cancelled"
-                                        );
-                                        if let Ok(mut s) = state_bg.lock() {
-                                            if !new_chunks.is_empty() {
-                                                s.log_chunks.extend(new_chunks);
-                                            }
-                                            if is_term {
-                                                s.completed[i] = Some(cur);
-                                                s.latest[i] = None;
-                                                done_flags[i] = true;
-                                            } else {
-                                                s.latest[i] = Some(cur);
-                                                any_pending = true;
-                                            }
-                                            s.dirty = true;
+                                        Err(_) => stream_supported = false,
+                                    }
+                                }
+                                while !stream_supported
+                                    && let Ok(page) = api_bg.get_json::<Value>(&format!(
+                                        "/v1/jobs/{job_id}/logs?after={last_event_id}"
+                                    ))
+                                {
+                                    for ev in page["events"].as_array().into_iter().flatten() {
+                                        let id = ev["id"].as_i64().unwrap_or(0);
+                                        last_event_id = last_event_id.max(id);
+                                        if ev["phase"].as_str() == Some("output")
+                                            && let Some(chunk) = ev["message"].as_str()
+                                        {
+                                            new_chunks.push(chunk.to_string());
                                         }
                                     }
-                                    Err(e) => {
-                                        if let Ok(mut s) = state_bg.lock() {
-                                            s.fatal_err = Some(format!(
-                                                "Lost connection while monitoring `{job_id}`. {e} The run continues: follow it with `verdict logs -f {job_id}`."
-                                            ));
-                                            s.dirty = true;
-                                        }
-                                        return;
+                                    if page["has_more"].as_bool() != Some(true) {
+                                        break;
                                     }
                                 }
                             }
-                            if !any_pending {
+                            let done = is_final(&cur);
+                            if let Ok(mut s) = state_bg.lock() {
+                                s.log_chunks.extend(new_chunks);
+                                s.job = Some(cur);
+                                s.dirty = true;
+                            }
+                            if done {
                                 return;
                             }
-                            let poll_ticks = match job_ids.len() {
-                                // No person watches a progress line: one read each second is enough.
-                                0..=5 if !tty => 40,
-                                0 | 1 => 14, // ~350ms
-                                2..=5 => 32, // ~800ms
-                                _ => 72, // ~1800ms (keeps large batches well under the rate limit)
-                            };
+                            // No person watches a progress line: one read each second is enough.
+                            let poll_ticks = if tty { 14 } else { 40 };
                             for _ in 0..poll_ticks {
                                 if stop_bg.load(Ordering::Relaxed) {
                                     return;
@@ -3290,11 +3112,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     })
                 };
 
-                let mut completed: Vec<Option<Value>> = vec![None; submitted.len()];
-                let mut latest: Vec<Option<Value>> = vec![None; submitted.len()];
+                let mut latest: Option<Value> = None;
                 let mut last_frame = Instant::now() - Duration::from_secs(1);
 
-                loop {
+                let final_job = loop {
                     let keys = key_guard.poll_keys();
                     if keys.detach {
                         user_detached = true;
@@ -3328,21 +3149,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     if user_detached {
                         stop_poller.store(true, Ordering::Relaxed);
                         log_view.finish_before_summary();
-                        let active_ids: Vec<&str> = submitted
-                            .iter()
-                            .enumerate()
-                            .filter(|(i, _)| completed[*i].is_none())
-                            .map(|(_, (_, jid))| jid.as_str())
-                            .collect();
                         safe_eprintln(&format!(
-                            "✓ Detached    These runs continue: {}",
-                            active_ids.join(", ")
+                            "✓ Detached    The run continues. Follow it with `verdict logs -f {job_id}`. Get the result with `verdict wait {job_id}`."
                         ));
-                        if let Some(first) = active_ids.first() {
-                            safe_eprintln(&format!(
-                                "              Follow with `verdict logs -f {first}`. Get the result with `verdict wait {first}`."
-                            ));
-                        }
                         return Ok(());
                     }
                     let hits = sig_count.load(std::sync::atomic::Ordering::SeqCst);
@@ -3355,7 +3164,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             log_view.set_visible(false);
                         }
                         log_view.print_notice(
-                            "⚠ Interrupt   Cancel the active runs? [y] or Ctrl-C: cancel · [d]: detach, the runs continue · [n]: keep watching",
+                            "⚠ Interrupt   Cancel the run? [y] or Ctrl-C: cancel · [d]: detach, the run continues · [n]: keep watching",
                         );
                     } else if user_confirmed_cancel
                         || hits >= 2
@@ -3364,25 +3173,13 @@ fn run(cli: Cli) -> Result<(), String> {
                         stop_poller.store(true, Ordering::Relaxed);
                         log_view.finish_before_summary();
                         if interactive {
-                            safe_eprintln("▸ Cancelling  stopping the active runs...");
+                            safe_eprintln("▸ Cancelling  stopping the run...");
                         }
-                        let mut cancelled_ids = Vec::new();
-                        for (i, (_, jid)) in submitted.iter().enumerate() {
-                            if completed[i].is_none() {
-                                let _ = api.post_json::<_, Value>(
-                                    &format!("/v1/jobs/{jid}/cancel"),
-                                    &json!({}),
-                                );
-                                cancelled_ids.push(jid.as_str());
-                            }
+                        cancel();
+                        if interactive {
+                            safe_eprintln(&format!("✗ Cancelled   {job_id}"));
                         }
-                        if interactive && !cancelled_ids.is_empty() {
-                            safe_eprintln(&format!("✗ Cancelled   {}", cancelled_ids.join(", ")));
-                        }
-                        return Err(format!(
-                            "Cancelled active run(s): {}",
-                            cancelled_ids.join(", ")
-                        ));
+                        return Err(format!("Cancelled active run: {job_id}"));
                     }
 
                     let mut got_update = false;
@@ -3395,8 +3192,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         got_update = true;
                         fatal_err = s.fatal_err.take();
                         drained_chunks = std::mem::take(&mut s.log_chunks);
-                        latest = s.latest.clone();
-                        completed = s.completed.clone();
+                        latest = s.job.clone();
                     }
                     if let Some(err) = fatal_err {
                         stop_poller.store(true, Ordering::Relaxed);
@@ -3404,28 +3200,18 @@ fn run(cli: Cli) -> Result<(), String> {
                         return Err(err);
                     }
 
-                    for (i, (prep, _)) in submitted.iter().enumerate() {
-                        let cur_opt = latest[i].as_ref().or(completed[i].as_ref());
-                        if let Some(cur) = cur_opt {
-                            let st = cur["status"].as_str().unwrap_or("");
-                            if matches!(st, "running" | "succeeded" | "failed" | "cancelled")
-                                && !started_announced[i]
-                            {
-                                started_announced[i] = true;
-                                if exec_start.is_none() {
-                                    exec_start = Some(Instant::now());
-                                }
-                                if interactive {
-                                    let cpu =
-                                        cur["worker_cpu_model"].as_str().unwrap_or("bare metal");
-                                    let exec_line = if submitted.len() == 1 {
-                                        format!("▸ Running on  {cpu}")
-                                    } else {
-                                        format!("▸ Running on  {cpu} ({})", prep.label)
-                                    };
-                                    log_view.print_header_line(&exec_line);
-                                }
-                            }
+                    if let Some(cur) = &latest
+                        && !started_announced
+                        && matches!(
+                            cur["status"].as_str(),
+                            Some("running" | "succeeded" | "failed" | "cancelled")
+                        )
+                    {
+                        started_announced = true;
+                        exec_start = Some(Instant::now());
+                        if interactive {
+                            let cpu = cur["worker_cpu_model"].as_str().unwrap_or("bare metal");
+                            log_view.print_header_line(&format!("▸ Running on  {cpu}"));
                         }
                     }
 
@@ -3435,8 +3221,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         }
                     }
 
-                    let pending = completed.iter().filter(|c| c.is_none()).count();
-                    if pending == 0 {
+                    if let Some(job) = latest.take_if(|job| is_final(job)) {
                         stop_poller.store(true, Ordering::Relaxed);
                         let _ = poller_handle.join();
                         log_view.finish_before_summary();
@@ -3444,24 +3229,16 @@ fn run(cli: Cli) -> Result<(), String> {
                             let elapsed_str = fmt_duration_ms(
                                 exec_start.unwrap_or(queue_start).elapsed().as_secs_f64() * 1000.0,
                             );
-                            let all_ok = completed
-                                .iter()
-                                .flatten()
-                                .all(|j| j["status"].as_str() == Some("succeeded"));
-                            if all_ok {
+                            if job["status"].as_str() == Some("succeeded") {
                                 eprintln!("✓ Took        {elapsed_str}\n");
                             } else {
-                                let raw_reason = completed
-                                    .iter()
-                                    .flatten()
-                                    .find(|j| j["status"].as_str() != Some("succeeded"))
-                                    .and_then(|j| j["status_reason"].as_str())
-                                    .unwrap_or("failed");
-                                let reason = friendly_stop_reason(raw_reason);
+                                let reason = friendly_stop_reason(
+                                    job["status_reason"].as_str().unwrap_or("failed"),
+                                );
                                 safe_eprintln(&format!("✗ Stopped     {reason} ({elapsed_str})\n"));
                             }
                         }
-                        break;
+                        break job;
                     }
 
                     let should_draw = got_update
@@ -3470,123 +3247,55 @@ fn run(cli: Cli) -> Result<(), String> {
                     if interactive && should_draw {
                         last_frame = Instant::now();
                         let spin = spinner[tick % spinner.len()];
-                        let (tty_line, non_tty_key, non_tty_line) = if submitted.len() == 1 {
-                            if let Some(ref cur) = latest[0] {
-                                let st = cur["status"].as_str().unwrap_or("queued");
-                                if st == "queued" {
-                                    let q_elapsed = fmt_elapsed(queue_start.elapsed());
-                                    let pos = cur["queue_position"].as_u64();
-                                    let key = format!("queued:{pos:?}");
-                                    let (tl, ntl) = match pos {
-                                        Some(p) => (
-                                            format!(
-                                                "{spin} Queued      position in queue: {p} · {q_elapsed}"
-                                            ),
-                                            format!("▸ Queued      position in queue: {p}"),
+                        let (tty_line, non_tty_key, non_tty_line) = if let Some(ref cur) = latest {
+                            let st = cur["status"].as_str().unwrap_or("queued");
+                            if st == "queued" {
+                                let q_elapsed = fmt_elapsed(queue_start.elapsed());
+                                let pos = cur["queue_position"].as_u64();
+                                let key = format!("queued:{pos:?}");
+                                let (tl, ntl) = match pos {
+                                    Some(p) => (
+                                        format!(
+                                            "{spin} Queued      position in queue: {p} · {q_elapsed}"
                                         ),
-                                        None => (
-                                            format!(
-                                                "{spin} Queued      waiting for a free machine · {q_elapsed}"
-                                            ),
-                                            "▸ Queued      waiting for a free machine".into(),
+                                        format!("▸ Queued      position in queue: {p}"),
+                                    ),
+                                    None => (
+                                        format!(
+                                            "{spin} Queued      waiting for a free machine · {q_elapsed}"
                                         ),
-                                    };
-                                    (tl, key, ntl)
-                                } else {
-                                    let pct =
-                                        cur["progress"]["percent"].as_u64().unwrap_or(5) as usize;
-                                    let phase =
-                                        cur["progress"]["phase"].as_str().unwrap_or("setup");
-                                    let msg = cur["progress"]["message"].as_str().unwrap_or("");
-                                    let el = exec_start.unwrap_or(queue_start).elapsed();
-                                    let hint = key_guard
-                                        .is_active()
-                                        .then(|| follow_active.load(Ordering::Relaxed));
-                                    let tl = render_live_progress_line(
-                                        tick,
-                                        pct,
-                                        phase,
-                                        msg,
-                                        el,
-                                        hint,
-                                        true,
-                                        log_view.cols,
-                                    );
-                                    let key = format!("run:{phase}:{msg}");
-                                    let ntl = if msg.is_empty() {
-                                        format!("▸ {pct:>3}% · {phase}")
-                                    } else {
-                                        format!("▸ {pct:>3}% · {phase} · {msg}")
-                                    };
-                                    (tl, key, ntl)
-                                }
+                                        "▸ Queued      waiting for a free machine".into(),
+                                    ),
+                                };
+                                (tl, key, ntl)
                             } else {
-                                (String::new(), String::new(), String::new())
+                                let pct = cur["progress"]["percent"].as_u64().unwrap_or(5) as usize;
+                                let phase = cur["progress"]["phase"].as_str().unwrap_or("setup");
+                                let msg = cur["progress"]["message"].as_str().unwrap_or("");
+                                let el = exec_start.unwrap_or(queue_start).elapsed();
+                                let hint = key_guard
+                                    .is_active()
+                                    .then(|| follow_active.load(Ordering::Relaxed));
+                                let tl = render_live_progress_line(
+                                    tick,
+                                    pct,
+                                    phase,
+                                    msg,
+                                    el,
+                                    hint,
+                                    true,
+                                    log_view.cols,
+                                );
+                                let key = format!("run:{phase}:{msg}");
+                                let ntl = if msg.is_empty() {
+                                    format!("▸ {pct:>3}% · {phase}")
+                                } else {
+                                    format!("▸ {pct:>3}% · {phase} · {msg}")
+                                };
+                                (tl, key, ntl)
                             }
                         } else {
-                            let elapsed = fmt_elapsed(exec_start.unwrap_or(queue_start).elapsed());
-                            let done_cnt = completed.iter().filter(|c| c.is_some()).count();
-                            let running_cnt = latest
-                                .iter()
-                                .flatten()
-                                .filter(|j| j["status"].as_str() == Some("running"))
-                                .count();
-                            let queued_cnt = latest
-                                .iter()
-                                .flatten()
-                                .filter(|j| j["status"].as_str() == Some("queued"))
-                                .count();
-                            let best_qpos = latest
-                                .iter()
-                                .flatten()
-                                .filter_map(|j| j["queue_position"].as_u64())
-                                .min();
-                            let total_pct: usize = (0..submitted.len())
-                                .map(|i| {
-                                    if completed[i].is_some() {
-                                        100
-                                    } else if let Some(ref cur) = latest[i] {
-                                        if cur["status"].as_str() == Some("running") {
-                                            cur["progress"]["percent"].as_u64().unwrap_or(5)
-                                                as usize
-                                        } else {
-                                            0
-                                        }
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum();
-                            let avg_pct = total_pct / submitted.len().max(1);
-                            let bar = render_progress_bar(avg_pct, 20);
-                            let q_detail = match best_qpos {
-                                Some(p) if queued_cnt > 0 => {
-                                    format!(", {queued_cnt} queued (next #{p})")
-                                }
-                                _ if queued_cnt > 0 => format!(", {queued_cnt} queued"),
-                                _ => String::new(),
-                            };
-                            let f_hint = if key_guard.is_active() {
-                                if follow_active.load(Ordering::Relaxed) {
-                                    " · [f] hide logs"
-                                } else {
-                                    " · [f] logs"
-                                }
-                            } else {
-                                ""
-                            };
-                            let tl = format!(
-                                "{spin} [{bar}] {avg_pct:>3}% · {done_cnt}/{} done · {running_cnt} running{q_detail} · {elapsed}{f_hint}",
-                                submitted.len()
-                            );
-                            let key = format!(
-                                "multi:{done_cnt}:{running_cnt}:{queued_cnt}:{best_qpos:?}:{avg_pct}"
-                            );
-                            let ntl = format!(
-                                "▸ {avg_pct:>3}% · {done_cnt}/{} done · {running_cnt} running{q_detail}",
-                                submitted.len()
-                            );
-                            (tl, key, ntl)
+                            (String::new(), String::new(), String::new())
                         };
 
                         if !tty_line.is_empty() {
@@ -3601,318 +3310,82 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
 
                     std::thread::sleep(Duration::from_millis(8));
-                }
+                };
 
-                let mut out = Vec::with_capacity(submitted.len());
-                for ((prep, _), job_opt) in submitted.into_iter().zip(completed) {
-                    let final_job = job_opt.unwrap();
-                    let receipt_obj = if let Some(slug) = final_job["receipt_slug"].as_str() {
-                        api.get_json::<Value>(&format!("/v1/receipts/{slug}")).ok()
-                    } else {
-                        None
-                    };
-                    let share_obj = if let (Some(lvl), Some(slug)) =
-                        (share_wire, final_job["receipt_slug"].as_str())
-                    {
-                        let s: Value = api.post_json(
-                            &format!("/v1/receipts/{slug}/shares"),
-                            &json!({"disclosure_level": lvl, "label": "cli"}),
-                        )?;
-                        Some(s)
-                    } else {
-                        None
-                    };
-                    let report_url = if let Some(ref s) = share_obj {
-                        s["share_url"].as_str().map(String::from)
-                    } else {
-                        final_job["receipt_slug"]
-                            .as_str()
-                            .map(|slug| format!("https://verdict.build/r/{slug}"))
-                    };
-                    out.push(FinishedCandidate {
-                        label: prep.label,
-                        job: final_job,
-                        receipt: receipt_obj,
-                        share: share_obj,
-                        report_url,
-                        art: prep.art,
-                    });
-                }
-                out
+                let results = fetch_results(&api, &final_job, &job_id).map_err(|e| {
+                    format!(
+                        "{e} The run is finished. Get its result with `verdict results {job_id}`."
+                    )
+                })?;
+                let has_report = results.iter().any(|(_, receipt)| receipt.is_some());
+                let share = match share_wire.filter(|_| has_report) {
+                    Some(level) => Some(create_share(
+                        &api,
+                        &final_job,
+                        &job_id,
+                        &json!({"disclosure_level": level, "label": "cli"}),
+                    )?),
+                    None => None,
+                };
+                (final_job, results, share)
             };
 
-            // Single-candidate output (0, 1, or 2 args)
-            if finished.len() == 1 {
-                let item = finished.into_iter().next().unwrap();
-                if *as_json {
-                    let charged = item.job["charged_microusd"].as_i64().unwrap_or(0);
-                    let mut clean = item
-                        .receipt
-                        .as_ref()
-                        .map(|r| format_clean_result_json_opts(r, *all_symbols, *full_commands))
-                        .unwrap_or_else(|| json!({}));
-                    clean["run_id"] = item.job["id"].clone();
-                    clean["status"] = item.job["status"].clone();
-                    let effective_build_cmd = item.job["build_cmd"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| (!cfg.build.trim().is_empty()).then_some(cfg.build.as_str()));
-                    if let Some(bc) = effective_build_cmd {
-                        apply_command_field(&mut clean, "build_cmd", bc, *full_commands);
-                    }
-                    if let Some(build) = verdict_cli::build_json(&item.job) {
-                        clean["build"] = build;
-                    }
-                    clean["logs_truncated"] =
-                        json!(item.job["logs_truncated"].as_bool().unwrap_or(false));
-                    if let Some(obj) = clean.get_mut("baseline").and_then(Value::as_object_mut) {
-                        obj.insert(
-                            "commit".into(),
-                            Value::String(item.art.base_commit_sha.clone()),
-                        );
-                        if item.art.base_dirty {
-                            obj.insert("dirty".into(), json!(true));
-                        }
-                    }
-                    if let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut) {
-                        obj.insert(
-                            "commit".into(),
-                            Value::String(item.art.head_commit_sha.clone()),
-                        );
-                        if item.art.head_dirty {
-                            obj.insert("dirty".into(), json!(true));
-                        }
-                    }
-                    if let Some(r) = item.job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-                        clean["status_reason"] = Value::String(friendly_stop_reason(r));
-                    }
-                    if item.job["status"].as_str() != Some("succeeded") {
-                        clean["stopped_early"] = json!(true);
-                    }
-                    clean["local"] = json!(item.job["local"].as_bool().unwrap_or(false));
-                    clean["cost_usd"] = json!(microusd_to_json_usd(charged));
-                    clean["report_url"] = json!(item.report_url);
-                    clean["report_access"] = json!(if item.share.is_some() {
-                        "public"
-                    } else {
-                        "private"
-                    });
-                    let mut bundle_json = json!({
-                        "bytes": item.art.bytes,
-                        "included_files": item.art.included_files,
-                        "skipped_denied": item.art.skipped_denied,
-                        "excluded_files": item.art.excluded_samples,
-                    });
-                    if !item.art.skipped_submodules.is_empty() {
-                        bundle_json["skipped_submodules"] = json!(item.art.skipped_submodules);
-                    }
-                    clean["bundle"] = bundle_json;
-                    if let Some(ref sh) = item.share {
-                        clean["share"] = json!({
-                            "token": sh["token"],
-                            "share_url": sh["share_url"],
-                            "card_svg_url": sh["card_svg_url"],
-                        });
-                    }
-                    safe_println(&serde_json::to_string_pretty(&clean).unwrap());
-                } else {
-                    print_human_run_summary(
-                        item.receipt.as_ref(),
-                        Some(&item.job),
-                        base_target.label(),
-                        &item.label,
-                        item.report_url.as_deref(),
-                        item.share.as_ref(),
-                        true,
-                        true,
-                    );
-                }
-                if item.job["status"].as_str() != Some("succeeded") {
-                    let raw_reason = item.job["status_reason"].as_str().unwrap_or("failed");
-                    let run_id = item.job["id"].as_str().unwrap_or("");
-                    let is_infra = raw_reason == "worker_lost"
-                        || raw_reason.starts_with("create tmpfs workspace")
-                        || raw_reason.starts_with("infra_error")
-                        || (raw_reason.contains("git fetch")
-                            && raw_reason.contains("from bundle failed"));
-                    if is_infra {
-                        return Err(
-                            "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
-                                .into(),
-                        );
-                    }
-                    let friendly = friendly_stop_reason(raw_reason);
-                    let is_billing_or_cancel = matches!(
-                        raw_reason,
-                        "spend_cap_reached"
-                            | "out_of_credits"
-                            | "user_cancelled"
-                            | "cancelled"
-                            | "free_timeout"
-                    );
-                    if is_billing_or_cancel {
-                        return Err(format!("Run stopped early: {friendly}"));
-                    }
-                    let has_logs = !run_id.is_empty()
-                        && item.job["log_retention_sec"].as_i64().unwrap_or(86_400) != 0;
-                    if has_logs {
-                        return Err(format!(
-                            "Run failed: {friendly}\nRun `verdict logs {run_id}` to see the output."
-                        ));
-                    }
-                    return Err(format!("Run failed: {friendly}"));
-                }
-                return check_gate(
-                    [(item.receipt.as_ref(), item.label.as_str())],
-                    *fail_on_regression,
-                    fail_on_metric,
-                );
-            }
-
-            // Multi-candidate leaderboard (2 or more competing refs): rank fastest first!
-            finished.sort_by(|a, b| {
-                let da = a
-                    .receipt
-                    .as_ref()
-                    .and_then(|r| r["verdict"]["delta_pct"].as_f64())
-                    .unwrap_or(f64::INFINITY);
-                let db = b
-                    .receipt
-                    .as_ref()
-                    .and_then(|r| r["verdict"]["delta_pct"].as_f64())
-                    .unwrap_or(f64::INFINITY);
-                da.total_cmp(&db)
-            });
-
-            let any_failed = finished
-                .iter()
-                .any(|f| f.job["status"].as_str() != Some("succeeded"));
-            // The ID of each run finds the page with all candidates. A local run has no page.
-            let all_url = finished
-                .iter()
-                .filter(|f| f.job["local"].as_bool() != Some(true))
-                .find_map(|f| f.job["id"].as_str())
-                .map(comparison_url);
-
             if *as_json {
-                let rows: Vec<Value> = finished
-                    .iter()
-                    .map(|f| {
-                        let charged = f.job["charged_microusd"].as_i64().unwrap_or(0);
-                        let cost_usd = microusd_to_json_usd(charged);
-                        let mut row = f
-                            .receipt
-                            .as_ref()
-                            .map(|r| format_clean_result_json_opts(r, *all_symbols, *full_commands))
-                            .unwrap_or_else(|| json!({}));
-                        row["candidate_label"] = Value::String(f.label.clone());
-                        row["run_id"] = f.job["id"].clone();
-                        row["status"] = f.job["status"].clone();
-                        if let Some(obj) = row.get_mut("baseline").and_then(Value::as_object_mut) {
-                            obj.insert(
-                                "commit".into(),
-                                Value::String(f.art.base_commit_sha.clone()),
-                            );
-                            if f.art.base_dirty {
-                                obj.insert("dirty".into(), json!(true));
-                            }
-                        }
-                        if let Some(obj) = row.get_mut("candidate").and_then(Value::as_object_mut) {
-                            obj.insert(
-                                "commit".into(),
-                                Value::String(f.art.head_commit_sha.clone()),
-                            );
-                            if f.art.head_dirty {
-                                obj.insert("dirty".into(), json!(true));
-                            }
-                        }
-                        if let Some(r) = f.job["status_reason"].as_str().filter(|s| !s.is_empty()) {
-                            row["status_reason"] = Value::String(friendly_stop_reason(r));
-                        }
-                        if f.job["status"].as_str() != Some("succeeded") {
-                            row["stopped_early"] = json!(true);
-                        }
-                        row["cost_usd"] = json!(cost_usd);
-                        row["report_url"] = json!(f.report_url);
-                        row["report_access"] = json!(if f.share.is_some() {
-                            "public"
-                        } else {
-                            "private"
-                        });
-                        row
-                    })
-                    .collect();
-                safe_println(
-                    &serde_json::to_string_pretty(&json!({
-                        "baseline": base_target.label(),
-                        "comparison_url": all_url,
-                        "results": rows
-                    }))
-                    .unwrap(),
-                );
-            } else {
-                let col_w = finished
-                    .iter()
-                    .enumerate()
-                    .map(|(i, f)| format!("Candidate {} ({})", i + 1, f.label).chars().count())
-                    .fold(11usize, usize::max)
-                    + 3;
-                println!("Baseline: {}", base_target.label());
-                let mut total_cost = 0i64;
-                for (i, f) in finished.iter().enumerate() {
-                    total_cost += f.job["charged_microusd"].as_u64().unwrap_or(0) as i64;
-                    let row_label = format!("Candidate {} ({})", i + 1, f.label);
-                    let summary = if f.job["status"].as_str() != Some("succeeded") {
-                        let friendly = friendly_stop_reason(
-                            f.job["status_reason"].as_str().unwrap_or("failed"),
-                        );
-                        let rid = f.job["id"].as_str().unwrap_or("");
-                        if rid.is_empty() {
-                            format!("Failed ({friendly})")
-                        } else {
-                            format!("Failed ({friendly}) · `verdict logs {rid}`")
-                        }
-                    } else if let Some(ref r) = f.receipt {
-                        let v = &r["verdict"];
-                        let label = v["verdict_label"].as_str().unwrap_or("Done");
-                        let ratio = v["speedup_ratio"].as_f64().unwrap_or(1.0);
-                        let delta = v["delta_pct"].as_f64().unwrap_or(0.0);
-                        let ci_lo = v["ci99_low_pct"].as_f64().unwrap_or(0.0);
-                        let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0);
-                        let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
-                        let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
-                        let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
-                        format!(
-                            "{} → {}  {}",
-                            fmt_duration_ms(base_ms),
-                            fmt_duration_ms(head_ms),
-                            fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
-                        )
-                    } else {
-                        "Succeeded".into()
+                let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
+                // The service does not know which candidates have uncommitted changes.
+                for (i, packed) in art.candidates.iter().enumerate().filter(|(_, c)| c.dirty) {
+                    let candidate = match out["results"].as_array_mut() {
+                        Some(rows) => rows
+                            .iter_mut()
+                            .find(|row| row["position"] == i + 1)
+                            .and_then(|row| row.get_mut("candidate")),
+                        None => out.get_mut("candidate"),
                     };
-                    let rep = f.report_url.as_deref().unwrap_or("");
-                    let pad = col_w.saturating_sub(row_label.chars().count());
-                    safe_println(&format!("{row_label}{:pad$}{summary}  {rep}", ""));
+                    if let Some(candidate) = candidate.and_then(Value::as_object_mut) {
+                        candidate.insert("commit".into(), json!(packed.commit_sha));
+                        candidate.insert("dirty".into(), json!(true));
+                    }
                 }
-                safe_println(&format!(
-                    "\n{:<col_w$}{}",
-                    "Total cost",
-                    fmt_usd(total_cost)
-                ));
-                if let Some(url) = &all_url {
-                    safe_println(&format!("{:<col_w$}{url}", "Comparison"));
+                out["local"] = json!(*local);
+                out["bundle"] = json!({
+                    "bytes": art.bytes,
+                    "included_files": art.included_files,
+                    "skipped_denied": art.skipped_denied,
+                    "excluded_files": art.excluded_samples,
+                });
+                if !art.skipped_submodules.is_empty() {
+                    out["bundle"]["skipped_submodules"] = json!(art.skipped_submodules);
                 }
+                if let Some(link) = &share {
+                    out["share"] = json!({"token": link["token"], "share_url": link["share_url"]});
+                    if link["card_svg_url"].is_string() {
+                        out["share"]["card_svg_url"] = link["card_svg_url"].clone();
+                    }
+                }
+                safe_println(&serde_json::to_string_pretty(&out).unwrap());
+            } else {
+                print_run(&job, &results, share.as_ref(), true);
+            }
+            // With several candidates, a run succeeds when one of them has a result.
+            let run = match results.as_slice() {
+                [(view, _)] => view,
+                _ => &job,
+            };
+            if run["status"].as_str() != Some("succeeded") {
+                return Err(run_failure(run));
             }
             check_gate(
-                finished
+                results
                     .iter()
-                    .map(|f| (f.receipt.as_ref(), f.label.as_str())),
+                    .map(|(view, receipt)| (receipt.as_ref(), verdict_cli::candidate_name(view))),
                 *fail_on_regression,
                 fail_on_metric,
             )?;
-            if any_failed {
-                return Err("One or more candidate runs failed.".into());
+            if results
+                .iter()
+                .any(|(view, _)| view["status"].as_str() != Some("succeeded"))
+            {
+                return Err("One or more candidates failed.".into());
             }
             Ok(())
         }
@@ -3922,97 +3395,73 @@ fn run(cli: Cli) -> Result<(), String> {
             full_commands,
             cases,
         } => {
-            if !run_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            {
+            if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
             let (api, _) = resolve_client(&cli)?;
-            let job_res = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"));
-            match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
-                Ok(raw) => {
-                    let job_opt = job_res.ok();
-                    let case_rows = verdict_cli::details::receipt_cases(&raw);
-                    if cli.json {
-                        let mut clean = build_enriched_result_json(
-                            &raw,
-                            job_opt.as_ref(),
-                            *all_symbols,
-                            *full_commands,
-                        );
-                        if let Some(rows) = case_rows.filter(|_| *cases) {
-                            let total = rows
-                                .len()
-                                .max(raw["cases_total"].as_u64().unwrap_or(0) as usize);
-                            clean["cases"] = json!([]);
-                            verdict_cli::details::add_cases(&mut clean, rows, total, true);
-                        }
-                        safe_println(&serde_json::to_string_pretty(&clean).unwrap());
-                    } else {
-                        let (base_lbl, head_lbl) = resolve_summary_labels(job_opt.as_ref(), &raw);
-                        let report_url = job_opt
-                            .as_ref()
-                            .and_then(|j| j["receipt_slug"].as_str())
-                            .or_else(|| raw["slug"].as_str())
-                            .map(|slug| format!("https://verdict.build/r/{slug}"));
-                        print_human_run_summary(
-                            Some(&raw),
-                            job_opt.as_ref(),
-                            &base_lbl,
-                            &head_lbl,
-                            report_url.as_deref(),
-                            None,
-                            true,
-                            true,
-                        );
-                        if let Some(rows) = case_rows {
-                            print_cases(&rows, *cases);
-                        }
-                    }
-                    Ok(())
-                }
-                Err(receipt_err) => match job_res {
-                    Ok(job) => {
-                        let st = job["status"].as_str().unwrap_or("unknown");
-                        let msg = match st {
-                            "awaiting_upload" => format!(
-                                "Run {run_id} waits for its code upload. Run `verdict wait {run_id}` to get the result."
-                            ),
-                            "queued" => match job["queue_position"].as_u64() {
-                                Some(pos) => format!(
-                                    "Run {run_id} is queued (position {pos}). Run `verdict wait {run_id}` to get the result."
-                                ),
-                                None => format!(
-                                    "Run {run_id} is queued. Run `verdict wait {run_id}` to get the result."
-                                ),
-                            },
-                            "running" | "terminating" => format!(
-                                "Run {run_id} is not finished. Run `verdict wait {run_id}` to get the result."
-                            ),
-                            "failed" | "cancelled" => {
-                                let reason = friendly_stop_reason(
-                                    job["status_reason"].as_str().unwrap_or("failed"),
-                                );
-                                format!("Run {run_id} has no result ({st}: {reason}).")
-                            }
-                            _ => format!("Run {run_id} has no result yet (status: {st})."),
-                        };
-                        Err(msg)
-                    }
-                    Err(job_err) => {
-                        // Preserve auth/network errors instead of masking them as "No run found"!
-                        let lower = job_err.to_ascii_lowercase();
-                        if lower.contains("not found") {
-                            Err(format!("No run found with ID `{run_id}`."))
-                        } else if !job_err.is_empty() {
-                            Err(job_err)
-                        } else {
-                            Err(receipt_err)
-                        }
-                    }
-                },
+            let job: Value = api
+                .get_json(&format!("/v1/jobs/{run_id}"))
+                .map_err(|e| verdict_cli::run_error(run_id, e))?;
+            let results = fetch_results(&api, &job, run_id)?;
+            if results.iter().all(|(_, receipt)| receipt.is_none()) {
+                let st = job["status"].as_str().unwrap_or("unknown");
+                return Err(match st {
+                    "awaiting_upload" => format!(
+                        "Run {run_id} waits for its code upload. Run `verdict wait {run_id}` to get the result."
+                    ),
+                    "queued" => match job["queue_position"].as_u64() {
+                        Some(pos) => format!(
+                            "Run {run_id} is queued (position {pos}). Run `verdict wait {run_id}` to get the result."
+                        ),
+                        None => format!(
+                            "Run {run_id} is queued. Run `verdict wait {run_id}` to get the result."
+                        ),
+                    },
+                    "running" | "terminating" => format!(
+                        "Run {run_id} is not finished. Run `verdict wait {run_id}` to get the result."
+                    ),
+                    _ => match results.first() {
+                        Some((view, _)) if view["status"] != "succeeded" => format!(
+                            "Run {run_id} has no result ({}: {}).",
+                            view["status"].as_str().unwrap_or(st),
+                            friendly_stop_reason(
+                                view["status_reason"].as_str().unwrap_or("failed")
+                            )
+                        ),
+                        _ => format!("Run {run_id} has no result yet (status: {st})."),
+                    },
+                });
             }
+            if cli.json {
+                let out = run_json(&job, &results, *all_symbols, *full_commands, *cases);
+                safe_println(&serde_json::to_string_pretty(&out).unwrap());
+                return Ok(());
+            }
+            print_run(&job, &results, None, true);
+            let several = results.len() > 1;
+            let mut hidden_cases = false;
+            for (view, receipt) in &results {
+                let Some(rows) = receipt
+                    .as_ref()
+                    .and_then(verdict_cli::details::receipt_cases)
+                else {
+                    continue;
+                };
+                if several && !*cases {
+                    hidden_cases |= !rows.is_empty();
+                    continue;
+                }
+                if several {
+                    safe_println(&format!("\n=== {} ===", verdict_cli::candidate_name(view)));
+                }
+                print_cases(&rows, *cases);
+            }
+            if hidden_cases {
+                safe_println(&format!(
+                    "\nTo see each benchmark case, run `verdict results {run_id} --cases`."
+                ));
+            }
+            Ok(())
         }
         Cmd::Share {
             run_id,
@@ -4054,7 +3503,21 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Err("Invalid run ID.".into());
             }
             if *list {
-                let res: Value = api.get_json(&format!("/v1/receipts/{rid}/shares"))?;
+                let job: Value = api
+                    .get_json(&format!("/v1/jobs/{rid}"))
+                    .map_err(|e| verdict_cli::run_error(rid, e))?;
+                let mut res: Value =
+                    api.get_json(&format!("/v1/{}/{rid}/shares", share_target(&job, rid)))?;
+                if share_target(&job, rid) == "comparisons" {
+                    // The first candidate has the ID of the run, and it can have its own links.
+                    let own = api.get_json::<Value>(&format!("/v1/receipts/{rid}/shares"));
+                    let own = own
+                        .ok()
+                        .and_then(|mut v| v["shares"].as_array_mut().map(std::mem::take));
+                    if let (Some(all), Some(own)) = (res["shares"].as_array_mut(), own) {
+                        all.extend(own);
+                    }
+                }
                 if cli.json {
                     safe_println(&serde_json::to_string_pretty(&res).unwrap());
                 } else {
@@ -4084,8 +3547,13 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
             let level_wire = parse_profile_spec(include, true)?;
-            let link: Value = api.post_json(
-                &format!("/v1/receipts/{rid}/shares"),
+            let job: Value = api
+                .get_json(&format!("/v1/jobs/{rid}"))
+                .map_err(|e| verdict_cli::run_error(rid, e))?;
+            let link = create_share(
+                &api,
+                &job,
+                rid,
                 &json!({
                     "disclosure_level": level_wire,
                     "label": label.as_deref().unwrap_or(""),
@@ -4109,10 +3577,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     "Share URL   {}",
                     link["share_url"].as_str().unwrap_or("")
                 ));
-                safe_println(&format!(
-                    "Card SVG    {}",
-                    link["card_svg_url"].as_str().unwrap_or("")
-                ));
+                if let Some(url) = link["card_svg_url"].as_str() {
+                    safe_println(&format!("Card SVG    {url}"));
+                }
                 safe_println(&format!(
                     "Token       {}",
                     link["token"].as_str().unwrap_or("")
@@ -4143,7 +3610,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     out["cpu"] = Value::String(cpu.to_string());
                     out["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
                 }
-                if let Some(build) = verdict_cli::build_json(&job) {
+                let build = match verdict_cli::views_of(&job, run_id).as_slice() {
+                    [view] => verdict_cli::build_json(view),
+                    _ => verdict_cli::build_json(&job),
+                };
+                if let Some(build) = build {
                     out["build"] = build;
                 }
                 out["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
@@ -4170,8 +3641,8 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(reason) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
                 println!("Reason: {}", friendly_stop_reason(reason));
             }
-            if let Some(slug) = job["receipt_slug"].as_str().filter(|s| !s.is_empty()) {
-                println!("Report: https://verdict.build/r/{slug}");
+            if let Some(url) = report_link(&job) {
+                println!("Report: {url}");
             }
             Ok(())
         }
@@ -4248,48 +3719,23 @@ fn run(cli: Cli) -> Result<(), String> {
             for (i, rid) in run_ids.iter().enumerate() {
                 let job = final_jobs[i].as_ref().unwrap();
                 let st = job["status"].as_str().unwrap_or("unknown");
-                if st != "succeeded" {
-                    any_failed = true;
-                }
-                let receipt = api.get_json::<Value>(&format!("/v1/receipts/{rid}")).ok();
+                let results = fetch_results(&api, job, rid)?;
+                any_failed |= st != "succeeded"
+                    || results
+                        .iter()
+                        .any(|(view, _)| view["status"] != "succeeded");
                 if cli.json {
-                    let entry = match receipt {
-                        Some(ref r) => {
-                            build_enriched_result_json(r, Some(job), *all_symbols, *full_commands)
-                        }
-                        None => {
-                            let mut out = sanitize_run_json(job);
-                            out["logs_truncated"] =
-                                json!(job["logs_truncated"].as_bool().unwrap_or(false));
-                            out
-                        }
-                    };
-                    results_json.push(entry);
+                    results_json.push(run_json(job, &results, *all_symbols, *full_commands, false));
+                    continue;
+                }
+                if run_ids.len() > 1 {
+                    safe_println(&format!("\n=== {rid} ({st}) ==="));
+                }
+                if results.iter().any(|(_, receipt)| receipt.is_some()) {
+                    print_run(job, &results, None, true);
                 } else {
-                    if run_ids.len() > 1 {
-                        safe_println(&format!("\n=== {rid} ({st}) ==="));
-                    }
-                    if let Some(ref r) = receipt {
-                        let (base_lbl, head_lbl) = resolve_summary_labels(Some(job), r);
-                        let report_url = job["receipt_slug"]
-                            .as_str()
-                            .or_else(|| r["slug"].as_str())
-                            .map(|s| format!("https://verdict.build/r/{s}"));
-                        print_human_run_summary(
-                            Some(r),
-                            Some(job),
-                            &base_lbl,
-                            &head_lbl,
-                            report_url.as_deref(),
-                            None,
-                            true,
-                            true,
-                        );
-                    } else {
-                        let reason =
-                            friendly_stop_reason(job["status_reason"].as_str().unwrap_or(st));
-                        safe_println(&format!("Run {rid} ended with status `{st}`: {reason}"));
-                    }
+                    let reason = friendly_stop_reason(job["status_reason"].as_str().unwrap_or(st));
+                    safe_println(&format!("Run {rid} ended with status `{st}`: {reason}"));
                 }
             }
             if cli.json {
@@ -4305,7 +3751,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if cli.json {
                     return Err(SILENT_JSON_FAIL.into());
                 }
-                return Err("One or more runs did not succeed.".into());
+                return Err("One or more runs or candidates did not succeed.".into());
             }
             Ok(())
         }
@@ -5214,7 +4660,12 @@ fn build_enriched_result_json(
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
-        if let Some(sha) = job["head_commit_sha"].as_str().filter(|s| !s.is_empty())
+        if job["base_dirty"].as_bool() == Some(true) {
+            clean["baseline"]["dirty"] = json!(true);
+        }
+        if let Some(sha) = job["candidate"]["commit_sha"]
+            .as_str()
+            .filter(|s| !s.is_empty())
             && let Some(obj) = clean.get_mut("candidate").and_then(Value::as_object_mut)
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
@@ -6230,7 +5681,6 @@ impl Drop for InlineLogView {
     }
 }
 
-/// Resolve human-friendly baseline and candidate labels from job metadata or receipt refs.
 /// The time of a run with one version, for example `12.30 ms (99% confidence: 12.20 ms to 12.40 ms)`.
 fn one_version_summary(verdict: &Value) -> String {
     let ms = |key: &str| verdict[key].as_f64().map(fmt_duration_ms);
@@ -6241,20 +5691,24 @@ fn one_version_summary(verdict: &Value) -> String {
     }
 }
 
-fn resolve_summary_labels(job: Option<&Value>, receipt: &Value) -> (String, String) {
-    let base = job
-        .and_then(|j| j["base_label"].as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| receipt["base_ref"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("baseline")
-        .to_string();
-    let head = job
-        .and_then(|j| j["head_label"].as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| receipt["head_ref"].as_str().filter(|s| !s.is_empty()))
-        .unwrap_or("candidate")
-        .to_string();
-    (base, head)
+/// The names of the two versions of a result.
+fn resolve_summary_labels(view: &Value, receipt: &Value) -> (String, String) {
+    let or = |name: &str, key: &str, fallback: &str| -> String {
+        let names = [name, receipt[key].as_str().unwrap_or(""), fallback];
+        names
+            .into_iter()
+            .find(|n| !n.is_empty())
+            .unwrap_or(fallback)
+            .to_string()
+    };
+    (
+        or(
+            view["base_label"].as_str().unwrap_or(""),
+            "base_ref",
+            "baseline",
+        ),
+        or(verdict_cli::candidate_name(view), "head_ref", "candidate"),
+    )
 }
 
 fn truncate_display_label(s: &str, max_chars: usize) -> String {
@@ -6281,9 +5735,7 @@ fn print_human_run_summary(
     job: Option<&Value>,
     base_label: &str,
     head_label: &str,
-    report_url: Option<&str>,
     share: Option<&Value>,
-    show_results_hint: bool,
     show_logs_hint: bool,
 ) {
     let base_short = truncate_display_label(base_label, 22);
@@ -6441,8 +5893,6 @@ fn print_human_run_summary(
             "{:<col_w$}https://verdict.build/r/{slug}",
             "Report"
         ));
-    } else if let Some(url) = report_url {
-        safe_println(&format!("{:<col_w$}{url}", "Report"));
     }
     if let Some(sh) = share
         && let Some(surl) = sh["share_url"].as_str()
@@ -6450,12 +5900,10 @@ fn print_human_run_summary(
         safe_println(&format!("{:<col_w$}{surl} (public)", "Public share"));
     }
     if let Some(run_id) = slug {
-        if show_results_hint {
-            safe_println(&format!(
-                "{:<col_w$}run `verdict results {run_id} --json`",
-                "Raw results"
-            ));
-        }
+        safe_println(&format!(
+            "{:<col_w$}run `verdict results {run_id} --json`",
+            "Raw results"
+        ));
         if show_logs_hint
             && job.is_none_or(|j| j["log_retention_sec"].as_i64().unwrap_or(86_400) != 0)
         {
@@ -6586,37 +6034,267 @@ fn fmt_ns(ns: f64) -> String {
     }
 }
 
-/// Best-effort fetch + render of the TLDR results summary for `verdict logs <run_id>`.
+/// Prints the result of a run after its log. The log stays useful without it, so an error is silent.
 fn print_fetched_run_summary(
     api: &ApiClient,
     run_id: &str,
     known_job: Option<&Value>,
     show_logs_hint: bool,
 ) {
-    let Ok(receipt) = api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) else {
+    let job = match known_job {
+        Some(job) => job.clone(),
+        None => match api.get_json::<Value>(&format!("/v1/jobs/{run_id}")) {
+            Ok(job) => job,
+            Err(_) => return,
+        },
+    };
+    if let Ok(results) = fetch_results(api, &job, run_id)
+        && results.iter().any(|(_, receipt)| receipt.is_some())
+    {
+        print_run(&job, &results, None, show_logs_hint);
+    }
+}
+
+/// A result of a run (see `verdict_cli::result_views`) and its report, if it has one.
+type RunResult = (Value, Option<Value>);
+
+fn is_final(job: &Value) -> bool {
+    matches!(
+        job["status"].as_str(),
+        Some("succeeded" | "failed" | "cancelled")
+    )
+}
+
+/// The results that `id` names, with their reports.
+fn fetch_results(api: &ApiClient, job: &Value, id: &str) -> Result<Vec<RunResult>, String> {
+    let with_report = |view: Value| {
+        let receipt = match view["receipt_slug"].as_str() {
+            Some(slug) => Some(api.get_json_with_retry(&format!("/v1/receipts/{slug}"), 5)?),
+            None => None,
+        };
+        Ok((view, receipt))
+    };
+    verdict_cli::views_of(job, id)
+        .into_iter()
+        .map(with_report)
+        .collect()
+}
+
+/// What a share link of `id` shows: all candidates of a run (`comparisons`), or one report.
+fn share_target(job: &Value, id: &str) -> &'static str {
+    match verdict_cli::views_of(job, id).len() {
+        1 => "receipts",
+        _ => "comparisons",
+    }
+}
+
+fn create_share(api: &ApiClient, job: &Value, id: &str, body: &Value) -> Result<Value, String> {
+    api.post_json(&format!("/v1/{}/{id}/shares", share_target(job, id)), body)
+}
+
+/// The JSON result of a run, the same for `verdict bench`, `verdict results` and `verdict wait`.
+fn run_json(
+    job: &Value,
+    results: &[RunResult],
+    all_symbols: bool,
+    full_commands: bool,
+    cases: bool,
+) -> Value {
+    let result = |view: &Value, receipt: &Value| {
+        let mut out = build_enriched_result_json(receipt, Some(view), all_symbols, full_commands);
+        if cases && let Some(rows) = verdict_cli::details::receipt_cases(receipt) {
+            let total = rows
+                .len()
+                .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
+            out["cases"] = json!([]);
+            verdict_cli::details::add_cases(&mut out, rows, total, true);
+        }
+        out
+    };
+    match results {
+        [(view, Some(receipt))] => {
+            let mut out = result(view, receipt);
+            out["run_id"] = job["id"].clone();
+            if view["candidate"]["id"] != job["id"] && view["candidate"]["id"].is_string() {
+                out["candidate_id"] = view["candidate"]["id"].clone();
+            }
+            out
+        }
+        [(view, None)] => {
+            let mut out = sanitize_run_json(job);
+            out["status"] = view["status"].clone();
+            if view["status"] != "succeeded" {
+                let reason = view["status_reason"].as_str().unwrap_or("");
+                out["status_reason"] = json!(friendly_stop_reason(reason));
+                out["stopped_early"] = json!(true);
+            }
+            if let Some(build) = verdict_cli::build_json(view) {
+                out["build"] = build;
+            }
+            out["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
+            out
+        }
+        _ => {
+            let rows = results
+                .iter()
+                .map(|(view, receipt)| (view, receipt.as_ref().map(|r| result(view, r))))
+                .collect();
+            verdict_cli::several_results(job, rows, friendly_stop_reason)
+        }
+    }
+}
+
+/// Prints the result of a run: the full summary of one result, or one line for each candidate.
+fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_logs_hint: bool) {
+    if let [(view, receipt)] = results {
+        let (base, head) = resolve_summary_labels(view, receipt.as_ref().unwrap_or(&Value::Null));
+        print_human_run_summary(
+            receipt.as_ref(),
+            Some(view),
+            &base,
+            &head,
+            share,
+            show_logs_hint,
+        );
         return;
+    }
+    let run_id = job["id"].as_str();
+    // Each problem of the benchmark once, although each candidate has its own list.
+    let mut checks: Vec<Value> = Vec::new();
+    for check in results
+        .iter()
+        .filter_map(|(_, receipt)| receipt.as_ref()?["checks"].as_array())
+        .flatten()
+    {
+        match checks.iter_mut().find(|c| c["id"] == check["id"]) {
+            Some(seen) if is_advice(seen) && !is_advice(check) => *seen = check.clone(),
+            Some(_) => {}
+            None => checks.push(check.clone()),
+        }
+    }
+    let weak = weak_benchmark_lines(&json!({"checks": checks}));
+    for line in &weak {
+        safe_println(line);
+    }
+    if !weak.is_empty() {
+        safe_println("");
+    }
+
+    let mut sorted: Vec<&RunResult> = results.iter().collect();
+    let delta = |(_, receipt): &RunResult| {
+        receipt
+            .as_ref()
+            .and_then(|r| r["verdict"]["delta_pct"].as_f64())
+            .unwrap_or(f64::INFINITY)
     };
-    let fetched_job = if known_job.is_none() {
-        api.get_json::<Value>(&format!("/v1/jobs/{run_id}")).ok()
-    } else {
-        None
-    };
-    let job_ref = known_job.or(fetched_job.as_ref());
-    let (base_lbl, head_lbl) = resolve_summary_labels(job_ref, &receipt);
-    let report_url = job_ref
-        .and_then(|j| j["receipt_slug"].as_str())
-        .or_else(|| receipt["slug"].as_str())
-        .map(|slug| format!("https://verdict.build/r/{slug}"));
-    print_human_run_summary(
-        Some(&receipt),
-        job_ref,
-        &base_lbl,
-        &head_lbl,
-        report_url.as_deref(),
-        None,
-        true,
-        show_logs_hint,
-    );
+    sorted.sort_by(|a, b| delta(a).total_cmp(&delta(b)));
+    let name = |view| truncate_display_label(verdict_cli::candidate_name(view), 40);
+    let col_w = results
+        .iter()
+        .map(|(view, _)| name(view).chars().count())
+        .fold(11, usize::max)
+        + 3;
+    let (base, _) = resolve_summary_labels(&results[0].0, &Value::Null);
+    safe_println(&format!("{:<col_w$}{base}", "Baseline"));
+    let mut tip = None;
+    let mut partial = None;
+    for (view, receipt) in sorted {
+        let line = if let Some(r) = receipt {
+            let v = &r["verdict"];
+            let num = |key: &str| v[key].as_f64().unwrap_or(0.0);
+            let label = v["verdict_label"].as_str().unwrap_or("Done");
+            let rounds = v["completed_rounds"].as_u64().unwrap_or(0);
+            let (low, high) = (num("ci99_low_pct"), num("ci99_high_pct"));
+            if weak.is_empty() {
+                tip = tip.or_else(|| confidence_tip(label, low, high, rounds));
+            }
+            if let Some(reason) = v["partial_reason"].as_str() {
+                partial = Some((rounds, v["total_rounds"].as_u64().unwrap_or(0), reason));
+            }
+            let summary = fmt_result_summary(
+                label,
+                num("speedup_ratio"),
+                num("delta_pct"),
+                low,
+                high,
+                rounds,
+            );
+            let times = format!(
+                "{} → {}",
+                fmt_duration_ms(num("base_median_ms")),
+                fmt_duration_ms(num("head_median_ms"))
+            );
+            let url = match r["slug"].as_str() {
+                Some(slug) => format!("  https://verdict.build/r/{slug}"),
+                None => String::new(),
+            };
+            format!("{times}  {summary}{url}")
+        } else {
+            let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
+            let logs = match (run_id, view["candidate"]["position"].as_u64()) {
+                (Some(id), Some(n)) if view["log_retention_sec"].as_i64() != Some(0) => {
+                    format!(" · `verdict logs {id} --side \"candidate {n}\"`")
+                }
+                _ => String::new(),
+            };
+            format!("Failed ({reason}){logs}")
+        };
+        safe_println(&format!("{:<col_w$}{line}", name(view)));
+    }
+    safe_println("");
+    if let Some((done, total, reason)) = partial {
+        safe_println(&format!(
+            "{:<col_w$}{}% ({done}/{total} rounds · {})",
+            "Progress",
+            (done * 100).checked_div(total).unwrap_or(0),
+            friendly_stop_reason(reason)
+        ));
+    }
+    let cost = job["charged_microusd"].as_i64().unwrap_or(0);
+    safe_println(&format!("{:<col_w$}{}", "Cost", fmt_usd(cost)));
+    if let Some(id) = run_id {
+        safe_println(&format!("{:<col_w$}{}", "Comparison", comparison_url(id)));
+    }
+    if let Some(url) = share.and_then(|link| link["share_url"].as_str()) {
+        safe_println(&format!("{:<col_w$}{url} (public)", "Public share"));
+    }
+    if let Some(id) = run_id {
+        safe_println(&format!(
+            "{:<col_w$}run `verdict results {id} --json`",
+            "Raw results"
+        ));
+        if show_logs_hint && job["log_retention_sec"].as_i64() != Some(0) {
+            safe_println(&format!("{:<col_w$}run `verdict logs {id}`", "Logs"));
+        }
+    }
+    if let Some(tip) = tip {
+        safe_println(&format!("\n* {tip}"));
+    }
+}
+
+/// The error of `verdict bench` for a run without a result.
+fn run_failure(run: &Value) -> String {
+    let raw_reason = run["status_reason"].as_str().unwrap_or("failed");
+    let run_id = run["id"].as_str().unwrap_or("");
+    let is_infra = raw_reason == "worker_lost"
+        || raw_reason.starts_with("create tmpfs workspace")
+        || raw_reason.starts_with("infra_error")
+        || (raw_reason.contains("git fetch") && raw_reason.contains("from bundle failed"));
+    if is_infra {
+        return "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
+            .into();
+    }
+    let friendly = friendly_stop_reason(raw_reason);
+    if matches!(
+        raw_reason,
+        "spend_cap_reached" | "out_of_credits" | "user_cancelled" | "cancelled" | "free_timeout"
+    ) {
+        return format!("Run stopped early: {friendly}");
+    }
+    if !run_id.is_empty() && run["log_retention_sec"].as_i64() != Some(0) {
+        return format!("Run failed: {friendly}\nRun `verdict logs {run_id}` to see the output.");
+    }
+    format!("Run failed: {friendly}")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6710,7 +6388,7 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (4, "stopped_early")
     } else if e.starts_with("Not signed in") || e.starts_with("Invalid API token") {
         (1, "auth_error")
-    } else if e.starts_with("Run failed:") || e.starts_with("One or more candidate runs failed") {
+    } else if e.starts_with("Run failed:") || e.starts_with("One or more candidates failed") {
         (1, "run_failed")
     } else {
         (1, "error")
@@ -6758,7 +6436,7 @@ mod weak_benchmark_tests {
     #[test]
     fn wrong_log_filters_are_usage_errors() {
         let phase = verdict_cli::validate_log_phase("bogus").unwrap_err();
-        let side = verdict_cli::validate_log_side("bogus").unwrap_err();
+        let side = verdict_cli::log_side("bogus").unwrap_err();
         assert_eq!(classify_cli_error(&phase), (2, "usage"));
         assert_eq!(classify_cli_error(&side), (2, "usage"));
         assert_eq!(classify_cli_error("Invalid run ID."), (1, "error"));
