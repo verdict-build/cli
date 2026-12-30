@@ -74,7 +74,7 @@ Read the [principles](references/principles.md) when you create a benchmark or w
    - **Weak** means that they do not measure what users care about, or that you need a new benchmark.
    - **None** means that there is no benchmark.
 5. Choose one `bench` command. The most important operation must take most of its time.
-6. Find out how small a change the benchmark can detect. Compare the baseline with itself, with `verdict bench <base> <base> --rounds 10`. If the benchmark is not committed yet, use `verdict bench . . --rounds 10`. Both versions are the same, so the width of the interval shows the noise.
+6. Find out how small a change the benchmark can detect. Compare the baseline with itself, with `verdict bench <baseline> <baseline> --rounds 10`. If the benchmark is not committed yet, use `verdict bench . . --rounds 10`. Both versions are the same, so the width of the interval shows the noise.
 
 ## Fix or create benchmarks
 
@@ -82,13 +82,13 @@ Read the [principles](references/principles.md) when you create a benchmark or w
 2. Write the cases with the benchmark tool and the code style that the project already has. Follow the language guide.
 3. Keep small input files in Git. Create large ones in `build`, with a fixed seed.
 4. Check the criteria again.
-5. Write the config. Then run `verdict bench <base> . --local --rounds 1`. It must work for both versions.
+5. Write the config. Then run `verdict bench <baseline> . --local --rounds 1`. It must work for both versions.
 6. Document the command, and what each case measures.
 
 ## Write the Verdict config
 
 ```sh
-verdict init --base <default branch> --build "<build command>" --bench "<bench command>" --cores 1
+verdict init --build "<build command>" --bench "<bench command>" --cores 1
 verdict config set rounds 10
 ```
 

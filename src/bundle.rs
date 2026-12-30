@@ -858,8 +858,7 @@ pub fn create_clean_bundle_targets(
     )
 }
 
-/// Package `(base_target, head_target)` plus the mounts of each side. A `--mount` is in both
-/// lists. The settings file of `--vary` is different for each side.
+/// Package `(base_target, head_target)` plus the mounts of each side.
 pub fn create_clean_bundle_targets_with_mounts(
     repo_root: &Path,
     base_target: &DiffTarget,
@@ -1188,7 +1187,7 @@ mod tests {
             fs::write(&source, value).unwrap();
             super::MountSpec {
                 source,
-                dest_subdir: ".verdict-vary".into(),
+                dest_subdir: ".verdict-side".into(),
             }
         };
         let (one, two) = (mount("one"), mount("two"));
@@ -1211,7 +1210,7 @@ mod tests {
         .unwrap();
         for (line, value) in heads.lines().zip(["one", "two"]) {
             let commit = line.split(' ').next().unwrap();
-            let file = git_out(&root, &["show", &format!("{commit}:.verdict-vary")], &[]).unwrap();
+            let file = git_out(&root, &["show", &format!("{commit}:.verdict-side")], &[]).unwrap();
             assert_eq!(file, value);
         }
         assert_eq!(heads.lines().count(), 2);
