@@ -46,3 +46,45 @@ macro_rules! errln {
 macro_rules! errp {
     ($($text:tt)*) => { $crate::output::stderr(format_args!($($text)*), "") };
 }
+
+/// Strip ANSI CSI/OSC escape sequences and raw C0 control chars (preserving `\n`, `\r`, `\t`)
+/// so hostile benchmark output cannot manipulate the user's terminal via `verdict logs`.
+pub fn strip_terminal_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for ch in chars.by_ref() {
+                        if ('@'..='~').contains(&ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\x07' {
+                            break;
+                        }
+                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
+            continue;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

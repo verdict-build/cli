@@ -572,6 +572,8 @@ fn mcp_words(msg: &str) -> String {
             .unwrap_or(flag.len());
         out.push_str(&match &flag[..end] {
             "mount" => "mounts".to_string(),
+            "artifact" => "artifacts".to_string(),
+            "output" => "output_dir".to_string(),
             name => name.replace('-', "_"),
         });
         rest = &flag[end..];
@@ -1040,6 +1042,11 @@ fn tool_definitions() -> Vec<Tool> {
                         "items": {"type": "string"},
                         "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`."
                     },
+                    "artifacts": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Files or folders that the build or the benchmark writes and that the run keeps, for example `work/results`. Get them with `verdict_artifacts`. Default: from `verdict.toml`."
+                    },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
@@ -1102,6 +1109,21 @@ fn tool_definitions() -> Vec<Tool> {
             "Check how far a run is, and what it costs so far. Call this every 10 to 15 seconds until `status` is `succeeded`, `partial`, `failed` or `cancelled`. `partial` means that some candidates failed and the others have a result.",
             READ_ONLY,
             run_id("Run ID, for example `run_9f0d39a5c5`."),
+        ),
+        tool_def(
+            "verdict_artifacts",
+            "Get Files of a Run",
+            "Get the files that a run kept, for example the CSV files or the profiles of the benchmark. The run keeps the paths in `artifacts` of `verdict_bench` or `verdict.toml`. Without `output_dir`, you get only the list with the sizes. With `output_dir`, the files of each version go into their own new folder, and `path` gives its place. `error` tells you why files are missing.",
+            [false, false, false, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
+                    "output_dir": {"type": "string", "description": "Absolute path of a folder on this computer for the files. Default: no download."},
+                    "side": {"type": "string", "description": "Return only the files of this version: `baseline` or `candidate`. With several candidates, `candidate 2` is the second one in the command."}
+                },
+                "required": ["run_id"]
+            }),
         ),
         tool_def(
             "verdict_logs",
@@ -1395,6 +1417,19 @@ fn dispatch_tool(
                         ));
                     };
                     cmd.arg("--mount").arg(m);
+                }
+            }
+            if let Some(v) = args.get("artifacts") {
+                let paths: Option<Vec<&str>> = v
+                    .as_array()
+                    .and_then(|items| items.iter().map(Value::as_str).collect());
+                let Some(paths) = paths else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`artifacts` must be an array of paths.".into(),
+                    ));
+                };
+                for path in paths {
+                    cmd.arg(format!("--artifact={path}"));
                 }
             }
             if let Some(v) = args.get("env") {
@@ -1917,6 +1952,23 @@ fn dispatch_tool(
                 .post_json(&format!("/v1/jobs/{id}/cancel"), &json!({}))
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             Ok(sanitize_job_summary(&cancelled))
+        }
+        "verdict_artifacts" => {
+            let id = run_id_arg()?;
+            let tool_error = |e: String| ToolDispatchErr::ToolError(mcp_words(&e));
+            let mut listing = crate::artifacts::list(api, &id).map_err(tool_error)?;
+            if let Some(side) = args.get("side").and_then(Value::as_str) {
+                crate::artifacts::select(&mut listing, side).map_err(tool_error)?;
+            }
+            if let Some(dir) = args.get("output_dir").and_then(Value::as_str) {
+                let dir = std::path::Path::new(dir);
+                // The folder of the server process is not known to the agent.
+                if !dir.is_absolute() {
+                    return Err(tool_error("`output_dir` must be an absolute path.".into()));
+                }
+                crate::artifacts::download(api, &id, &mut listing, dir).map_err(tool_error)?;
+            }
+            Ok(listing)
         }
         "verdict_logs" => {
             let id = run_id_arg()?;

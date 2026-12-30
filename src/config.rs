@@ -180,6 +180,9 @@ pub struct RepoConfig {
     /// The same as `--mount`, for each run. A relative path starts at the root of the repository.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mount: Vec<String>,
+    /// The same as `--artifact`, for each run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
     /// The same as `--max-usd`, for each command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_usd: Option<f64>,
@@ -295,6 +298,7 @@ impl RepoConfig {
             build_cache: default_build_cache(),
             exclude: default_exclude_patterns(),
             mount: Vec::new(),
+            artifacts: Vec::new(),
             max_usd: None,
             baseline: None,
             candidates: Candidates::default(),
@@ -422,6 +426,7 @@ impl RepoConfig {
             "build_cache" => Ok(self.build_cache.to_string()),
             "exclude" => Ok(self.exclude.join(",")),
             "mount" => Ok(self.mount.join(",")),
+            "artifacts" => Ok(self.artifacts.join(",")),
             "max_usd" => Ok(self.max_usd.map_or("none".into(), |v| v.to_string())),
             "baseline" => Ok(self
                 .baseline
@@ -429,7 +434,7 @@ impl RepoConfig {
                 .map_or("none".into(), |b| b.name.clone())),
             "candidates" => Ok(self.candidates.names()),
             _ => Err(format!(
-                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
+                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
             )),
         }
     }
@@ -510,6 +515,12 @@ impl RepoConfig {
                         .into(),
                 );
             }
+            "artifacts" => {
+                return Err(
+                    "`artifacts` is a list. Edit it in `verdict.toml`, or run `verdict config unset artifacts` to remove it."
+                        .into(),
+                );
+            }
             "exclude" => {
                 return Err(
                     "`exclude` is a list. Edit it in `verdict.toml`, or run `verdict config unset exclude` to restore the default."
@@ -518,7 +529,7 @@ impl RepoConfig {
             }
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
                 ));
             }
         }
@@ -537,12 +548,13 @@ impl RepoConfig {
             "build_cache" => self.build_cache = default_build_cache(),
             "exclude" => self.exclude = default_exclude_patterns(),
             "mount" => self.mount = Vec::new(),
+            "artifacts" => self.artifacts = Vec::new(),
             "max_usd" => self.max_usd = None,
             "baseline" => self.baseline = None,
             "candidates" => self.candidates = Candidates::default(),
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, max_usd, baseline, candidates."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
                 ));
             }
         }
