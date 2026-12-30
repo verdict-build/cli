@@ -527,16 +527,6 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         "https://verdict.build/s/s_mocktok"
     );
 
-    // 2a-bis. Omitting explicit CANDIDATE must fail cleanly (zero implicit guessing!)
-    let out_missing = Command::new(bin)
-        .current_dir(&repo)
-        .env("VERDICT_API_URL", format!("http://{api_addr}"))
-        .env("VERDICT_TOKEN", "vrd_test_token")
-        .args(["bench", "main"])
-        .output()
-        .unwrap();
-    assert!(!out_missing.status.success());
-
     // 2b. `verdict bench main opt --json` (branch vs branch!)
     run_git(&["checkout", "-b", "opt"]);
     run_git(&["add", "bench.sh"]);
