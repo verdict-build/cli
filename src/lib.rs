@@ -10,6 +10,7 @@ pub mod mcp;
 pub mod mcp_install;
 pub mod output;
 pub mod skills;
+pub mod suite;
 pub mod update;
 
 use serde_json::{Value, json};
@@ -242,6 +243,33 @@ pub fn is_final(job: &Value) -> bool {
         job["status"].as_str(),
         Some("succeeded" | "failed" | "cancelled")
     )
+}
+
+/// The progress of an active run for JSON output, with the cost in USD.
+pub fn progress_json(job: &Value) -> Option<Value> {
+    let mut progress = job["progress"].as_object()?.clone();
+    if let Some(estimate) = progress.remove("estimate").filter(Value::is_object) {
+        progress.insert(
+            "estimate".into(),
+            json!({
+                "seconds_left": estimate["seconds_left"],
+                "total_cost_usd": estimate["total_microusd"].as_f64().unwrap_or(0.0) / 1_000_000.0,
+            }),
+        );
+    }
+    Some(Value::Object(progress))
+}
+
+/// How long an active run still takes: "about 2 h 10 min left". `None` before the first round ends.
+pub fn time_left(job: &Value) -> Option<String> {
+    let seconds = job["progress"]["estimate"]["seconds_left"].as_u64()?;
+    let minutes = seconds.div_ceil(60);
+    Some(match (minutes / 60, minutes % 60) {
+        (0, 0 | 1) => "less than a minute left".into(),
+        (0, m) => format!("about {m} min left"),
+        (h, 0) => format!("about {h} h left"),
+        (h, m) => format!("about {h} h {m} min left"),
+    })
 }
 
 /// What the result of a run says about its benchmark, and not about the measured code.

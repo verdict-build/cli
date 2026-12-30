@@ -55,6 +55,18 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
 - `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
+### Suites with long rounds
+
+A round can take many minutes, for example when a suite compares several products. The rule of 1 to 5 seconds is for one operation, and not for such a suite.
+
+- Estimate first. Run `verdict bench --rounds 1` and read `cost_usd` and the time. Each round measures every version one time, so 10 rounds cost about 10 times the measured part of that run. The build costs credits one time. Tell the user the expected time and cost before you start the full run.
+- After the first round, `verdict status <run_id> --json` has `progress.estimate` with `seconds_left` and `total_cost_usd`.
+- Do not repeat a case inside a round only to make it longer. More rounds give a better range than a longer round.
+- Split a suite when its parts answer different questions, or when a short part must not wait for a long one. Compare versions only inside one run, so put all versions in each part.
+- Read the result of each case. The slowest cases decide the total time. If `next_step.reason` gives the numbers of faster and slower cases, report these first.
+- `verdict results <run_id> --csv > results.csv` writes all cases and metrics, with columns for each candidate.
+- `verdict wait <run_id> --timeout 90m` ends with exit code 5 when the run is still active. Use it when your shell stops long commands, then start it again.
+
 ## Wait for the result
 
 If your shell stops `verdict bench` before it ends, the run can be cancelled. When your shell has a time limit, detach:

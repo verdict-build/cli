@@ -249,6 +249,9 @@ enum Cmd {
         /// Show every benchmark case in the output. Without this option, a long list shows only the most important cases.
         #[arg(long)]
         cases: bool,
+        /// Print a table of all cases and metrics as CSV, with columns for each candidate. Times are in nanoseconds.
+        #[arg(long, conflicts_with_all = ["all_symbols", "full_commands", "cases"])]
+        csv: bool,
     },
     /// Check how far a run is, and what it costs so far.
     Status {
@@ -3268,11 +3271,12 @@ fn run(cli: Cli) -> Result<(), String> {
                                 let hint = key_guard
                                     .is_active()
                                     .then(|| follow_active.load(Ordering::Relaxed));
+                                let shown = with_time_left(msg, cur);
                                 let tl = render_live_progress_line(
                                     tick,
                                     pct,
                                     phase,
-                                    msg,
+                                    &shown,
                                     el,
                                     hint,
                                     true,
@@ -3370,7 +3374,11 @@ fn run(cli: Cli) -> Result<(), String> {
             all_symbols,
             full_commands,
             cases,
+            csv,
         } => {
+            if *csv && cli.json {
+                return Err("`--csv` does not work with `--json`. Use `--cases --json` to get all cases as JSON.".into());
+            }
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
@@ -3407,6 +3415,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         _ => format!("Run {run_id} has no result yet (status: {st})."),
                     },
                 });
+            }
+            if *csv {
+                print_csv(&results)?;
+                return run_outcome(&job, &results, || Ok(()));
             }
             if cli.json {
                 let out = run_json(&job, &results, *all_symbols, *full_commands, *cases);
@@ -3569,8 +3581,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 if let Some(pos) = job["queue_position"].as_u64() {
                     out["queue_position"] = json!(pos);
                 }
-                if !job["progress"].is_null() {
-                    out["progress"] = job["progress"].clone();
+                if let Some(progress) = verdict_cli::progress_json(&job) {
+                    out["progress"] = progress;
                 }
                 if let Some(cpu) = job["worker_cpu_model"].as_str() {
                     out["cpu"] = Value::String(cpu.to_string());
@@ -3601,6 +3613,11 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
                 outln!("Phase:  {pct}% · {msg}");
+            }
+            if let Some(left) = verdict_cli::time_left(&job) {
+                let total = &job["progress"]["estimate"]["total_microusd"];
+                let total = fmt_usd(total.as_i64().unwrap_or(0));
+                outln!("Left:   {left} · expected cost of the run: {total}");
             }
             outln!("Cores:  {cores}");
             outln!("Cost:   {cost}");
@@ -3643,10 +3660,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         .get_json_with_retry(&format!("/v1/jobs/{rid}"), 10)
                         .map_err(|e| verdict_cli::run_error(rid, e))?;
                     let st = job["status"].as_str().unwrap_or("unknown").to_string();
-                    let phase_msg = job["progress"]["message"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                    let phase_msg = job["progress"]["message"].as_str().unwrap_or("");
                     let state_key = format!("{st}:{phase_msg}");
                     if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
@@ -3654,7 +3668,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             errln!("▸ {rid}  {st} ({el})");
                         } else {
                             let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
-                            errln!("▸ {rid}  {pct}% · {phase_msg} ({el})");
+                            let left = verdict_cli::time_left(&job)
+                                .map_or(String::new(), |left| format!(" · {left}"));
+                            errln!("▸ {rid}  {pct}% · {phase_msg}{left} ({el})");
                         }
                         last_state[i] = state_key;
                     }
@@ -4694,7 +4710,7 @@ fn build_enriched_result_json(
             }
         }
         add_profile_missing_check(&mut clean, raw_receipt, &job["profile_level"]);
-        verdict_cli::details::set_next_step(&mut clean);
+        verdict_cli::details::set_next_step(&mut clean, raw_receipt);
     }
     clean
 }
@@ -4824,7 +4840,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         verdict_cli::details::add_cases(&mut out, rows, total, false);
     }
     verdict_cli::details::show_one_version(&mut out, r);
-    verdict_cli::details::set_next_step(&mut out);
+    verdict_cli::details::set_next_step(&mut out, r);
     out
 }
 
@@ -4991,14 +5007,25 @@ fn run_result(job: &Value) -> String {
     let Some(delta) = r["delta_pct"].as_f64() else {
         return job["status"].as_str().unwrap_or("-").to_string();
     };
+    // The question mark says that the benchmark has a problem, so the change can be wrong.
+    let doubt = if r["problems"].as_u64().unwrap_or(0) > 0 {
+        " ?"
+    } else {
+        ""
+    };
+    let counts = &r["case_counts"];
+    if verdict_cli::suite::is_mixed(counts) {
+        return format!(
+            "{} faster, {} slower{doubt}",
+            counts["faster"], counts["slower"]
+        );
+    }
     // Only a clear change has a number.
     let short = r["completed_rounds"].as_u64().is_some_and(|n| n < 8);
     if short || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
         return "no clear difference".into();
     }
-    // The question mark says that the benchmark has a problem, so the change can be wrong.
-    let doubt = r["problems"].as_u64().unwrap_or(0) > 0;
-    format!("{}{}", fmt_delta_word(delta), if doubt { " ?" } else { "" })
+    format!("{}{doubt}", fmt_delta_word(delta))
 }
 
 fn fmt_result_summary(
@@ -5808,9 +5835,15 @@ fn print_human_run_summary(
             if one {
                 one_version_summary(v)
             } else {
-                fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
+                let total = fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r);
+                verdict_cli::suite::result_text(&r["case_counts"], &total)
             }
         );
+        if !verdict_cli::suite::is_mixed(&r["case_counts"])
+            && let Some(cases) = verdict_cli::suite::counts_text(&r["case_counts"])
+        {
+            outln!("{:<col_w$}{cases}", "Cases");
+        }
         if let Some(reason) = partial_reason {
             let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
             let tot_r = v["total_rounds"].as_u64().unwrap_or(0);
@@ -6253,6 +6286,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
                 high,
                 rounds,
             );
+            let summary = verdict_cli::suite::result_text(&r["case_counts"], &summary);
             let times = format!(
                 "{} → {}",
                 fmt_duration_ms(num("base_median_ms")),
@@ -6373,6 +6407,40 @@ fn render_live_progress_line(
         let kept: String = msg_chars[..budget.saturating_sub(1)].iter().collect();
         format!("{prefix} · {kept}…{suffix}")
     }
+}
+
+/// A progress message with the time that is left, for the live line.
+fn with_time_left(msg: &str, job: &Value) -> String {
+    match verdict_cli::time_left(job) {
+        Some(left) if msg.is_empty() => left,
+        // The live line drops the last command after ` · ` in the log view, so the time comes first.
+        Some(left) => format!("{left}, {msg}"),
+        None => msg.to_string(),
+    }
+}
+
+/// `verdict results --csv`: the table on stdout, and a note on stderr if it is not complete.
+fn print_csv(results: &[RunResult]) -> Result<(), String> {
+    let versions: Vec<(&str, &Value)> = results
+        .iter()
+        .filter_map(|(view, receipt)| Some((verdict_cli::candidate_name(view), receipt.as_ref()?)))
+        .collect();
+    let rows = |r: &Value| r["cases"].as_array().map_or(0, Vec::len) as u64;
+    if versions.iter().all(|(_, r)| rows(r) == 0) {
+        return Err("This run has no cases. A benchmark can print `{\"verdict_case\": \"name\", \"ns\": 512.5}` on one line for each case.".into());
+    }
+    let (base, _) = resolve_summary_labels(&results[0].0, &Value::Null);
+    outln!("{}", verdict_cli::suite::csv(&base, &versions));
+    for (name, r) in &versions {
+        let total = r["cases_total"].as_u64().unwrap_or(0);
+        if total > rows(r) {
+            errln!(
+                "The table has {} of the {total} cases of `{name}`: the report does not keep more. The log has all of them.",
+                rows(r)
+            );
+        }
+    }
+    Ok(())
 }
 
 fn render_progress_bar(pct: usize, width: usize) -> String {
