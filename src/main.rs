@@ -1088,7 +1088,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 build: build.clone().unwrap_or(def_build),
                 bench: bench.clone().unwrap_or(def_bench),
                 cores: *cores,
-                rounds: 1,
+                rounds: verdict_cli::config::DEFAULT_ROUNDS,
                 timeout: None,
                 log_retention: None,
                 build_cache: true,

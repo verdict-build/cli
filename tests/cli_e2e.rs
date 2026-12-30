@@ -1034,6 +1034,8 @@ fn vary_compares_settings_of_one_version() {
     fs::write(tmp.join("data/input.json"), "{}").unwrap();
     let config = repo.join(".verdict/verdict.toml");
     let saved = fs::read_to_string(&config).unwrap();
+    // `verdict init` writes enough rounds for a 99% range.
+    assert!(saved.contains("rounds = 10\n"), "{saved}");
     fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
     let (api, _, posts) = spawn_mock_api();
 
