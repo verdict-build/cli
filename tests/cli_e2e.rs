@@ -332,7 +332,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "slug": "run_cases", "base_ref": "a", "head_ref": "b", "bench_cmd": "./kv.test", "hardware": {},
                 "verdict": {"verdict_label": "Inconclusive", "completed_rounds": 10, "total_rounds": 10,
                     "ci99_low_pct": -1.0, "ci99_high_pct": 0.7, "delta_pct": 0.1, "speedup_ratio": 1.0},
-                "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}]
+                "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}],
+                "cases": [
+                    {"name": "BenchmarkRead", "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": -50.0, "ci99_low_pct": -50.0, "ci99_high_pct": -50.0, "p_value": 0.001, "verdict_label": "Faster"},
+                    {"name": "BenchmarkWrite", "base_ns": 50.0, "head_ns": 50.0, "rounds": 10, "delta_pct": 0.0, "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "p_value": 1.0, "verdict_label": "Inconclusive"}
+                ],
+                "cases_total": 2
             }),
         ),
         ("GET", "/v1/jobs/run_one") => (
@@ -443,15 +448,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     // 1. `verdict init` creates `.verdict/verdict.toml` (vanilla default), and `verdict config` works from subdirs!
     let st = Command::new(bin)
         .current_dir(&repo)
-        .args([
-            "init",
-            "--base",
-            "main",
-            "--build",
-            "true",
-            "--bench",
-            "sh bench.sh",
-        ])
+        .args(["init", "--build", "true", "--bench", "sh bench.sh"])
         .status()
         .unwrap();
     assert!(st.success());
@@ -928,15 +925,7 @@ fn init_bench_repo(repo: &Path) {
     run_git(&["checkout", "main"]);
     let st = Command::new(env!("CARGO_BIN_EXE_verdict"))
         .current_dir(repo)
-        .args([
-            "init",
-            "--base",
-            "main",
-            "--build",
-            "true",
-            "--bench",
-            "sh bench.sh",
-        ])
+        .args(["init", "--build", "true", "--bench", "sh bench.sh"])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -1044,14 +1033,9 @@ fn repo_config_defaults_mounts_and_image() {
     let saved = fs::read_to_string(&config).unwrap();
     // `verdict init` writes enough rounds for a 99% range.
     assert!(saved.contains("rounds = 10\n"), "{saved}");
-    fs::write(
-        &config, // Older versions wrote `base`. The file must still load, and the command names the baseline.
-        format!("base = \"gone\"\n{saved}mount = [\"../data:testdata\"]\n"),
-    )
-    .unwrap();
+    fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
     let (api, _, posts) = spawn_mock_api();
 
-    assert!(!saved.contains("base ="), "{saved}");
     let args = ["bench", "main", "opt"];
     let out = run_verdict(api, TOKEN_PRO, &repo, &args);
     assert!(out.status.success(), "{}", stderr_of(&out));
@@ -1080,15 +1064,6 @@ fn repo_config_defaults_mounts_and_image() {
     assert_eq!(jobs[0]["build_cmd"], "true");
     assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
-    let get = run_verdict(api, TOKEN_PRO, &repo, &["config", "get", "base"]);
-    assert!(stderr_of(&get).contains("verdict bench main ."));
-    let set = ["config", "set", "rounds", "12"];
-    assert!(run_verdict(api, TOKEN_PRO, &repo, &set).status.success());
-    let updated = fs::read_to_string(&config).unwrap();
-    assert!(
-        !updated.contains("base =") && updated.contains("rounds = 12"),
-        "{updated}"
-    );
     let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
     let text = stdout_of(&image);
     assert!(
@@ -1731,7 +1706,7 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         ),
         call(
             "verdict_bench",
-            json!({"repo_path": "/", "base": "a", "candidates": ["b"], "mounts": "x:y"}),
+            json!({"repo_path": "/", "baseline": "a", "candidates": ["b"], "mounts": "x:y"}),
         ),
     ];
     let requests: Vec<(u64, &str, Value)> = (1..)

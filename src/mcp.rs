@@ -1255,16 +1255,6 @@ fn dispatch_tool(
             .map_err(ToolDispatchErr::ToolError)
     };
 
-    // Older instructions of agents name the baseline `base`.
-    let mut renamed = args.clone();
-    if name == "verdict_bench"
-        && let Some(map) = renamed.as_object_mut()
-        && !map.contains_key("baseline")
-        && let Some(base) = map.remove("base")
-    {
-        map.insert("baseline".into(), base);
-    }
-    let args = &renamed;
     check_arguments(name, args).map_err(ToolDispatchErr::ToolError)?;
     match name {
         "verdict_bench" => {
@@ -1744,13 +1734,7 @@ fn dispatch_tool(
                         }
                     }
                     if args.get("cases").and_then(Value::as_bool) == Some(true) {
-                        let rows = match crate::details::receipt_cases(&raw) {
-                            Some(rows) => rows,
-                            // An older run has its cases only in the log.
-                            None => {
-                                crate::fetch_cases(api, &id).map_err(ToolDispatchErr::ToolError)?
-                            }
-                        };
+                        let rows = crate::details::receipt_cases(&raw).unwrap_or_default();
                         let total = rows
                             .len()
                             .max(raw["cases_total"].as_u64().unwrap_or(0) as usize);

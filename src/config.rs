@@ -157,15 +157,9 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("Invalid log retention `{raw}`: the maximum is 10 years. Use `never` to keep the log."))
 }
 
-const RETIRED_BASE: &str = "Verdict does not use `base` any more. Name the baseline in the command, for example `verdict bench main .`.";
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
-    /// Older versions wrote the main branch into the file, and no run used it. The key has no effect,
-    /// and the next change of the file removes it.
-    #[serde(default, rename = "base", skip_serializing)]
-    pub retired_base: serde::de::IgnoredAny,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -174,11 +168,7 @@ pub struct RepoConfig {
     pub cores: u32,
     #[serde(default = "default_rounds")]
     pub rounds: u32,
-    #[serde(
-        default,
-        alias = "timeout_sec",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_retention: Option<String>,
@@ -193,28 +183,6 @@ pub struct RepoConfig {
 
 fn default_build_cache() -> bool {
     true
-}
-
-impl RepoConfig {
-    /// The `exclude` patterns that apply to each file of the upload.
-    ///
-    /// Older versions wrote the full list of secret patterns into `exclude`. A file that holds
-    /// that full list did not get it from the user, so those entries are not used: the secret
-    /// patterns now apply only to files that git does not track (see `default_secret_patterns`).
-    pub fn effective_exclude_patterns(&self) -> Vec<String> {
-        let secrets = default_secret_patterns();
-        let has = |pat: &String| self.exclude.iter().any(|e| e.eq_ignore_ascii_case(pat));
-        if secrets.iter().all(has) {
-            let is_secret = |e: &String| secrets.iter().any(|pat| pat.eq_ignore_ascii_case(e));
-            return self
-                .exclude
-                .iter()
-                .filter(|e| !is_secret(e))
-                .cloned()
-                .collect();
-        }
-        self.exclude.clone()
-    }
 }
 
 fn default_cores() -> u32 {
@@ -267,7 +235,6 @@ impl RepoConfig {
         }
         let (def_build, def_bench) = Self::suggest_defaults(repo_root);
         Ok(Self {
-            retired_base: Default::default(),
             build: def_build,
             bench: def_bench,
             cores: default_cores(),
@@ -282,7 +249,6 @@ impl RepoConfig {
 
     pub fn get_key(&self, key: &str) -> Result<String, String> {
         match key {
-            "base" => Err(RETIRED_BASE.into()),
             "build" => Ok(self.build.clone()),
             "bench" => Ok(self.bench.clone()),
             "cores" => Ok(self.cores.to_string()),
@@ -307,7 +273,6 @@ impl RepoConfig {
 
     pub fn set_key(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "base" => return Err(RETIRED_BASE.into()),
             "build" => self.build = value.to_string(),
             "bench" => {
                 if value.trim().is_empty() {
@@ -386,8 +351,6 @@ impl RepoConfig {
     pub fn unset_key(&mut self, repo_root: &Path, key: &str) -> Result<(), String> {
         let (def_build, def_bench) = Self::suggest_defaults(repo_root);
         match key {
-            // The key goes away when the file is saved.
-            "base" => {}
             "build" => self.build = def_build,
             "bench" => self.bench = def_bench,
             "cores" => self.cores = default_cores(),
@@ -587,7 +550,6 @@ impl RepoConfig {
         );
 
         let cfg = Self {
-            retired_base: Default::default(),
             build,
             bench,
             cores,

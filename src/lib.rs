@@ -2,8 +2,6 @@
 
 pub mod api;
 pub mod bundle;
-pub mod case_lines;
-pub mod cases;
 pub mod config;
 pub mod details;
 pub mod local_run;
@@ -44,6 +42,20 @@ pub fn format_command_field(cmd: &str, full_commands: bool) -> (String, Option<(
         &cmd[..cut]
     );
     (preview, Some((total, sha)))
+}
+
+/// The text inside a `=== ... ===` header line of the run log.
+///
+/// Programs also print lines of this form (pytest prints `=== 5 passed ===`). Only a line that
+/// starts with the name of a section of a run is a header; all other lines are program output.
+fn section_header(line: &str) -> Option<&str> {
+    let inner = line.trim().strip_prefix("=== ")?.strip_suffix(" ===")?;
+    let first = inner
+        .split([' ', '('])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "build" | "round" | "profile" | "unpack").then_some(inner)
 }
 
 /// Checks the `--phase` value of `verdict logs`.
@@ -238,7 +250,7 @@ impl LogFilter {
             }
         };
         for line in raw.lines() {
-            let section = cases::section_header(line);
+            let section = section_header(line);
             if let Some(inner) = section {
                 include = !by_section || self.header_matches(inner);
             }
@@ -508,25 +520,6 @@ pub fn fetch_image(api: &api::ApiClient, version: Option<&str>) -> Result<Value,
             false => e,
         }
     })
-}
-
-/// The results of each case, from the full log of the run (`verdict results --cases`).
-pub fn fetch_cases(api: &api::ApiClient, run_id: &str) -> Result<Vec<Value>, String> {
-    let resp = api
-        .get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream"))
-        .map_err(|e| format!("Case results need the run log: {}", run_error(run_id, e)))?;
-    let mut reader = std::io::BufReader::new(resp.into_reader());
-    let mut collector = cases::CaseCollector::default();
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = std::io::BufRead::read_until(&mut reader, b'\n', &mut line)
-            .map_err(|e| format!("Could not read the full log: {e}"))?;
-        if n == 0 {
-            return Ok(collector.finish());
-        }
-        collector.push_line(&String::from_utf8_lossy(&line));
-    }
 }
 
 /// Formats `profiling` for JSON outputs (`verdict bench --json`, `verdict results --json`,
