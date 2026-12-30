@@ -20,9 +20,7 @@ use verdict_cli::bundle::{
 use verdict_cli::config::{
     Credentials, RepoConfig, default_exclude_patterns, resolve_config_path, resolve_repo_root,
 };
-use verdict_cli::local_run::{
-    TempWorkspace, detect_local_cpu_model, local_host_warning, run_local_diff,
-};
+use verdict_cli::local_run::{detect_local_cpu_model, local_host_warning, run_local_diff};
 use verdict_cli::mcp;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{PROFILE_MISSING, is_advice};
@@ -39,7 +37,7 @@ const DEFAULT_API_URL: &str = "https://api.verdict.build";
 #[command(
     name = "verdict",
     version = CLI_VERSION,
-    about = "Compare the speed of two versions of your code on dedicated CPU cores",
+    about = "Measure how fast your code is, or compare versions of it, on dedicated CPU cores",
     after_help = "Docs: https://verdict.build/docs"
 )]
 struct Cli {
@@ -50,19 +48,31 @@ struct Cli {
     #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
     worker_upload_url: Option<String>,
     /// Use the repository in this folder instead of the current one.
-    #[arg(short = 'C', long = "repo-path", value_name = "DIR", global = true)]
+    #[arg(
+        short = 'C',
+        long = "repo-path",
+        value_name = "DIR",
+        global = true,
+        help_heading = "General options"
+    )]
     repo_path: Option<PathBuf>,
     /// API token to use instead of your saved sign-in.
-    #[arg(long, env = "VERDICT_TOKEN", hide_env_values = true, global = true)]
+    #[arg(
+        long,
+        env = "VERDICT_TOKEN",
+        hide_env_values = true,
+        global = true,
+        help_heading = "General options"
+    )]
     token: Option<String>,
     /// Print the result, or the error, as JSON.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "General options")]
     json: bool,
     /// Do not show progress.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, help_heading = "General options")]
     quiet: bool,
     /// Print plain text without colors. You can also set the `NO_COLOR` variable.
-    #[arg(long, global = true)]
+    #[arg(long, global = true, help_heading = "General options")]
     no_color: bool,
 
     #[command(subcommand)]
@@ -74,92 +84,110 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes\n  verdict bench . --vary JSON_LIBRARY=simdjson,yyjson    One version with two settings"
+        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, as two runs\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
-        /// The version to compare with, or the only version to measure: a branch, tag or commit, `.` for your current files, or the path of a worktree.
-        #[arg(value_name = "BASE")]
+        /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree.
+        #[arg(value_name = "BASELINE")]
         base: String,
-        /// The version to test, written in the same way. You can list more than one. Without it, the run measures only BASE.
+        /// The version to test, written in the same way. You can list more than one: each one is a separate run against the baseline, with its own cost. Without a candidate, Verdict measures only the baseline.
         #[arg(value_name = "CANDIDATE")]
         candidates: Vec<String>,
         /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
-        #[arg(long)]
+        #[arg(help_heading = "Build and benchmark", long)]
         build: Option<String>,
         /// Read the build command from this file.
-        #[arg(long, value_name = "PATH", conflicts_with = "build")]
+        #[arg(
+            help_heading = "Build and benchmark",
+            long,
+            value_name = "PATH",
+            conflicts_with = "build"
+        )]
         build_file: Option<PathBuf>,
         /// Command to time. It must do the same amount of work every time. Default: `bench` in `verdict.toml`.
-        #[arg(long)]
+        #[arg(help_heading = "Build and benchmark", long)]
         bench: Option<String>,
         /// Read the benchmark command from this file.
-        #[arg(long, value_name = "PATH", conflicts_with = "bench")]
+        #[arg(
+            help_heading = "Build and benchmark",
+            long,
+            value_name = "PATH",
+            conflicts_with = "bench"
+        )]
         bench_file: Option<PathBuf>,
-        /// Copy a local file or folder into both versions, for example `../data:testdata`. You can use this option more than once.
-        #[arg(long = "mount", value_name = "LOCAL_PATH:SUBDIR")]
+        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once.
+        #[arg(
+            help_heading = "Build and benchmark",
+            long = "mount",
+            value_name = "LOCAL_PATH:SUBDIR"
+        )]
         mounts: Vec<String>,
-        /// Set an environment variable for the build and the benchmark. You can use this option more than once. Do not use it for secrets, because the report shows the value.
-        #[arg(long = "env", value_name = "KEY=VALUE")]
+        /// Set an environment variable for the build and the benchmark. All versions get the same value. You can use this option more than once. Do not use it for secrets, because the report shows the value.
+        #[arg(
+            help_heading = "Build and benchmark",
+            long = "env",
+            value_name = "KEY=VALUE"
+        )]
         env: Vec<String>,
-        /// Compare settings of one version. The build and the benchmark get the variable `NAME`. The first value is the baseline, and each other value is a candidate.
-        #[arg(long, value_name = "NAME=VALUE1,VALUE2", conflicts_with = "candidates")]
-        vary: Option<String>,
-        /// Name of the repository in your list of runs. Default: the name of the folder.
-        #[arg(long)]
-        repo: Option<String>,
+        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        #[arg(help_heading = "Measurement", long)]
+        rounds: Option<u32>,
         /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
-        #[arg(long)]
+        #[arg(help_heading = "Measurement", long)]
         cores: Option<u32>,
-        /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
-        #[arg(long, value_parser = verdict_cli::parse_seconds)]
-        timeout: Option<u64>,
         /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
-        #[arg(long)]
+        #[arg(help_heading = "Measurement", long)]
         profile: Option<String>,
+        /// Build everything again, without the build cache.
+        #[arg(help_heading = "Measurement", long)]
+        no_build_cache: bool,
+        /// Stop the run after this time, in seconds or with a unit: `90`, `20m`, `2h`. Default: `timeout` in `verdict.toml`, or no limit.
+        #[arg(help_heading = "Limits", long, value_parser = verdict_cli::parse_seconds)]
+        timeout: Option<u64>,
         /// The most that this command can cost, in US dollars. Several candidates share the limit equally. Default: no limit.
-        #[arg(long)]
+        #[arg(help_heading = "Limits", long)]
         max_usd: Option<f64>,
-        /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
-        #[arg(long, num_args = 0..=1, default_missing_value = "none")]
-        share: Option<String>,
         /// Run on this computer, to check that your commands work. Nothing is uploaded and it costs nothing. Do not use these times to compare speed.
-        #[arg(long, visible_alias = "dry-run")]
+        #[arg(help_heading = "How to run", long, visible_alias = "dry-run")]
         local: bool,
         /// Start the run, print its ID and return immediately.
-        #[arg(long, visible_alias = "no-wait")]
+        #[arg(help_heading = "How to run", long, visible_alias = "no-wait")]
         detach: bool,
-        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
-        #[arg(long)]
-        rounds: Option<u32>,
+        /// Show the output of your build and benchmark while they run.
+        #[arg(help_heading = "How to run", long, short)]
+        follow: bool,
+        /// Name of the repository in your list of runs. Default: the name of the folder.
+        #[arg(help_heading = "Result", long)]
+        repo: Option<String>,
+        /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
+        #[arg(help_heading = "Result", long, num_args = 0..=1, default_missing_value = "none")]
+        share: Option<String>,
+        /// Exit with code 3 if a candidate is slower with 99% confidence. This needs a candidate and at least 8 rounds.
+        #[arg(help_heading = "Result", long)]
+        fail_on_regression: bool,
+        /// Exit with code 3 if this metric of a case is worse with 99% confidence, for example `peak_memory`. This needs a candidate and at least 8 rounds. You can use this option more than once.
+        #[arg(help_heading = "Result", long, value_name = "METRIC")]
+        fail_on_metric: Vec<String>,
         /// How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: `log_retention` in `verdict.toml`, or the default of your plan.
-        #[arg(long)]
+        #[arg(help_heading = "Result", long)]
         log_retention: Option<String>,
         /// Do not save the log. This is the same as `--log-retention 0`.
-        #[arg(long)]
+        #[arg(help_heading = "Result", long)]
         no_logs: bool,
-        /// Build everything again, without the build cache.
-        #[arg(long)]
-        no_build_cache: bool,
-        /// Show the output of your build and benchmark while they run.
-        #[arg(long, short)]
-        follow: bool,
-        /// Exit with code 3 if a candidate is slower with 99% confidence. This needs at least 8 rounds.
-        #[arg(long)]
-        fail_on_regression: bool,
-        /// Exit with code 3 if this metric of a case is worse with 99% confidence, for example `peak_memory`. This needs at least 8 rounds. You can use this option more than once.
-        #[arg(long, value_name = "METRIC")]
-        fail_on_metric: Vec<String>,
         /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
-        #[arg(long)]
+        #[arg(help_heading = "Result", long)]
         all_symbols: bool,
         /// With `--json`, do not shorten long build and benchmark commands.
-        #[arg(long)]
+        #[arg(help_heading = "Result", long)]
         full_commands: bool,
     },
     /// Create `verdict.toml`, which tells Verdict how to run your benchmark.
+    #[command(
+        after_help = "The file also gets `rounds = 10`. To change it later, use `verdict config set rounds 20`, or edit the file.\n\nExamples:\n  verdict init                                              Use the suggested commands\n  verdict init --build \"make\" --bench \"./bench --count 20\"    Use your own commands"
+    )]
     Init {
-        /// The main branch of your repository. Default: the one that Git reports.
-        #[arg(long)]
+        /// Has no effect. Older guides still use it.
+        #[arg(long, hide = true)]
         base: Option<String>,
         /// Command that prepares your code. Default: a suggestion for your project.
         #[arg(long)]
@@ -176,7 +204,7 @@ enum Cmd {
     },
     /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  base           Main branch. `verdict bench` does not read it, because you name the baseline yourself\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into both versions, the same as `--mount`. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
@@ -233,6 +261,9 @@ enum Cmd {
         full_commands: bool,
     },
     /// Read what your build and benchmark printed.
+    #[command(
+        after_help = "Examples:\n  verdict logs run_9f0d39a5c5 --phase build                   The output of the build\n  verdict logs run_9f0d39a5c5 --side candidate --tail 50      The last lines of the candidate\n  verdict logs run_9f0d39a5c5 --follow                        New output until the run finishes"
+    )]
     Logs {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
@@ -245,7 +276,7 @@ enum Cmd {
         /// Show only one phase: `build`, `bench`, `profile` or `unpack`.
         #[arg(long, visible_alias = "step")]
         phase: Option<String>,
-        /// Show only one side: `baseline` or `candidate`.
+        /// Show only one side: `baseline` or `candidate`. A run of one version has no sides.
         #[arg(long)]
         side: Option<String>,
         /// Show only this round.
@@ -271,6 +302,9 @@ enum Cmd {
         no_summary: bool,
     },
     /// Create a public link to a report, or revoke one.
+    #[command(
+        after_help = "Examples:\n  verdict share run_9f0d39a5c5             Create a link that anyone can open\n  verdict share --revoke <TOKEN>           Make a link stop working"
+    )]
     Share {
         /// Run ID, for example `run_9f0d39a5c5`. Leave it out when you use `--revoke`.
         run_id: Option<String>,
@@ -1064,7 +1098,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let repo_root = resolve_repo_root(&cwd);
     match &cli.cmd {
         Cmd::Init {
-            base,
+            base: _,
             build,
             bench,
             cores,
@@ -1080,16 +1114,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     existing_path.display()
                 ));
             }
-            let def_base = RepoConfig::detect_default_base(&repo_root);
-            let chosen_base = base
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from)
-                .unwrap_or(def_base);
             let (def_build, def_bench) = RepoConfig::suggest_defaults(&repo_root);
             let cfg = RepoConfig {
-                base: chosen_base,
+                retired_base: Default::default(),
                 build: build.clone().unwrap_or(def_build),
                 bench: bench.clone().unwrap_or(def_bench),
                 cores: *cores,
@@ -1149,7 +1176,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         );
                         return Ok(());
                     }
-                    println!("{:<15}{}", "base", cfg.base);
                     println!("{:<15}{}", "build", cfg.build);
                     println!("{:<15}{}", "bench", cfg.bench);
                     println!("{:<15}{}", "cores", cfg.cores);
@@ -1601,32 +1627,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 if exists {
                     match RepoConfig::load(&repo_root) {
                         Ok(Some(c)) => {
-                            let base_resolves = Command::new("git")
-                                .args(["rev-parse", "--verify", "--quiet", &c.base])
-                                .current_dir(&repo_root)
-                                .output()
-                                .is_ok_and(|o| o.status.success());
-                            if !base_resolves {
-                                any_failed = true;
-                                (
-                                    false,
-                                    format!(
-                                        "the `base` branch `{}` does not exist ({})",
-                                        c.base,
-                                        cfg_path.display()
-                                    ),
-                                )
-                            } else {
-                                (
-                                    true,
-                                    format!(
-                                        "ok ({}, base={}, cores={})",
-                                        cfg_path.display(),
-                                        c.base,
-                                        c.cores
-                                    ),
-                                )
-                            }
+                            let detail = format!("ok ({}, cores={})", cfg_path.display(), c.cores);
+                            (true, detail)
                         }
                         Ok(None) => (true, "none (run `verdict init` to create it)".into()),
                         Err(e) => {
@@ -2103,7 +2105,6 @@ fn run(cli: Cli) -> Result<(), String> {
             bench_file,
             mounts,
             env,
-            vary,
             repo,
             cores,
             timeout,
@@ -2158,7 +2159,6 @@ fn run(cli: Cli) -> Result<(), String> {
             let existing = RepoConfig::load(&repo_root)?;
             let cfg = match (existing, build_resolved.as_ref(), bench_resolved.as_ref()) {
                 (Some(mut c), b, bn) => {
-                    c.base = base.clone();
                     if let Some(v) = b {
                         c.build = v.clone();
                     }
@@ -2177,7 +2177,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     c
                 }
                 (None, b, Some(bn)) => RepoConfig {
-                    base: base.clone(),
+                    retired_base: Default::default(),
                     build: b.cloned().unwrap_or_default(),
                     bench: bn.clone(),
                     cores: cores.unwrap_or(1),
@@ -2195,7 +2195,6 @@ fn run(cli: Cli) -> Result<(), String> {
                             build.as_deref(),
                             bench.as_deref(),
                         )?;
-                        c.base = base.clone();
                         if let Some(n) = cores {
                             c.cores = *n;
                         }
@@ -2216,7 +2215,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             // Syntax-only input validation (all plan/credit/quota rules are enforced exclusively by the API service)
-            if cfg.base.trim().is_empty() {
+            if base.trim().is_empty() {
                 return Err(
                     "The baseline is empty. Pass a git ref, `.` or the path of a git worktree."
                         .into(),
@@ -2235,18 +2234,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map(|m| parse_config_mount(&repo_root, m))
                 .collect::<Result<_, _>>()?;
             all_mounts.extend(flag_mounts);
-            let vary = match vary {
-                Some(raw) => Some(verdict_cli::parse_vary(raw, env)?),
-                None => None,
-            };
             let mut cfg = cfg;
-            let read_setting = match vary {
-                Some(_) => format!(". ./{}\n", verdict_cli::VARY_FILE),
-                None => String::new(),
-            };
-            cfg.bench = verdict_cli::with_env(env, &format!("{read_setting}{}", cfg.bench))?;
+            cfg.bench = verdict_cli::with_env(env, &cfg.bench)?;
             if !cfg.build.trim().is_empty() {
-                cfg.build = verdict_cli::with_env(env, &format!("{read_setting}{}", cfg.build))?;
+                cfg.build = verdict_cli::with_env(env, &cfg.build)?;
             }
             let cfg = cfg;
             if cfg.rounds == 0 || cfg.rounds > 500 {
@@ -2330,8 +2321,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
 
-            // Without a candidate, the run measures the base on its own.
-            let one_version = candidates.is_empty() && vary.is_none();
+            // Without a candidate, the run measures the baseline on its own.
+            let one_version = candidates.is_empty();
             if one_version && gate.is_some() {
                 return Err(
                     "`--fail-on-regression` and `--fail-on-metric` compare two versions. Add a candidate, for example `verdict bench main .`."
@@ -2342,12 +2333,7 @@ fn run(cli: Cli) -> Result<(), String> {
             // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
             let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
             let mut duplicate_candidates: Vec<String> = Vec::new();
-            // With `--vary`, each value after the first one is a candidate.
-            let named = match &vary {
-                Some((_, values)) => &values[1..],
-                None => candidates.as_slice(),
-            };
-            for raw in named {
+            for raw in candidates {
                 let norm = raw.trim().to_string();
                 if deduped_candidates.contains(&norm) {
                     duplicate_candidates.push(norm);
@@ -2459,7 +2445,6 @@ fn run(cli: Cli) -> Result<(), String> {
             struct Side {
                 label: String,
                 target: DiffTarget,
-                mounts: Vec<MountSpec>,
             }
             impl Side {
                 fn label(&self) -> &str {
@@ -2471,43 +2456,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 Side {
                     label: target.label().to_string(),
                     target,
-                    mounts: all_mounts.clone(),
                 }
             };
-            // The files with the settings of `--vary`. The folder goes away at the end of the run.
-            let settings_dir;
-            let (base_target, candidate_targets): (Side, Vec<Side>) = match &vary {
+            let base_target = version(base);
+            let candidate_targets: Vec<Side> = if one_version {
                 // The upload has the only version two times, and git stores its files one time.
-                None if one_version => (
-                    version(&cfg.base),
-                    vec![Side {
-                        label: String::new(),
-                        ..version(&cfg.base)
-                    }],
-                ),
-                None => (
-                    version(&cfg.base),
-                    deduped_candidates.iter().map(|raw| version(raw)).collect(),
-                ),
-                Some((name, values)) => {
-                    settings_dir = TempWorkspace::create("vary")?;
-                    let mut sides = Vec::with_capacity(values.len());
-                    for (i, value) in values.iter().enumerate() {
-                        let source = settings_dir.root.join(i.to_string());
-                        let line = verdict_cli::with_env(&[format!("{name}={value}")], "")?;
-                        fs::write(&source, line)
-                            .map_err(|e| format!("Could not write a temporary file: {e}"))?;
-                        let mut side = version(&cfg.base);
-                        side.label = format!("{name}={value}");
-                        side.mounts.push(MountSpec {
-                            source,
-                            dest_subdir: verdict_cli::VARY_FILE.into(),
-                        });
-                        sides.push(side);
-                    }
-                    let candidates = sides.split_off(1);
-                    (sides.remove(0), candidates)
-                }
+                vec![Side {
+                    label: String::new(),
+                    ..version(base)
+                }]
+            } else {
+                deduped_candidates.iter().map(|raw| version(raw)).collect()
             };
 
             if interactive {
@@ -2590,7 +2549,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     &base_target.target,
                     &target.target,
                     &effective_excludes,
-                    [&base_target.mounts, &target.mounts],
+                    [&all_mounts, &all_mounts],
                     &tmp_bundle,
                 )
                 .inspect_err(|_| {
@@ -2644,8 +2603,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     };
                     safe_eprintln(&pkg_line);
                     bench_header_lines.push(pkg_line);
-                    if vary.is_none()
-                        && !one_version
+                    if !one_version
                         && !target.target.is_worktree()
                         && !base_target.target.is_worktree()
                         && art.base_commit_sha == art.head_commit_sha

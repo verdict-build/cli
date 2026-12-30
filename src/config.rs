@@ -157,11 +157,15 @@ pub fn parse_log_retention_spec(raw: &str) -> Result<i64, String> {
         .ok_or_else(|| format!("Invalid log retention `{raw}`: the maximum is 10 years. Use `never` to keep the log."))
 }
 
+const RETIRED_BASE: &str = "Verdict does not use `base` any more. Name the baseline in the command, for example `verdict bench main .`.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoConfig {
-    #[serde(default = "default_base")]
-    pub base: String,
+    /// Older versions wrote the main branch into the file, and no run used it. The key has no effect,
+    /// and the next change of the file removes it.
+    #[serde(default, rename = "base", skip_serializing)]
+    pub retired_base: serde::de::IgnoredAny,
     #[serde(default)]
     pub build: String,
     #[serde(default)]
@@ -213,9 +217,6 @@ impl RepoConfig {
     }
 }
 
-fn default_base() -> String {
-    "main".into()
-}
 fn default_cores() -> u32 {
     1
 }
@@ -260,52 +261,13 @@ impl RepoConfig {
         Ok(p)
     }
 
-    /// Detect the repository's default base branch (`origin/HEAD` -> current branch -> `main`/`master`).
-    pub fn detect_default_base(repo_root: &Path) -> String {
-        if let Ok(out) = Command::new("git")
-            .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-            .current_dir(repo_root)
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if let Some(branch) = s.strip_prefix("origin/")
-                && !branch.is_empty()
-            {
-                return branch.to_string();
-            }
-        }
-        for candidate in ["main", "master"] {
-            if Command::new("git")
-                .args(["rev-parse", "--verify", "--quiet", candidate])
-                .current_dir(repo_root)
-                .output()
-                .is_ok_and(|o| o.status.success())
-            {
-                return candidate.to_string();
-            }
-        }
-        if let Ok(out) = Command::new("git")
-            .args(["symbolic-ref", "--short", "HEAD"])
-            .current_dir(repo_root)
-            .output()
-            && out.status.success()
-        {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return s;
-            }
-        }
-        default_base()
-    }
-
     pub fn load_or_default(repo_root: &Path) -> Result<Self, String> {
         if let Some(cfg) = Self::load(repo_root)? {
             return Ok(cfg);
         }
         let (def_build, def_bench) = Self::suggest_defaults(repo_root);
         Ok(Self {
-            base: Self::detect_default_base(repo_root),
+            retired_base: Default::default(),
             build: def_build,
             bench: def_bench,
             cores: default_cores(),
@@ -320,7 +282,7 @@ impl RepoConfig {
 
     pub fn get_key(&self, key: &str) -> Result<String, String> {
         match key {
-            "base" => Ok(self.base.clone()),
+            "base" => Err(RETIRED_BASE.into()),
             "build" => Ok(self.build.clone()),
             "bench" => Ok(self.bench.clone()),
             "cores" => Ok(self.cores.to_string()),
@@ -338,19 +300,14 @@ impl RepoConfig {
             "exclude" => Ok(self.exclude.join(",")),
             "mount" => Ok(self.mount.join(",")),
             _ => Err(format!(
-                "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
             )),
         }
     }
 
     pub fn set_key(&mut self, key: &str, value: &str) -> Result<(), String> {
         match key {
-            "base" => {
-                if value.trim().is_empty() {
-                    return Err("`base` cannot be empty.".into());
-                }
-                self.base = value.trim().to_string();
-            }
+            "base" => return Err(RETIRED_BASE.into()),
             "build" => self.build = value.to_string(),
             "bench" => {
                 if value.trim().is_empty() {
@@ -419,7 +376,7 @@ impl RepoConfig {
             }
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
                 ));
             }
         }
@@ -429,7 +386,8 @@ impl RepoConfig {
     pub fn unset_key(&mut self, repo_root: &Path, key: &str) -> Result<(), String> {
         let (def_build, def_bench) = Self::suggest_defaults(repo_root);
         match key {
-            "base" => self.base = Self::detect_default_base(repo_root),
+            // The key goes away when the file is saved.
+            "base" => {}
             "build" => self.build = def_build,
             "bench" => self.bench = def_bench,
             "cores" => self.cores = default_cores(),
@@ -441,7 +399,7 @@ impl RepoConfig {
             "mount" => self.mount = Vec::new(),
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
                 ));
             }
         }
@@ -565,14 +523,13 @@ impl RepoConfig {
         }
     }
 
-    /// Prompt interactively for `base`, `build`, and `bench` commands on first run,
+    /// Prompt interactively for the `build` and `bench` commands on first run,
     /// preserving any `--build` / `--bench` flags already supplied on the command line.
     pub fn prompt_interactive_with_overrides(
         repo_root: &Path,
         cli_build: Option<&str>,
         cli_bench: Option<&str>,
     ) -> Result<Self, String> {
-        let def_base = Self::detect_default_base(repo_root);
         let (sug_build, sug_bench) = Self::suggest_defaults(repo_root);
         let def_build = cli_build.map(String::from).unwrap_or(sug_build);
         let def_bench = cli_bench.map(String::from).unwrap_or(sug_bench);
@@ -586,13 +543,6 @@ impl RepoConfig {
                 Some(Err(e)) => Err(e.to_string()),
                 None => Err("Setup cancelled.".into()),
             }
-        };
-
-        let base_in = read_prompt(&format!("Baseline branch [{def_base}]: "))?;
-        let base = if base_in.is_empty() {
-            def_base
-        } else {
-            base_in
         };
 
         let build = if let Some(b) = cli_build {
@@ -637,7 +587,7 @@ impl RepoConfig {
         );
 
         let cfg = Self {
-            base,
+            retired_base: Default::default(),
             build,
             bench,
             cores,
@@ -653,7 +603,7 @@ impl RepoConfig {
         Ok(cfg)
     }
 
-    /// Prompt interactively for `base`, `build`, and `bench` commands on first run.
+    /// Prompt interactively for the `build` and `bench` commands on first run.
     pub fn prompt_interactive(repo_root: &Path) -> Result<Self, String> {
         Self::prompt_interactive_with_overrides(repo_root, None, None)
     }

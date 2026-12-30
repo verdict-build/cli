@@ -962,19 +962,18 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Compare two or more versions of the code, or settings of one version (`vary`), and find out which one is faster. With only `base`, it measures that version on its own. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
+            "Compare two or more versions of the code, and find out which one is faster. With only `baseline`, it measures that version on its own. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
                     "repo_path": {"type": "string", "description": "Absolute path of the Git repository."},
-                    "base": {"type": "string", "description": "The version to compare with, or the only version to measure: a branch, tag or commit, `.` for the current files, or the path of a worktree."},
+                    "baseline": {"type": "string", "description": "The version to compare with, or the only version to measure: a branch, tag or commit, `.` for the current files, or the path of a worktree."},
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `base`. Each one is a separate run. Without `candidates` and `vary`, the run measures only `base`: its time, its cases and its profile."
+                        "description": "The versions to test, written in the same way as `baseline`. Each one is a separate run with its own cost. Without `candidates`, the run measures only `baseline`: its time, its cases and its profile."
                     },
-                    "vary": {"type": "string", "description": "Compare settings of one version, as `NAME=VALUE1,VALUE2`. The build and the benchmark get the variable `NAME`. The first value is the baseline, and each other value is a separate run. Use this without `candidates`. Example: `JSON_LIBRARY=simdjson,rapidjson`."},
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
                     "bench": {"type": "string", "description": "Command to time. It must do the same amount of work every time. Default: from `verdict.toml`."},
@@ -982,12 +981,12 @@ fn tool_definitions() -> Vec<Tool> {
                     "mounts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Local files or folders to copy into both versions, as `<path>:<subdir>`. For example, `../data:testdata`."
+                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`."
                     },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
-                        "description": "Environment variables for the build and the benchmark. Example: `{\"COUNT\": \"20\"}`. Do not use this for secrets, because the report shows the values."
+                        "description": "Environment variables for the build and the benchmark. All versions get the same values. Example: `{\"COUNT\": \"20\"}`. Do not use this for secrets, because the report shows the values."
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. Default: the name of the folder."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
@@ -999,14 +998,14 @@ fn tool_definitions() -> Vec<Tool> {
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Stop each run after this many seconds, from 10 to 604800. 0 means no limit."},
-                    "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower with 99% confidence. This needs `wait: true` and at least 8 rounds."},
-                    "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse with 99% confidence, for example `peak_memory`. This needs `wait: true` and at least 8 rounds."},
+                    "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower with 99% confidence. This needs a candidate, `wait: true` and at least 8 rounds."},
+                    "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse with 99% confidence, for example `peak_memory`. This needs a candidate, `wait: true` and at least 8 rounds."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function of the profile. By default, you get the most important ones."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public link that shows this profile. This needs `wait: true` and the same `profile`. For a link that shows only the times, use `verdict_share`."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
                     "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run IDs immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the runs finish. Many clients stop a call after 60 seconds, which can cancel the run."}
                 },
-                "required": ["repo_path", "base"]
+                "required": ["repo_path", "baseline"]
             }),
         ),
         tool_def(
@@ -1256,6 +1255,16 @@ fn dispatch_tool(
             .map_err(ToolDispatchErr::ToolError)
     };
 
+    // Older instructions of agents name the baseline `base`.
+    let mut renamed = args.clone();
+    if name == "verdict_bench"
+        && let Some(map) = renamed.as_object_mut()
+        && !map.contains_key("baseline")
+        && let Some(base) = map.remove("base")
+    {
+        map.insert("baseline".into(), base);
+    }
+    let args = &renamed;
     check_arguments(name, args).map_err(ToolDispatchErr::ToolError)?;
     match name {
         "verdict_bench" => {
@@ -1271,27 +1280,16 @@ fn dispatch_tool(
                 )));
             }
             let base = args
-                .get("base")
+                .get("baseline")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| ToolDispatchErr::ToolError("`base` is required.".into()))?;
-            let vary = match args.get("vary") {
-                None => None,
-                Some(v) => Some(v.as_str().ok_or_else(|| {
-                    ToolDispatchErr::ToolError("`vary` must be a string.".into())
-                })?),
-            };
+                .ok_or_else(|| ToolDispatchErr::ToolError("`baseline` is required.".into()))?;
             let no_candidates = Vec::new();
             let cands_arr = args
                 .get("candidates")
                 .and_then(Value::as_array)
                 .unwrap_or(&no_candidates);
-            if vary.is_some() && !cands_arr.is_empty() {
-                return Err(ToolDispatchErr::ToolError(
-                    "Use `candidates` or `vary`, but not both.".into(),
-                ));
-            }
             let mut cands: Vec<String> = Vec::with_capacity(cands_arr.len());
             for v in cands_arr {
                 let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1306,9 +1304,6 @@ fn dispatch_tool(
             })?;
             let mut cmd = Command::new(exe);
             cmd.current_dir(repo_path).arg("--json").arg("bench");
-            if let Some(vary) = vary {
-                cmd.arg("--vary").arg(vary);
-            }
             if let Some(v) = args.get("build") {
                 let Some(b) = v.as_str() else {
                     return Err(ToolDispatchErr::ToolError(

@@ -1033,8 +1033,8 @@ fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
 }
 
 #[test]
-fn vary_compares_settings_of_one_version() {
-    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-vary-{}", std::process::id()));
+fn repo_config_defaults_mounts_and_image() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-config-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     init_bench_repo(&repo);
@@ -1044,18 +1044,22 @@ fn vary_compares_settings_of_one_version() {
     let saved = fs::read_to_string(&config).unwrap();
     // `verdict init` writes enough rounds for a 99% range.
     assert!(saved.contains("rounds = 10\n"), "{saved}");
-    fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
+    fs::write(
+        &config, // Older versions wrote `base`. The file must still load, and the command names the baseline.
+        format!("base = \"gone\"\n{saved}mount = [\"../data:testdata\"]\n"),
+    )
+    .unwrap();
     let (api, _, posts) = spawn_mock_api();
 
-    let vary = ["bench", "main", "--vary", "LIB=a,b,c"];
-    let out = run_verdict(api, TOKEN_PRO, &repo, &vary);
+    assert!(!saved.contains("base ="), "{saved}");
+    let args = ["bench", "main", "opt"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
     assert!(out.status.success(), "{}", stderr_of(&out));
     let progress = stderr_of(&out);
     assert!(
         progress.contains("../data:testdata (from verdict.toml)"),
         "{progress}"
     );
-    assert!(!progress.contains("are the same commit"), "{progress}");
     let jobs: Vec<Value> = posts
         .lock()
         .unwrap()
@@ -1072,13 +1076,19 @@ fn vary_compares_settings_of_one_version() {
             )
         })
         .collect();
-    assert_eq!(labels, [("LIB=a", "LIB=b"), ("LIB=a", "LIB=c")]);
-    assert_eq!(jobs[0]["build_cmd"], ". ./.verdict-vary\ntrue");
-    assert_eq!(jobs[0]["bench_cmd"], ". ./.verdict-vary\nsh bench.sh");
+    assert_eq!(labels, [("main", "opt")]);
+    assert_eq!(jobs[0]["build_cmd"], "true");
+    assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
-    // Only one of the two ways to name the candidates.
-    let both = ["bench", "main", "opt", "--vary", "LIB=a,b"];
-    assert!(!run_verdict(api, TOKEN_PRO, &repo, &both).status.success());
+    let get = run_verdict(api, TOKEN_PRO, &repo, &["config", "get", "base"]);
+    assert!(stderr_of(&get).contains("verdict bench main ."));
+    let set = ["config", "set", "rounds", "12"];
+    assert!(run_verdict(api, TOKEN_PRO, &repo, &set).status.success());
+    let updated = fs::read_to_string(&config).unwrap();
+    assert!(
+        !updated.contains("base =") && updated.contains("rounds = 12"),
+        "{updated}"
+    );
     let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
     let text = stdout_of(&image);
     assert!(
@@ -1471,7 +1481,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
     );
     let schema = &bench["inputSchema"];
-    assert_eq!(schema["required"], json!(["repo_path", "base"]));
+    assert_eq!(schema["required"], json!(["repo_path", "baseline"]));
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["wait"]["default"], false);
     assert_eq!(schema["properties"]["build_cache"]["default"], true);
@@ -1645,7 +1655,7 @@ fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
             "tools/call",
             json!({"name": "verdict_bench", "arguments": {
                 "repo_path": repo.to_str().unwrap(),
-                "base": "main",
+                "baseline": "main",
                 "candidates": ["opt"]
             }}),
         )],
