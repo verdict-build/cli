@@ -353,6 +353,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             );
             return;
         }
+        ("GET", "/v1/image" | "/v1/image/2026-12-15-0a1b2c3d") => (
+            200,
+            json!({"version": "2026-12-15-0a1b2c3d", "os": "Ubuntu", "first_used_at": 0,
+                "tools": [{"name": "GCC", "version": "13.3.0", "group": "C and C++"}],
+                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}]}),
+        ),
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
@@ -1019,6 +1025,65 @@ fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
 }
 
 #[test]
+fn vary_compares_settings_of_one_version() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-vary-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    fs::create_dir_all(tmp.join("data")).unwrap();
+    fs::write(tmp.join("data/input.json"), "{}").unwrap();
+    let config = repo.join(".verdict/verdict.toml");
+    let saved = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
+    let (api, _, posts) = spawn_mock_api();
+
+    let vary = ["bench", "main", "--vary", "LIB=a,b,c"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &vary);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let progress = stderr_of(&out);
+    assert!(
+        progress.contains("../data:testdata (from verdict.toml)"),
+        "{progress}"
+    );
+    assert!(!progress.contains("are the same commit"), "{progress}");
+    let jobs: Vec<Value> = posts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path == "/v1/jobs")
+        .map(|(_, body)| body.clone())
+        .collect();
+    let labels: Vec<_> = jobs
+        .iter()
+        .map(|j| {
+            (
+                j["base_label"].as_str().unwrap(),
+                j["head_label"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(labels, [("LIB=a", "LIB=b"), ("LIB=a", "LIB=c")]);
+    assert_eq!(jobs[0]["build_cmd"], ". ./.verdict-vary\ntrue");
+    assert_eq!(jobs[0]["bench_cmd"], ". ./.verdict-vary\nsh bench.sh");
+
+    // Only one of the two ways to name the candidates.
+    let both = ["bench", "main", "opt", "--vary", "LIB=a,b"];
+    assert!(!run_verdict(api, TOKEN_PRO, &repo, &both).status.success());
+    let neither = run_verdict(api, TOKEN_PRO, &repo, &["bench", "main"]);
+    assert!(stderr_of(&neither).contains("<CANDIDATE>"));
+
+    let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
+    let text = stdout_of(&image);
+    assert!(
+        text.contains("C and C++\n  GCC  13.3.0") && text.contains("zlib1g-dev 1:1.3"),
+        "{text}"
+    );
+    let old = run_verdict(api, TOKEN_PRO, &repo, &["image", "2020-01-01-00000000"]);
+    assert!(stderr_of(&old).contains("No image found with version"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn balance_and_bench_limits_follow_the_plan() {
     let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-plans-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1312,7 +1377,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 12 tools, with their titles, hints and input schemas.
+    // tools/list: the 13 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
@@ -1323,6 +1388,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
             "verdict_bench",
             "verdict_cancel",
             "verdict_checkout",
+            "verdict_image",
             "verdict_logs",
             "verdict_plans",
             "verdict_results",
@@ -1340,10 +1406,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
     );
     let schema = &bench["inputSchema"];
-    assert_eq!(
-        schema["required"],
-        json!(["repo_path", "base", "candidates"])
-    );
+    assert_eq!(schema["required"], json!(["repo_path", "base"]));
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["wait"]["default"], false);
     assert_eq!(schema["properties"]["build_cache"]["default"], true);

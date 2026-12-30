@@ -38,7 +38,10 @@ impl CaseCollector {
         }
         let Some(at) = self.section else { return };
         if let Some(case) = self.lines.push(line) {
-            self.add(at, (case.package, case.name), case.ns);
+            // A skipped case has no time.
+            if let Some(ns) = case.ns {
+                self.add(at, (case.package, case.name), ns);
+            }
         }
     }
 

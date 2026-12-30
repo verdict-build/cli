@@ -475,6 +475,57 @@ pub fn with_env(vars: &[String], cmd: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The file in the code of each version that `--vary` adds. It sets the variable of that version.
+/// The build and the benchmark read it, so both versions have the same commands.
+pub const VARY_FILE: &str = ".verdict-vary";
+
+/// Reads `--vary NAME=VALUE1,VALUE2`. The first value is the baseline.
+pub fn parse_vary(raw: &str, env: &[String]) -> Result<(String, Vec<String>), String> {
+    let (name, values) = raw
+        .split_once('=')
+        .ok_or_else(|| format!("Invalid `--vary {raw}`: use `NAME=VALUE1,VALUE2`."))?;
+    // The name has the same rules as `--env`.
+    with_env(&[format!("{name}=")], "").map_err(|e| e.replace("--env", "--vary"))?;
+    let values: Vec<String> = values.split(',').map(|v| v.trim().to_string()).collect();
+    if values.len() < 2 || values.iter().any(String::is_empty) {
+        return Err(format!(
+            "Invalid `--vary {raw}`: use at least 2 values with a comma between them, for example `{name}=a,b`."
+        ));
+    }
+    if let Some(twice) = (1..values.len()).find(|&i| values[..i].contains(&values[i])) {
+        return Err(format!(
+            "Invalid `--vary {raw}`: the value `{}` is there more than once.",
+            values[twice]
+        ));
+    }
+    if env.iter().any(|e| e.split('=').next() == Some(name)) {
+        return Err(format!(
+            "`{name}` is in `--env` and in `--vary`. Remove one."
+        ));
+    }
+    Ok((name.to_string(), values))
+}
+
+/// The installed tools of the benchmark machines: of the image that runs use now, or of the
+/// version in the report of a run.
+pub fn fetch_image(api: &api::ApiClient, version: Option<&str>) -> Result<Value, String> {
+    let Some(version) = version.map(str::trim).filter(|v| !v.is_empty()) else {
+        return api.get_json("/v1/image");
+    };
+    let valid = version
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if !valid {
+        return Err(format!("Invalid image version `{version}`."));
+    }
+    api.get_json(&format!("/v1/image/{version}")).map_err(|e| {
+        match e.to_ascii_lowercase().contains("not found") {
+            true => format!("No image found with version `{version}`."),
+            false => e,
+        }
+    })
+}
+
 /// The results of each case, from the full log of the run (`verdict results --cases`).
 pub fn fetch_cases(api: &api::ApiClient, run_id: &str) -> Result<Vec<Value>, String> {
     let resp = api
@@ -866,6 +917,15 @@ BenchA 11 ns/op
             "export COUNT='20'\nexport MSG='it'\\''s $HOME'\n./bench"
         );
         assert_eq!(with_env(&[], "./bench").unwrap(), "./bench");
+        let (name, values) = parse_vary("LIB=a, b", &[]).unwrap();
+        assert_eq!(
+            (name.as_str(), values),
+            ("LIB", vec!["a".into(), "b".into()])
+        );
+        for bad in ["LIB", "LIB=a", "LIB=a,,b", "LIB=a,b,a", "1X=a,b"] {
+            assert!(parse_vary(bad, &[]).is_err(), "{bad}");
+        }
+        assert!(parse_vary("LIB=a,b", &["LIB=c".into()]).is_err());
         for bad in ["COUNT", "1A=2", "A;rm=1", "=x"] {
             assert!(with_env(&[bad.to_string()], "x").is_err(), "{bad}");
         }

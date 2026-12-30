@@ -7,19 +7,36 @@
 //! reader finds the columns by their titles, so it also reads tables of tools that this file
 //! does not name. A program with its own output format can print one JSON line for each case:
 //! `{"verdict_case": "parse/large", "ns": 512.5}`. The keys `us`, `ms` and `s` also work.
+//! This line can also have `metrics`, or `skipped` with a reason in place of the time.
 
-/// One time from the output, in nanoseconds for one operation.
+/// One case from the output.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaseTime {
     /// The Go package of the case. Empty for all other tools.
     pub package: String,
     pub name: String,
-    pub ns: f64,
+    /// Nanoseconds for one operation. `None` if the program skipped the case.
+    pub ns: Option<f64>,
+    /// Why the program skipped the case.
+    pub skipped: Option<String>,
+    pub metrics: Vec<Metric>,
+}
+
+/// One more value of a case, for example its peak memory.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Metric {
+    pub name: String,
+    /// Zero or more.
+    pub value: f64,
+    pub unit: String,
+    pub higher_is_better: bool,
 }
 
 /// A long line is program data, not a result.
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_NAME_CHARS: usize = 300;
+/// The metrics that a case can have. The documentation gives this number to the customer.
+pub const MAX_METRICS: usize = 16;
 
 /// What the last header line said about the rows that follow it.
 #[derive(Default)]
@@ -74,6 +91,11 @@ impl CaseLines {
         }
         let line = strip_ansi(line);
         let line = line.trim_end();
+        if let Some(case) = json_line(line) {
+            // The JSON line has the full name of its case. It ends the output of a Go package.
+            self.package.clear();
+            return Some(case);
+        }
         let found = self.read(line).filter(|(name, _)| !name.is_empty());
         if found.is_none() && !line.trim().is_empty() {
             self.pending = line.trim().to_string();
@@ -81,7 +103,9 @@ impl CaseLines {
         found.map(|(name, ns)| CaseTime {
             package: self.package.clone(),
             name: name.chars().take(MAX_NAME_CHARS).collect(),
-            ns,
+            ns: Some(ns),
+            skipped: None,
+            metrics: Vec::new(),
         })
     }
 
@@ -90,16 +114,12 @@ impl CaseLines {
             self.package = package.trim().to_string();
             return None;
         }
-        // Go prints one of these lines after the last case of a package. The JSON line has its
-        // full name. The next cases can be from another tool.
-        if ["PASS", "FAIL"].contains(&line)
-            || line.starts_with("ok  \t")
-            || json_line(line).is_some()
-        {
+        // Go prints one of these lines after the last case of a package. The next cases can be
+        // from another tool.
+        if ["PASS", "FAIL"].contains(&line) || line.starts_with("ok  \t") {
             self.package.clear();
         }
         if let Some(found) = go(line)
-            .or_else(|| json_line(line))
             .or_else(|| criterion(line, &self.pending))
             .or_else(|| hyperfine(line, &self.pending))
             .or_else(|| google_benchmark(line))
@@ -441,18 +461,48 @@ fn go(line: &str) -> Option<(String, f64)> {
     Some((name.to_string(), number(rest.get(at.checked_sub(1)?)?)?))
 }
 
-/// `{"verdict_case": "parse/large", "ns": 512.5}`
-fn json_line(line: &str) -> Option<(String, f64)> {
+/// `{"verdict_case": "parse/large", "ns": 512.5}`, or `"skipped": "reason"` in place of the time.
+fn json_line(line: &str) -> Option<CaseTime> {
     let line = line.trim();
     if !line.starts_with('{') || !line.contains("\"verdict_case\"") {
         return None;
     }
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    let name = value["verdict_case"].as_str()?.trim();
+    let short = |text: &str| -> String { text.trim().chars().take(MAX_NAME_CHARS).collect() };
+    let name = short(value["verdict_case"].as_str()?);
     let ns = ["ns", "us", "ms", "s"]
         .iter()
-        .find_map(|u| Some(value[*u].as_f64()? * unit_ns(u)?))?;
-    (ns.is_finite() && ns > 0.0).then(|| (name.to_string(), ns))
+        .find_map(|u| Some(value[*u].as_f64()? * unit_ns(u)?))
+        .filter(|ns| ns.is_finite() && *ns > 0.0);
+    let skipped = match ns {
+        Some(_) => None,
+        None => Some(short(value["skipped"].as_str()?)).filter(|reason| !reason.is_empty()),
+    };
+    if name.is_empty() || (ns.is_none() && skipped.is_none()) {
+        return None;
+    }
+    let metrics = value["metrics"].as_object().filter(|_| ns.is_some());
+    let metrics = metrics.into_iter().flatten().filter_map(|(name, metric)| {
+        Some(Metric {
+            name: short(name),
+            value: metric["value"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)?,
+            unit: short(metric["unit"].as_str().unwrap_or_default()),
+            higher_is_better: match metric["better"].as_str() {
+                Some("higher") => true,
+                Some("lower") | None => false,
+                Some(_) => return None,
+            },
+        })
+    });
+    Some(CaseTime {
+        package: String::new(),
+        name,
+        ns,
+        skipped,
+        metrics: metrics.take(MAX_METRICS).collect(),
+    })
 }
 
 /// `parse/large   time:   [1.01 ms 1.02 ms 1.03 ms]`: the middle value is the estimate.
@@ -633,11 +683,8 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, want.iter().map(|w| w.0).collect::<Vec<_>>());
         for (case, (name, ns)) in found.iter().zip(want) {
-            assert!(
-                (case.ns / ns - 1.0).abs() < 1e-3,
-                "{name}: {} is not {ns}",
-                case.ns
-            );
+            let got = case.ns.unwrap();
+            assert!((got / ns - 1.0).abs() < 1e-3, "{name}: {got} is not {ns}");
         }
     }
 
@@ -858,6 +905,43 @@ B.avg:gc.alloc.rate  1000  avgt  5  0.001 ± 0.001  MB/sec",
     }
 
     #[test]
+    fn the_json_line_can_have_metrics_or_a_reason_to_skip() {
+        let mut lines = CaseLines::default();
+        let case = lines
+            .push(
+                r#"{"verdict_case": "parse", "ns": 5, "metrics": {
+                "allocs": {"value": 0}, "bad": {"value": -1}, "wrong": {"value": 1, "better": "x"},
+                "rate": {"value": 250.4, "unit": "MB/s", "better": "higher"}}}"#,
+            )
+            .unwrap();
+        let metric = |name: &str, value: f64, unit: &str, higher_is_better: bool| Metric {
+            name: name.into(),
+            value,
+            unit: unit.into(),
+            higher_is_better,
+        };
+        assert_eq!(case.ns, Some(5.0));
+        assert_eq!(
+            case.metrics,
+            [
+                metric("allocs", 0.0, "", false),
+                metric("rate", 250.4, "MB/s", true)
+            ]
+        );
+        let case = lines
+            .push(r#"{"verdict_case": "stream", "skipped": "no streaming API"}"#)
+            .unwrap();
+        assert_eq!(
+            (case.ns, case.skipped.as_deref()),
+            (None, Some("no streaming API"))
+        );
+        assert_eq!(
+            lines.push(r#"{"verdict_case": "stream", "skipped": " "}"#),
+            None
+        );
+    }
+
+    #[test]
     fn the_go_package_ends_with_the_output_of_go() {
         for end in ["PASS", "ok  \texample.com/kv\t1.2s"] {
             let mut lines = CaseLines::default();
@@ -889,7 +973,7 @@ B.avg:gc.alloc.rate  1000  avgt  5  0.001 ± 0.001  MB/sec",
             .unwrap();
         assert_eq!(
             (case.package.as_str(), case.name.as_str(), case.ns),
-            ("example.com/kv", "BenchmarkGet-8", 512.0)
+            ("example.com/kv", "BenchmarkGet-8", Some(512.0))
         );
         assert!(
             lines

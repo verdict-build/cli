@@ -28,7 +28,7 @@ You can also ask for a profile. `--profile runtime` shows how much of the time i
 ## Read the run data
 
 - `verdict results <run_id> --json` lists what Verdict found in the run data in `checks`. Each entry has a `level` (`problem`: the result can be wrong; `advice`: the measured times stay valid), a `criterion` (a row of the criteria table), a `detail` and a `fix`. An empty list does not prove that the benchmark is good: Verdict cannot check every criterion. Find the cause in the benchmark code before you change it.
-- Limits, hardware and tool versions can change, so look them up. `verdict plans --json` has the limits and `verdict results <run_id> --json` has the hardware. For tool versions, print them in `build` and read `verdict logs <run_id> --phase build`.
+- Limits, hardware and tool versions can change, so look them up. `verdict plans --json` has the limits and `verdict results <run_id> --json` has the hardware. `verdict image --json` has the installed tools and their versions.
 
 ## Criteria
 

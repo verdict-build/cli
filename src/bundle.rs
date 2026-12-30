@@ -390,6 +390,26 @@ pub fn parse_mount_spec(cwd: &Path, raw: &str) -> Result<MountSpec, String> {
     })
 }
 
+/// Parse one entry of `mount` in `verdict.toml`. Its path starts at the root of the repository.
+///
+/// The file can come from another person, so it must not upload a secret of this machine. A path
+/// that looks like a secret works only with `--mount`, where the user names it.
+pub fn parse_config_mount(repo_root: &Path, raw: &str) -> Result<MountSpec, String> {
+    let mount = parse_mount_spec(repo_root, raw).map_err(|e| {
+        format!(
+            "`mount` in `verdict.toml`: {}",
+            e.replace("`--mount`", "The path")
+        )
+    })?;
+    let source = mount.source.to_string_lossy();
+    if is_excluded_path(&source, &crate::config::default_secret_patterns()) {
+        return Err(format!(
+            "`mount` in `verdict.toml`: `{raw}` looks like a secret. To upload it, pass it with `--mount`."
+        ));
+    }
+    Ok(mount)
+}
+
 fn collect_plain_files(root: &Path, cur: &Path, out: &mut Vec<String>) -> Result<(), String> {
     for entry in
         fs::read_dir(cur).map_err(|e| format!("Could not read `{}`: {e}", cur.display()))?
@@ -833,19 +853,19 @@ pub fn create_clean_bundle_targets(
         base_target,
         head_target,
         exclude_patterns,
-        &[],
+        [&[], &[]],
         out_bundle,
     )
 }
 
-/// Package `(base_target, head_target)` plus optional `--mount <local-path>:<subdir>` overlays
-/// staged identically into both baseline and candidate trees.
+/// Package `(base_target, head_target)` plus the mounts of each side. A `--mount` is in both
+/// lists. The settings file of `--vary` is different for each side.
 pub fn create_clean_bundle_targets_with_mounts(
     repo_root: &Path,
     base_target: &DiffTarget,
     head_target: &DiffTarget,
     exclude_patterns: &[String],
-    mounts: &[MountSpec],
+    [base_mounts, head_mounts]: [&[MountSpec]; 2],
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
     let nonce = unique_run_nonce();
@@ -854,7 +874,7 @@ pub fn create_clean_bundle_targets_with_mounts(
         base_target,
         &format!("{nonce}-base"),
         exclude_patterns,
-        mounts,
+        base_mounts,
     )?;
     let (head_orphan, head_real_sha, head_dirty, head_included, head_excluded) =
         resolve_target_commit(
@@ -862,7 +882,7 @@ pub fn create_clean_bundle_targets_with_mounts(
             head_target,
             &format!("{nonce}-head"),
             exclude_patterns,
-            mounts,
+            head_mounts,
         )?;
     excluded_set.extend(head_excluded);
     let skipped_denied = excluded_set.len();
@@ -948,6 +968,7 @@ pub fn create_clean_bundle(
 
 #[cfg(test)]
 mod tests {
+    use super::git_out;
     use super::{is_excluded_path, parse_mount_spec};
     use std::fs;
     use std::path::Path;
@@ -1145,6 +1166,55 @@ mod tests {
         assert!(parse_mount_spec(&root, "kvbench:../escape").is_err());
         assert!(parse_mount_spec(&root, "kvbench:/abs").is_err());
         assert!(parse_mount_spec(&root, "missing:_kvbench").is_err());
+
+        // A `verdict.toml` of another person cannot name a secret of this machine.
+        fs::create_dir_all(root.join(".aws")).unwrap();
+        fs::write(root.join(".aws/config"), "x").unwrap();
+        assert!(parse_mount_spec(&root, ".aws/config:data").is_ok());
+        assert!(super::parse_config_mount(&root, ".aws/config:data").is_err());
+        assert!(super::parse_config_mount(&root, "kvbench:_kvbench").is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_side_can_have_its_own_mount() {
+        let root =
+            std::env::temp_dir().join(format!("verdict-sides-{}", super::unique_run_nonce()));
+        fs::create_dir_all(&root).unwrap();
+        git_out(&root, &["init", "-q"], &[]).unwrap();
+        fs::write(root.join("a.txt"), "a").unwrap();
+        let mount = |value: &str| {
+            let source = root.join(format!(".git/{value}"));
+            fs::write(&source, value).unwrap();
+            super::MountSpec {
+                source,
+                dest_subdir: ".verdict-vary".into(),
+            }
+        };
+        let (one, two) = (mount("one"), mount("two"));
+        let here = super::parse_diff_target(&root, &root, ".");
+        let out = root.join(".git/out.bundle");
+        super::create_clean_bundle_targets_with_mounts(
+            &root,
+            &here,
+            &here,
+            &[],
+            [&[one], &[two]],
+            &out,
+        )
+        .unwrap();
+        let heads = git_out(
+            &root,
+            &["bundle", "list-heads", &out.to_string_lossy()],
+            &[],
+        )
+        .unwrap();
+        for (line, value) in heads.lines().zip(["one", "two"]) {
+            let commit = line.split(' ').next().unwrap();
+            let file = git_out(&root, &["show", &format!("{commit}:.verdict-vary")], &[]).unwrap();
+            assert_eq!(file, value);
+        }
+        assert_eq!(heads.lines().count(), 2);
         let _ = fs::remove_dir_all(&root);
     }
 }

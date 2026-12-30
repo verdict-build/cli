@@ -14,12 +14,15 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    MountSpec, create_clean_bundle_targets_with_mounts, parse_diff_target, parse_mount_spec,
+    DiffTarget, MountSpec, create_clean_bundle_targets_with_mounts, parse_config_mount,
+    parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{
     Credentials, RepoConfig, default_exclude_patterns, resolve_config_path, resolve_repo_root,
 };
-use verdict_cli::local_run::{detect_local_cpu_model, local_host_warning, run_local_diff};
+use verdict_cli::local_run::{
+    TempWorkspace, detect_local_cpu_model, local_host_warning, run_local_diff,
+};
 use verdict_cli::mcp;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{PROFILE_MISSING, is_advice};
@@ -71,14 +74,14 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes\n  verdict bench . --vary JSON_LIBRARY=simdjson,yyjson    One version with two settings"
     )]
     Bench {
         /// The version to compare with: a branch, tag or commit, `.` for your current files, or the path of a worktree.
         #[arg(value_name = "BASE")]
         base: String,
         /// The version to test, written in the same way. You can list more than one.
-        #[arg(value_name = "CANDIDATE", required = true)]
+        #[arg(value_name = "CANDIDATE", required_unless_present = "vary")]
         candidates: Vec<String>,
         /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
         #[arg(long)]
@@ -98,6 +101,9 @@ enum Cmd {
         /// Set an environment variable for the build and the benchmark. You can use this option more than once. Do not use it for secrets, because the report shows the value.
         #[arg(long = "env", value_name = "KEY=VALUE")]
         env: Vec<String>,
+        /// Compare settings of one version. The build and the benchmark get the variable `NAME`. The first value is the baseline, and each other value is a candidate.
+        #[arg(long, value_name = "NAME=VALUE1,VALUE2", conflicts_with = "candidates")]
+        vary: Option<String>,
         /// Name of the repository in your list of runs. Default: the name of the folder.
         #[arg(long)]
         repo: Option<String>,
@@ -140,6 +146,9 @@ enum Cmd {
         /// Exit with code 3 if a candidate is slower with 99% confidence. This needs at least 8 rounds.
         #[arg(long)]
         fail_on_regression: bool,
+        /// Exit with code 3 if this metric of a case is worse with 99% confidence, for example `peak_memory`. This needs at least 8 rounds. You can use this option more than once.
+        #[arg(long, value_name = "METRIC")]
+        fail_on_metric: Vec<String>,
         /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
@@ -167,7 +176,7 @@ enum Cmd {
     },
     /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  base           Main branch. `verdict bench` does not read it, because you name the baseline yourself\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 1)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  base           Main branch. `verdict bench` does not read it, because you name the baseline yourself\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into both versions, the same as `--mount`. To change this list, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
@@ -303,6 +312,11 @@ enum Cmd {
     Logout,
     /// Show your plan, credits and additional usage.
     Balance,
+    /// Show the operating system and the installed tools of the benchmark machines.
+    Image {
+        /// Version of the image, from the report of a run. Default: the image that runs use now.
+        version: Option<String>,
+    },
     /// Compare the prices, credits and limits of the plans.
     Plans {
         /// Print the table as Markdown.
@@ -849,6 +863,57 @@ fn safe_eprint(s: &str) {
     let _ = err.flush();
 }
 
+/// The client for a public answer. It uses the sign-in only if there is one.
+fn client_without_sign_in(cli: &Cli) -> ApiClient {
+    match resolve_client(cli) {
+        Ok((api, _)) => api,
+        Err(_) => {
+            let base = cli.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
+            ApiClient::new(base, None)
+        }
+    }
+}
+
+fn print_image(image: &Value) {
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let list = |key: &str| image[key].as_array().cloned().unwrap_or_default();
+    safe_println(&format!(
+        "{:<18}{}",
+        "Image version",
+        text(&image["version"])
+    ));
+    safe_println(&format!("{:<18}{}", "Operating system", text(&image["os"])));
+    let tools = list("tools");
+    let width = tools
+        .iter()
+        .map(|t| text(&t["name"]).chars().count())
+        .max()
+        .unwrap_or(0);
+    let mut group = String::new();
+    for tool in &tools {
+        if text(&tool["group"]) != group {
+            group = text(&tool["group"]);
+            safe_println(&format!("\n{group}"));
+        }
+        safe_println(&format!(
+            "  {:<width$}  {}",
+            text(&tool["name"]),
+            text(&tool["version"])
+        ));
+    }
+    let packages = list("packages");
+    if !packages.is_empty() {
+        safe_println("\nOther packages of the operating system");
+        for package in &packages {
+            safe_println(&format!(
+                "  {} {}",
+                text(&package["name"]),
+                text(&package["version"])
+            ));
+        }
+    }
+}
+
 fn is_valid_run_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 64
@@ -1028,6 +1093,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 log_retention: None,
                 build_cache: true,
                 exclude: default_exclude_patterns(),
+                mount: Vec::new(),
             };
             let path = cfg.save(&repo_root)?;
             if cli.json {
@@ -1796,17 +1862,18 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Cmd::Image { version } => {
+            let api = client_without_sign_in(&cli);
+            let res = verdict_cli::fetch_image(&api, version.as_deref())?;
+            if cli.json {
+                safe_println(&serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                print_image(&res);
+            }
+            Ok(())
+        }
         Cmd::Plans { markdown } => {
-            let api = match resolve_client(&cli) {
-                Ok((a, _)) => a,
-                Err(_) => {
-                    let base = cli
-                        .api_url
-                        .clone()
-                        .unwrap_or_else(|| DEFAULT_API_URL.into());
-                    ApiClient::new(&base, None)
-                }
-            };
+            let api = client_without_sign_in(&cli);
             let res: Value = api.get_json("/v1/plans")?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
@@ -2031,6 +2098,7 @@ fn run(cli: Cli) -> Result<(), String> {
             bench_file,
             mounts,
             env,
+            vary,
             repo,
             cores,
             timeout,
@@ -2045,6 +2113,7 @@ fn run(cli: Cli) -> Result<(), String> {
             no_build_cache,
             follow,
             fail_on_regression,
+            fail_on_metric,
             all_symbols,
             full_commands,
         } => {
@@ -2072,7 +2141,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 (None, None) => None,
             };
-            let parsed_mounts: Vec<MountSpec> = mounts
+            let flag_mounts: Vec<MountSpec> = mounts
                 .iter()
                 .map(|m| parse_mount_spec(&cwd, m))
                 .collect::<Result<_, _>>()?;
@@ -2112,6 +2181,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     log_retention: log_retention.clone(),
                     build_cache: !*no_build_cache,
                     exclude: default_exclude_patterns(),
+                    mount: Vec::new(),
                 },
                 (None, _, None) => {
                     if std::io::stdin().is_terminal() {
@@ -2153,10 +2223,25 @@ fn run(cli: Cli) -> Result<(), String> {
                         .into(),
                 );
             }
+            // A file of `--mount` wins over the same file of `mount` in `verdict.toml`.
+            let mut all_mounts: Vec<MountSpec> = cfg
+                .mount
+                .iter()
+                .map(|m| parse_config_mount(&repo_root, m))
+                .collect::<Result<_, _>>()?;
+            all_mounts.extend(flag_mounts);
+            let vary = match vary {
+                Some(raw) => Some(verdict_cli::parse_vary(raw, env)?),
+                None => None,
+            };
             let mut cfg = cfg;
-            cfg.bench = verdict_cli::with_env(env, &cfg.bench)?;
+            let read_setting = match vary {
+                Some(_) => format!(". ./{}\n", verdict_cli::VARY_FILE),
+                None => String::new(),
+            };
+            cfg.bench = verdict_cli::with_env(env, &format!("{read_setting}{}", cfg.bench))?;
             if !cfg.build.trim().is_empty() {
-                cfg.build = verdict_cli::with_env(env, &cfg.build)?;
+                cfg.build = verdict_cli::with_env(env, &format!("{read_setting}{}", cfg.build))?;
             }
             let cfg = cfg;
             if cfg.rounds == 0 || cfg.rounds > 500 {
@@ -2167,9 +2252,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 (true, None) => 1,
                 _ => cfg.rounds,
             };
-            if *fail_on_regression && effective_rounds < 8 {
+            let gate = match (*fail_on_regression, fail_on_metric.is_empty()) {
+                (true, _) => Some("--fail-on-regression"),
+                (false, false) => Some("--fail-on-metric"),
+                (false, true) => None,
+            };
+            if let Some(gate) = gate.filter(|_| effective_rounds < 8) {
                 return Err(format!(
-                    "`--fail-on-regression` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
+                    "`{gate}` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
                 ));
             }
             let effective_timeout = cfg.timeout.unwrap_or(0);
@@ -2228,9 +2318,9 @@ fn run(cli: Cli) -> Result<(), String> {
             if *detach && *local {
                 return Err("`--detach` does not work with `--local`.".into());
             }
-            if *detach && (*fail_on_regression || share_wire.is_some()) {
+            if *detach && (gate.is_some() || share_wire.is_some()) {
                 return Err(
-                    "`--detach` does not work with `--fail-on-regression` or `--share`. Remove `--detach`, or run `verdict results` or `verdict share` when the run is finished."
+                    "`--detach` does not work with `--fail-on-regression`, `--fail-on-metric` or `--share`. Remove `--detach`, or run `verdict results` or `verdict share` when the run is finished."
                         .into(),
                 );
             }
@@ -2238,7 +2328,12 @@ fn run(cli: Cli) -> Result<(), String> {
             // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
             let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
             let mut duplicate_candidates: Vec<String> = Vec::new();
-            for raw in candidates {
+            // With `--vary`, each value after the first one is a candidate.
+            let named = match &vary {
+                Some((_, values)) => &values[1..],
+                None => candidates.as_slice(),
+            };
+            for raw in named {
                 let norm = raw.trim().to_string();
                 if deduped_candidates.contains(&norm) {
                     duplicate_candidates.push(norm);
@@ -2347,11 +2442,51 @@ fn run(cli: Cli) -> Result<(), String> {
                     .to_string()
             });
 
-            let base_target = parse_diff_target(&cwd, &repo_root, &cfg.base);
-            let candidate_targets: Vec<_> = deduped_candidates
-                .iter()
-                .map(|raw| parse_diff_target(&cwd, &repo_root, raw))
-                .collect();
+            struct Side {
+                label: String,
+                target: DiffTarget,
+                mounts: Vec<MountSpec>,
+            }
+            impl Side {
+                fn label(&self) -> &str {
+                    &self.label
+                }
+            }
+            let version = |raw: &str| {
+                let target = parse_diff_target(&cwd, &repo_root, raw);
+                Side {
+                    label: target.label().to_string(),
+                    target,
+                    mounts: all_mounts.clone(),
+                }
+            };
+            // The files with the settings of `--vary`. The folder goes away at the end of the run.
+            let settings_dir;
+            let (base_target, candidate_targets): (Side, Vec<Side>) = match &vary {
+                None => (
+                    version(&cfg.base),
+                    deduped_candidates.iter().map(|raw| version(raw)).collect(),
+                ),
+                Some((name, values)) => {
+                    settings_dir = TempWorkspace::create("vary")?;
+                    let mut sides = Vec::with_capacity(values.len());
+                    for (i, value) in values.iter().enumerate() {
+                        let source = settings_dir.root.join(i.to_string());
+                        let line = verdict_cli::with_env(&[format!("{name}={value}")], "")?;
+                        fs::write(&source, line)
+                            .map_err(|e| format!("Could not write a temporary file: {e}"))?;
+                        let mut side = version(&cfg.base);
+                        side.label = format!("{name}={value}");
+                        side.mounts.push(MountSpec {
+                            source,
+                            dest_subdir: verdict_cli::VARY_FILE.into(),
+                        });
+                        sides.push(side);
+                    }
+                    let candidates = sides.split_off(1);
+                    (sides.remove(0), candidates)
+                }
+            };
 
             if interactive {
                 let target_desc = if candidate_targets.len() == 1 {
@@ -2392,6 +2527,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 safe_eprintln(&cfg_line);
                 bench_header_lines.push(cfg_line);
+                if !cfg.mount.is_empty() {
+                    let line =
+                        format!("✓ Mounts      {} (from verdict.toml)", cfg.mount.join(", "));
+                    safe_eprintln(&line);
+                    bench_header_lines.push(line);
+                }
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     let tip_line = format!("⚠ Tip         {tip}");
                     safe_eprintln(&tip_line);
@@ -2421,10 +2562,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 ));
                 let art = create_clean_bundle_targets_with_mounts(
                     &repo_root,
-                    &base_target,
-                    target,
+                    &base_target.target,
+                    &target.target,
                     &effective_excludes,
-                    &parsed_mounts,
+                    [&base_target.mounts, &target.mounts],
                     &tmp_bundle,
                 )
                 .inspect_err(|_| {
@@ -2439,7 +2580,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         safe_eprint("\r\x1b[2K");
                     }
                     let size_str = fmt_bytes(bundle_bytes.len() as u64);
-                    let kind_tag = if target.is_worktree() {
+                    let kind_tag = if target.target.is_worktree() {
                         "worktree · "
                     } else {
                         ""
@@ -2478,8 +2619,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     };
                     safe_eprintln(&pkg_line);
                     bench_header_lines.push(pkg_line);
-                    if !target.is_worktree()
-                        && !base_target.is_worktree()
+                    if vary.is_none()
+                        && !target.target.is_worktree()
+                        && !base_target.target.is_worktree()
                         && art.base_commit_sha == art.head_commit_sha
                     {
                         let short = &art.base_commit_sha[..art.base_commit_sha.len().min(7)];
@@ -3526,18 +3668,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     return Err(format!("Run failed: {friendly}"));
                 }
-                if *fail_on_regression
-                    && let Some(ref r) = item.receipt
-                    && r["verdict"]["completed_rounds"].as_u64().unwrap_or(0) >= 8
-                    && r["verdict"]["verdict_label"].as_str() == Some("Slower")
-                {
-                    return Err(format!(
-                        "Performance regression detected. `{}` is {:.1}% slower, with 99% confidence.",
-                        item.label,
-                        r["verdict"]["delta_pct"].as_f64().unwrap_or(0.0)
-                    ));
-                }
-                return Ok(());
+                return check_gate(
+                    [(item.receipt.as_ref(), item.label.as_str())],
+                    *fail_on_regression,
+                    fail_on_metric,
+                );
             }
 
             // Multi-candidate leaderboard (2 or more competing refs): rank fastest first!
@@ -3675,30 +3810,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     safe_println(&format!("{:<col_w$}{url}", "Comparison"));
                 }
             }
-            if *fail_on_regression {
-                let regressed: Vec<String> = finished
+            check_gate(
+                finished
                     .iter()
-                    .filter(|f| {
-                        f.receipt.as_ref().is_some_and(|r| {
-                            r["verdict"]["completed_rounds"].as_u64().unwrap_or(0) >= 8
-                                && r["verdict"]["verdict_label"].as_str() == Some("Slower")
-                        })
-                    })
-                    .map(|f| {
-                        let delta = f
-                            .receipt
-                            .as_ref()
-                            .and_then(|r| r["verdict"]["delta_pct"].as_f64());
-                        format!("`{}` is {:.1}% slower", f.label, delta.unwrap_or(0.0))
-                    })
-                    .collect();
-                if !regressed.is_empty() {
-                    return Err(format!(
-                        "Performance regression detected, with 99% confidence: {}.",
-                        regressed.join(", ")
-                    ));
-                }
-            }
+                    .map(|f| (f.receipt.as_ref(), f.label.as_str())),
+                *fail_on_regression,
+                fail_on_metric,
+            )?;
             if any_failed {
                 return Err("One or more candidate runs failed.".into());
             }
@@ -5133,6 +5251,8 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
             "cpu": hw["cpu_model"],
             "cores": hw["physical_cores"],
         },
+        // `verdict image <version>` lists the tools of this image.
+        "image_version": hw["image_version"],
         "baseline": {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],
@@ -5163,6 +5283,30 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     }
     verdict_cli::details::set_next_step(&mut out);
     out
+}
+
+/// `--fail-on-regression` and `--fail-on-metric`: an error if a candidate is worse.
+fn check_gate<'a>(
+    candidates: impl IntoIterator<Item = (Option<&'a Value>, &'a str)>,
+    time: bool,
+    metrics: &[String],
+) -> Result<(), String> {
+    let mut found = Vec::new();
+    for (receipt, label) in candidates {
+        // A candidate that failed has no receipt. Its own error reports it.
+        if let Some(receipt) = receipt {
+            found.extend(verdict_cli::details::regressions(
+                receipt, label, time, metrics,
+            )?);
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "Performance regression detected, with 99% confidence: {}.",
+        found.join(", ")
+    ))
 }
 
 /// The weak-benchmark checks of a receipt. An empty list when the server found none.
@@ -6205,11 +6349,24 @@ fn print_cases(rows: &[Value], all: bool) {
     let shown = if all { rows.len() } else { rows.len().min(20) };
     for row in &rows[..shown] {
         let ms = |key: &str| row[key].as_f64().map(fmt_ns);
+        let skips: Vec<String> = [
+            ("baseline_skipped", "baseline"),
+            ("candidate_skipped", "candidate"),
+        ]
+        .iter()
+        .filter_map(|(key, side)| Some(format!("skipped by the {side}: {}", row[*key].as_str()?)))
+        .collect();
         let times = match (ms("baseline_ns"), ms("candidate_ns")) {
             (Some(b), Some(h)) => format!("{b} -> {h}"),
+            (b, h) if !skips.is_empty() => {
+                let dash = || "-".to_string();
+                format!("{} -> {}", b.unwrap_or_else(dash), h.unwrap_or_else(dash))
+            }
             (b, h) => b.or(h).unwrap_or_default(),
         };
-        let result = if let Some(side) = row["only_in"].as_str() {
+        let result = if !skips.is_empty() {
+            skips.join(", ")
+        } else if let Some(side) = row["only_in"].as_str() {
             format!("only in the {side}")
         } else {
             fmt_result_summary(
@@ -6229,6 +6386,9 @@ fn print_cases(rows: &[Value], all: bool) {
             "  {}\n    {times}  {result}",
             row["name"].as_str().unwrap_or_default()
         ));
+        for metric in row["metrics"].as_array().into_iter().flatten() {
+            safe_println(&format!("    {}", metric_line(metric)));
+        }
     }
     if shown < rows.len() {
         safe_println(&format!(
@@ -6236,6 +6396,31 @@ fn print_cases(rows: &[Value], all: bool) {
             rows.len() - shown
         ));
     }
+}
+
+/// `peak_memory: 1.0 MB -> 2.0 MB  Worse (+100.0%)`
+fn metric_line(metric: &Value) -> String {
+    let unit = metric["unit"].as_str().unwrap_or_default();
+    let value = |v: &Value| match v.as_f64() {
+        None => "-".to_string(),
+        Some(v) if unit == "B" => fmt_bytes(v.round() as u64),
+        Some(v) => {
+            let number = format!("{v:.3}");
+            let number = number.trim_end_matches('0').trim_end_matches('.');
+            format!("{number} {unit}").trim_end().to_string()
+        }
+    };
+    let change = metric["delta_pct"]
+        .as_f64()
+        .map(|pct| format!(" ({pct:+.1}%)"))
+        .unwrap_or_default();
+    format!(
+        "{}: {} -> {}  {}{change}",
+        metric["name"].as_str().unwrap_or_default(),
+        value(&metric["baseline"]),
+        value(&metric["candidate"]),
+        metric["verdict"].as_str().unwrap_or("Inconclusive"),
+    )
 }
 
 fn fmt_ns(ns: f64) -> String {

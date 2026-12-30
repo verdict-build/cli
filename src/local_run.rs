@@ -31,12 +31,13 @@ pub struct LocalRunOutcome {
     pub build_head_ms: Option<f64>,
 }
 
-struct TempWorkspace {
-    root: PathBuf,
+/// A temporary folder. It goes away with this value.
+pub struct TempWorkspace {
+    pub root: PathBuf,
 }
 
 impl TempWorkspace {
-    fn create(tag: &str) -> Result<Self, String> {
+    pub fn create(tag: &str) -> Result<Self, String> {
         let root = std::env::temp_dir().join(format!("verdict-local-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root)

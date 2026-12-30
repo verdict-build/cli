@@ -266,6 +266,8 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             "cpu": hw["cpu_model"],
             "cores": hw["physical_cores"],
         },
+        // `verdict_image` lists the tools of this image.
+        "image_version": hw["image_version"],
         "baseline": {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],
@@ -954,7 +956,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Compare two or more versions of the code and find out which one is faster. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
+            "Compare two or more versions of the code, or settings of one version (`vary`), and find out which one is faster. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
             [false, false, false, true],
             json!({
                 "type": "object",
@@ -965,8 +967,9 @@ fn tool_definitions() -> Vec<Tool> {
                         "type": "array",
                         "items": {"type": "string"},
                         "minItems": 1,
-                        "description": "The versions to test, written in the same way as `base`. Each one is a separate run."
+                        "description": "The versions to test, written in the same way as `base`. Each one is a separate run. Required, unless you use `vary`."
                     },
+                    "vary": {"type": "string", "description": "Compare settings of one version, as `NAME=VALUE1,VALUE2`. The build and the benchmark get the variable `NAME`. The first value is the baseline, and each other value is a separate run. Use this without `candidates`. Example: `JSON_LIBRARY=simdjson,rapidjson`."},
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
                     "bench": {"type": "string", "description": "Command to time. It must do the same amount of work every time. Default: from `verdict.toml`."},
@@ -992,12 +995,13 @@ fn tool_definitions() -> Vec<Tool> {
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Stop each run after this many seconds, from 10 to 604800. 0 means no limit."},
                     "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower with 99% confidence. This needs `wait: true` and at least 8 rounds."},
+                    "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse with 99% confidence, for example `peak_memory`. This needs `wait: true` and at least 8 rounds."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function of the profile. By default, you get the most important ones."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public link that shows this profile. This needs `wait: true` and the same `profile`. For a link that shows only the times, use `verdict_share`."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
                     "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run IDs immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the runs finish. Many clients stop a call after 60 seconds, which can cancel the run."}
                 },
-                "required": ["repo_path", "base", "candidates"]
+                "required": ["repo_path", "base"]
             }),
         ),
         tool_def(
@@ -1107,6 +1111,18 @@ fn tool_definitions() -> Vec<Tool> {
             "Check the plan, the credits that are left and the additional usage. Only the human can change billing.",
             READ_ONLY,
             no_args(),
+        ),
+        tool_def(
+            "verdict_image",
+            "List Installed Tools",
+            "List the operating system and the tools with their versions on the benchmark machines. Read this before you write a `build` command.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "version": {"type": "string", "description": "Version of the image, from `image_version` in a result. Default: the image that runs use now."}
+                }
+            }),
         ),
         tool_def(
             "verdict_plans",
@@ -1255,12 +1271,22 @@ fn dispatch_tool(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| ToolDispatchErr::ToolError("`base` is required.".into()))?;
+            let vary = match args.get("vary") {
+                None => None,
+                Some(v) => Some(v.as_str().ok_or_else(|| {
+                    ToolDispatchErr::ToolError("`vary` must be a string.".into())
+                })?),
+            };
+            let no_candidates = Vec::new();
             let cands_arr = args
                 .get("candidates")
                 .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    ToolDispatchErr::ToolError("`candidates` must have at least one item.".into())
-                })?;
+                .unwrap_or(&no_candidates);
+            if vary.is_some() && !cands_arr.is_empty() {
+                return Err(ToolDispatchErr::ToolError(
+                    "Use `candidates` or `vary`, but not both.".into(),
+                ));
+            }
             let mut cands: Vec<String> = Vec::with_capacity(cands_arr.len());
             for v in cands_arr {
                 let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1270,7 +1296,7 @@ fn dispatch_tool(
                 };
                 cands.push(s.to_string());
             }
-            if cands.is_empty() {
+            if cands.is_empty() && vary.is_none() {
                 return Err(ToolDispatchErr::ToolError(
                     "`candidates` must have at least one item.".into(),
                 ));
@@ -1280,6 +1306,9 @@ fn dispatch_tool(
             })?;
             let mut cmd = Command::new(exe);
             cmd.current_dir(repo_path).arg("--json").arg("bench");
+            if let Some(vary) = vary {
+                cmd.arg("--vary").arg(vary);
+            }
             if let Some(v) = args.get("build") {
                 let Some(b) = v.as_str() else {
                     return Err(ToolDispatchErr::ToolError(
@@ -1447,6 +1476,16 @@ fn dispatch_tool(
                 };
                 want_fail_on_reg = b;
             }
+            let mut fail_on_metric: Vec<&str> = Vec::new();
+            if let Some(v) = args.get("fail_on_metric") {
+                let names = v.as_array().map(|list| list.iter().map(Value::as_str));
+                let Some(names) = names.and_then(Iterator::collect::<Option<Vec<&str>>>) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`fail_on_metric` must be an array of strings.".into(),
+                    ));
+                };
+                fail_on_metric = names;
+            }
             let mut share_arg: Option<String> = None;
             if let Some(v) = args.get("share") {
                 let Some(s) = v.as_str() else {
@@ -1461,13 +1500,19 @@ fn dispatch_tool(
                 }
             }
             // M-07: Never silently drop `fail_on_regression` or `share` when `wait: false`!
-            if !wait_for_done && !is_local && (want_fail_on_reg || share_arg.is_some()) {
+            if !wait_for_done
+                && !is_local
+                && (want_fail_on_reg || !fail_on_metric.is_empty() || share_arg.is_some())
+            {
                 return Err(ToolDispatchErr::ToolError(
-                    "`fail_on_regression` and `share` need `wait: true`. Or call `verdict_results` and `verdict_share` when the run is finished.".into(),
+                    "`fail_on_regression`, `fail_on_metric` and `share` need `wait: true`. Or call `verdict_results` and `verdict_share` when the run is finished.".into(),
                 ));
             }
             if want_fail_on_reg {
                 cmd.arg("--fail-on-regression");
+            }
+            for metric in fail_on_metric {
+                cmd.arg("--fail-on-metric").arg(metric);
             }
             if let Some(v) = args.get("all_symbols") {
                 let Some(b) = v.as_bool() else {
@@ -1753,6 +1798,10 @@ fn dispatch_tool(
                 .get_json("/v1/billing/balance")
                 .map_err(ToolDispatchErr::ToolError)?;
             Ok(sanitize_balance(&raw))
+        }
+        "verdict_image" => {
+            let version = args.get("version").and_then(Value::as_str);
+            crate::fetch_image(api, version).map_err(ToolDispatchErr::ToolError)
         }
         "verdict_plans" => api
             .get_json("/v1/plans")
