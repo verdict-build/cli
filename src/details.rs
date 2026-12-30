@@ -25,7 +25,56 @@ pub fn name_sides(rows: &mut Value) {
 /// no cases for this run.
 pub fn receipt_cases(receipt: &Value) -> Option<Vec<Value>> {
     let rows = receipt["cases"].as_array()?;
-    Some(rows.iter().map(case_row).collect())
+    let row = if crate::is_one_version(receipt) {
+        one_version_case
+    } else {
+        case_row
+    };
+    Some(rows.iter().map(row).collect())
+}
+
+/// A case of a run with one version: its time and its metrics, without a comparison.
+fn one_version_case(case: &Value) -> Value {
+    let mut row =
+        json!({"name": case["name"], "baseline_ns": case["base_ns"], "rounds": case["rounds"]});
+    if case["base_skipped"].is_string() {
+        row["baseline_skipped"] = case["base_skipped"].clone();
+    }
+    if let Some(metrics) = case["metrics"].as_array().filter(|m| !m.is_empty()) {
+        let metric = |m: &Value| {
+            json!({"name": m["name"], "unit": m["unit"], "better": m["better"],
+                "baseline": m["base"], "rounds": m["rounds"]})
+        };
+        row["metrics"] = metrics.iter().map(metric).collect();
+    }
+    row
+}
+
+/// Changes a result with one version: it has no candidate and no comparison, and the 99% range of
+/// its median.
+pub fn show_one_version(out: &mut Value, receipt: &Value) {
+    if !crate::is_one_version(receipt) {
+        return;
+    }
+    if let Some(out) = out.as_object_mut() {
+        out.remove("candidate");
+        out.remove("comparison");
+    }
+    let verdict = &receipt["verdict"];
+    let (low, high) = (
+        &verdict["median_ci99_low_ms"],
+        &verdict["median_ci99_high_ms"],
+    );
+    out["baseline"]["confidence_99"] = match low.is_number() {
+        true => json!({"low_ms": low, "high_ms": high}),
+        false => Value::Null,
+    };
+    for origin in ["project", "library", "kernel", "unknown"] {
+        let row = out.pointer_mut(&format!("/profiling/time_by_origin/{origin}"));
+        if let Some(row) = row.and_then(Value::as_object_mut) {
+            row.remove("candidate_ms");
+        }
+    }
 }
 
 fn case_row(case: &Value) -> Value {
@@ -187,6 +236,10 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         "only_in_one_version": one_side,
         "shown": shown,
     });
+    let one_version = rows.iter().all(|r| r.get("candidate_ns").is_none());
+    if one_version {
+        summary = json!({"total": total.max(rows.len()), "shown": shown});
+    }
     if skipped > 0 {
         summary["skipped"] = json!(skipped);
     }
@@ -195,14 +248,20 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         .filter_map(|r| r["metrics"].as_array())
         .flatten()
         .collect();
-    if !metrics.is_empty() {
+    if !metrics.is_empty() && !one_version {
         let count = |word: &str| metrics.iter().filter(|m| m["verdict"] == word).count();
         summary["metrics"] = json!({"better": count("Better"), "worse": count("Worse")});
     }
     if shown < total {
-        summary["notice"] = json!(
-            "The list starts with the cases that only one version has or that a version skipped, then the largest changes. For all cases, use `verdict results <run_id> --cases --json`, or `verdict_results` with `cases: true`."
-        );
+        let order = match one_version {
+            true => "",
+            false => {
+                "The list starts with the cases that only one version has or that a version skipped, then the largest changes. "
+            }
+        };
+        summary["notice"] = json!(format!(
+            "{order}For all cases, use `verdict results <run_id> --cases --json`, or `verdict_results` with `cases: true`."
+        ));
     }
     let mut rows = rows;
     if shown < rows.len() {
@@ -312,6 +371,11 @@ pub fn set_next_step(out: &mut Value) {
                 "The measured times are valid, but the benchmark can tell more. {} Do you want me to improve it?",
                 advice.join(" ")
             ),
+        })
+    } else if out.get("candidate").is_none() {
+        json!({
+            "action": "report_result",
+            "reason": "Verdict found no problem in this run. Report the median time, its 99% range and the report link. To find out if a change is faster, run both versions in one command. Do not compare the times of two runs.",
         })
     } else {
         json!({

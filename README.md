@@ -40,10 +40,12 @@ verdict bench main . --rounds 10    # compare main with the files in your folder
 
 The CLI prints the result and a link to a private report.
 
+To measure one version on its own, name only that version: `verdict bench main`. You get its time and its profile, without a comparison.
+
 Some things that are good to know before you start:
 
-- **Rounds.** Verdict runs both versions again in every round. The default is 10. More rounds can show a smaller change.
-- **Your code.** Verdict uploads both versions to run them. It uploads the files that are in Git, and leaves out the files that Git ignores. [See what it uploads](https://verdict.build/docs/privacy).
+- **Rounds.** Verdict runs each version again in every round. The default is 10. More rounds can show a smaller change.
+- **Your code.** Verdict uploads the versions to run them. It uploads the files that are in Git, and leaves out the files that Git ignores. [See what it uploads](https://verdict.build/docs/privacy).
 - **Cost.** Runs use the credits of your plan, and the Free plan gives you new credits every month. To limit what a command can cost, add for example `--max-usd 0.20`.
 - **Trying it out.** Add `--local` to test your commands on your own computer first. This uploads nothing and costs nothing.
 

@@ -72,16 +72,16 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Compare two or more versions of your code and see which one is faster.
+    /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes\n  verdict bench . --vary JSON_LIBRARY=simdjson,yyjson    One version with two settings"
+        after_help = "Examples:\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes\n  verdict bench . --vary JSON_LIBRARY=simdjson,yyjson    One version with two settings"
     )]
     Bench {
-        /// The version to compare with: a branch, tag or commit, `.` for your current files, or the path of a worktree.
+        /// The version to compare with, or the only version to measure: a branch, tag or commit, `.` for your current files, or the path of a worktree.
         #[arg(value_name = "BASE")]
         base: String,
-        /// The version to test, written in the same way. You can list more than one.
-        #[arg(value_name = "CANDIDATE", required_unless_present = "vary")]
+        /// The version to test, written in the same way. You can list more than one. Without it, the run measures only BASE.
+        #[arg(value_name = "CANDIDATE")]
         candidates: Vec<String>,
         /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
         #[arg(long)]
@@ -128,7 +128,7 @@ enum Cmd {
         /// Start the run, print its ID and return immediately.
         #[arg(long, visible_alias = "no-wait")]
         detach: bool,
-        /// How many times to run both versions. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(long)]
         rounds: Option<u32>,
         /// How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: `log_retention` in `verdict.toml`, or the default of your plan.
@@ -1031,6 +1031,11 @@ fn sanitize_run_json(j: &Value) -> Value {
         "created_at": j["created_at"],
         "created_at_iso": j["created_at"].as_i64().map(verdict_cli::iso_utc),
     });
+    if head.is_empty()
+        && let Some(obj) = obj.as_object_mut()
+    {
+        obj.remove("candidate");
+    }
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
     }
@@ -2325,6 +2330,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
 
+            // Without a candidate, the run measures the base on its own.
+            let one_version = candidates.is_empty() && vary.is_none();
+            if one_version && gate.is_some() {
+                return Err(
+                    "`--fail-on-regression` and `--fail-on-metric` compare two versions. Add a candidate, for example `verdict bench main .`."
+                        .into(),
+                );
+            }
+
             // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
             let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
             let mut duplicate_candidates: Vec<String> = Vec::new();
@@ -2463,6 +2477,14 @@ fn run(cli: Cli) -> Result<(), String> {
             // The files with the settings of `--vary`. The folder goes away at the end of the run.
             let settings_dir;
             let (base_target, candidate_targets): (Side, Vec<Side>) = match &vary {
+                // The upload has the only version two times, and git stores its files one time.
+                None if one_version => (
+                    version(&cfg.base),
+                    vec![Side {
+                        label: String::new(),
+                        ..version(&cfg.base)
+                    }],
+                ),
                 None => (
                     version(&cfg.base),
                     deduped_candidates.iter().map(|raw| version(raw)).collect(),
@@ -2489,10 +2511,12 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             if interactive {
-                let target_desc = if candidate_targets.len() == 1 {
-                    candidate_targets[0].label().to_string()
+                let target_desc = if one_version {
+                    String::new()
+                } else if candidate_targets.len() == 1 {
+                    format!(" vs {}", candidate_targets[0].label())
                 } else {
-                    format!("{} candidates", candidate_targets.len())
+                    format!(" vs {} candidates", candidate_targets.len())
                 };
                 let prof_desc = profile
                     .as_deref()
@@ -2516,7 +2540,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 let local_desc = if *local { " · local" } else { "" };
                 let cfg_line = format!(
-                    "✓ Config      {} vs {} · {}{}{}{}{}",
+                    "✓ Config      {}{} · {}{}{}{}{}",
                     base_target.label(),
                     target_desc,
                     fmt_cores(cfg.cores),
@@ -2551,8 +2575,9 @@ fn run(cli: Cli) -> Result<(), String> {
             for (idx, target) in candidate_targets.iter().enumerate() {
                 let label = target.label();
                 if tty {
+                    let and = if one_version { "" } else { " & " };
                     safe_eprint(&format!(
-                        "\r\x1b[2K▸ Packaging   {} & {label}...",
+                        "\r\x1b[2K▸ Packaging   {}{and}{label}...",
                         base_target.label()
                     ));
                 }
@@ -2620,6 +2645,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     safe_eprintln(&pkg_line);
                     bench_header_lines.push(pkg_line);
                     if vary.is_none()
+                        && !one_version
                         && !target.target.is_worktree()
                         && !base_target.target.is_worktree()
                         && art.base_commit_sha == art.head_commit_sha
@@ -2757,9 +2783,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         },
                     )?;
                     out.push(FinishedCandidate {
-                        label: prep.label,
+                        label: prep.label.clone(),
                         job: json!({
                             "id": Value::Null,
+                            "head_ref": prep.label,
                             "status": "succeeded",
                             "status_reason": "",
                             "charged_microusd": 0,
@@ -2795,7 +2822,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mb = (prep.bundle_bytes.len() as f64) / (1024.0 * 1024.0);
                         return Err(format!(
                             "The packaged code of `{}` is {mb:.1} MiB. The upload limit is 2 GiB. Add large files to `exclude` in `verdict.toml`.",
-                            prep.label
+                            if one_version {
+                                base_target.label()
+                            } else {
+                                &prep.label
+                            }
                         ));
                     }
                     if !*as_json && !prep.art.skipped_submodules.is_empty() {
@@ -2844,7 +2875,12 @@ fn run(cli: Cli) -> Result<(), String> {
                         return Err("Benchmark cancelled (Ctrl-C).".into());
                     }
                     if tty {
-                        eprint!("\r\x1b[2K▸ Submitting  {}...", prep.label);
+                        let name = if one_version {
+                            base_target.label()
+                        } else {
+                            &prep.label
+                        };
+                        eprint!("\r\x1b[2K▸ Submitting  {name}...");
                         let _ = io::stderr().flush();
                     }
                     let idem = format!("cli-{}-{run_stamp}-{idx}", std::process::id());
@@ -2856,10 +2892,11 @@ fn run(cli: Cli) -> Result<(), String> {
                                 "repo": repo_name,
                                 "base_ref": prep.art.base_ref_in_bundle,
                                 "base_commit_sha": prep.art.base_commit_sha,
-                                "head_commit_sha": prep.art.head_commit_sha,
+                                "head_commit_sha": if one_version { "" } else { &prep.art.head_commit_sha },
                                 "base_dirty": prep.art.base_dirty,
                                 "base_label": base_target.label(),
-                                "head_ref": prep.art.head_ref_in_bundle,
+                                // Empty: the run measures only the base.
+                                "head_ref": if one_version { "" } else { &prep.art.head_ref_in_bundle },
                                 "head_label": prep.label,
                                 "batch_id": batch_id,
                                 "batch_size": batch_size,
@@ -2953,21 +2990,22 @@ fn run(cli: Cli) -> Result<(), String> {
                     if *as_json {
                         if submitted.len() == 1 {
                             let (prep, jid) = &submitted[0];
-                            safe_println(
-                                &serde_json::to_string_pretty(&json!({
-                                    "run_id": jid,
-                                    "status": "queued",
-                                    "repo": repo_name,
-                                    "baseline": base_target.label(),
-                                    "candidate": prep.label,
-                                    "cores": cfg.cores,
-                                    "rounds": effective_rounds,
-                                    "report_url": format!("https://verdict.build/r/{jid}"),
-                                    "report_access": "private",
-                                    "bundle": { "skipped_submodules": prep.art.skipped_submodules },
-                                }))
-                                .unwrap(),
-                            );
+                            let mut out = json!({
+                                "run_id": jid,
+                                "status": "queued",
+                                "repo": repo_name,
+                                "baseline": base_target.label(),
+                                "candidate": prep.label,
+                                "cores": cfg.cores,
+                                "rounds": effective_rounds,
+                                "report_url": format!("https://verdict.build/r/{jid}"),
+                                "report_access": "private",
+                                "bundle": { "skipped_submodules": prep.art.skipped_submodules },
+                            });
+                            if one_version && let Some(out) = out.as_object_mut() {
+                                out.remove("candidate");
+                            }
+                            safe_println(&serde_json::to_string_pretty(&out).unwrap());
                         } else {
                             let runs: Vec<Value> = submitted
                                 .iter()
@@ -5281,6 +5319,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         verdict_cli::details::add_cases(&mut out, rows, total, false);
     }
+    verdict_cli::details::show_one_version(&mut out, r);
     verdict_cli::details::set_next_step(&mut out);
     out
 }
@@ -5436,6 +5475,9 @@ fn fmt_delta_word(pct: f64) -> String {
 /// The result of a run in the run list: the change, or the status of a run without a result.
 fn run_result(job: &Value) -> String {
     let r = &job["result"];
+    if r["verdict_label"] == "Measured" {
+        return fmt_duration_ms(r["base_median_ms"].as_f64().unwrap_or(0.0));
+    }
     let Some(delta) = r["delta_pct"].as_f64() else {
         return job["status"].as_str().unwrap_or("-").to_string();
     };
@@ -6139,6 +6181,16 @@ impl Drop for InlineLogView {
 }
 
 /// Resolve human-friendly baseline and candidate labels from job metadata or receipt refs.
+/// The time of a run with one version, for example `12.30 ms (99% confidence: 12.20 ms to 12.40 ms)`.
+fn one_version_summary(verdict: &Value) -> String {
+    let ms = |key: &str| verdict[key].as_f64().map(fmt_duration_ms);
+    let median = ms("base_median_ms").unwrap_or_default();
+    match (ms("median_ci99_low_ms"), ms("median_ci99_high_ms")) {
+        (Some(low), Some(high)) => format!("{median} (99% confidence: {low} to {high})"),
+        _ => median,
+    }
+}
+
 fn resolve_summary_labels(job: Option<&Value>, receipt: &Value) -> (String, String) {
     let base = job
         .and_then(|j| j["base_label"].as_str())
@@ -6186,8 +6238,17 @@ fn print_human_run_summary(
 ) {
     let base_short = truncate_display_label(base_label, 22);
     let head_short = truncate_display_label(head_label, 22);
-    let base_row = format!("Baseline ({base_short})");
-    let cand_row = format!("Candidate ({head_short})");
+    let one = receipt.is_some_and(verdict_cli::is_one_version);
+    let base_row = if one {
+        "Version".to_string()
+    } else {
+        format!("Baseline ({base_short})")
+    };
+    let cand_row = if one {
+        String::new()
+    } else {
+        format!("Candidate ({head_short})")
+    };
     let col_w = base_row
         .chars()
         .count()
@@ -6225,13 +6286,19 @@ fn print_human_run_summary(
             Some("user_cancelled" | "cancelled") => None,
             // More rounds do not fix a weak benchmark: the warning above says what does.
             _ if !weak.is_empty() => None,
+            _ if one && completed_r >= 8 => None,
+            _ if one => Some("Run again with `--rounds 10` to get the 99% range.".into()),
             _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
         };
         let mark = if footnote.is_some() { "*" } else { "" };
         safe_println(&format!(
             "{:<col_w$}{}{mark}",
             "Result",
-            fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
+            if one {
+                one_version_summary(v)
+            } else {
+                fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r)
+            }
         ));
         if let Some(reason) = partial_reason {
             let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
@@ -6243,8 +6310,12 @@ fn print_human_run_summary(
                 friendly_stop_reason(reason)
             ));
         }
-        safe_println(&format!("{:<col_w$}{}", base_row, fmt_duration_ms(base_ms)));
-        safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+        if one {
+            safe_println(&format!("{base_row:<col_w$}{base_short}"));
+        } else {
+            safe_println(&format!("{:<col_w$}{}", base_row, fmt_duration_ms(base_ms)));
+            safe_println(&format!("{:<col_w$}{}", cand_row, fmt_duration_ms(head_ms)));
+        }
         if let Some(line) = verdict_cli::instructions_summary(v) {
             safe_println(&format!("{:<col_w$}{line}", "Instructions"));
         }
@@ -6262,6 +6333,10 @@ fn print_human_run_summary(
                     "wait_idle" => "wait",
                     other => other,
                 };
+                if one {
+                    parts.push(format!("{label} {}", fmt_duration_ms(b)));
+                    continue;
+                }
                 parts.push(format!(
                     "{label} {} -> {} ({})",
                     fmt_duration_ms(b),
@@ -6284,6 +6359,15 @@ fn print_human_run_summary(
                 let b = s["base_ms"].as_f64().unwrap_or(0.0);
                 let h = s["head_ms"].as_f64().unwrap_or(0.0);
                 let d = s["delta_pct"].as_f64().unwrap_or(0.0);
+                if one {
+                    let name = truncate_display_label(sym, 38);
+                    safe_println(&format!(
+                        "{:<col_w$}  {name:<38} {}",
+                        "",
+                        fmt_duration_ms(b)
+                    ));
+                    continue;
+                }
                 safe_println(&format!(
                     "{:<col_w$}  {:<38} {} -> {} ({})",
                     "",
@@ -6349,6 +6433,21 @@ fn print_cases(rows: &[Value], all: bool) {
     let shown = if all { rows.len() } else { rows.len().min(20) };
     for row in &rows[..shown] {
         let ms = |key: &str| row[key].as_f64().map(fmt_ns);
+        if row.get("candidate_ns").is_none() {
+            let result = match (ms("baseline_ns"), row["baseline_skipped"].as_str()) {
+                (Some(time), _) => time,
+                (None, Some(why)) => format!("skipped: {why}"),
+                (None, None) => "-".into(),
+            };
+            safe_println(&format!(
+                "  {}\n    {result}",
+                row["name"].as_str().unwrap_or_default()
+            ));
+            for metric in row["metrics"].as_array().into_iter().flatten() {
+                safe_println(&format!("    {}", metric_line(metric)));
+            }
+            continue;
+        }
         let skips: Vec<String> = [
             ("baseline_skipped", "baseline"),
             ("candidate_skipped", "candidate"),
@@ -6410,6 +6509,10 @@ fn metric_line(metric: &Value) -> String {
             format!("{number} {unit}").trim_end().to_string()
         }
     };
+    if metric.get("candidate").is_none() {
+        let name = metric["name"].as_str().unwrap_or_default();
+        return format!("{name}: {}", value(&metric["baseline"]));
+    }
     let change = metric["delta_pct"]
         .as_f64()
         .map(|pct| format!(" ({pct:+.1}%)"))

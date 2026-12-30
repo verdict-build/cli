@@ -301,6 +301,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         crate::details::add_cases(&mut out, rows, total, false);
     }
+    crate::details::show_one_version(&mut out, r);
     crate::details::set_next_step(&mut out);
     out
 }
@@ -406,6 +407,11 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "created_at": job["created_at"],
         "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
+    if head.is_empty()
+        && let Some(obj) = obj.as_object_mut()
+    {
+        obj.remove("candidate");
+    }
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);
     }
@@ -956,18 +962,17 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Compare two or more versions of the code, or settings of one version (`vary`), and find out which one is faster. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
+            "Compare two or more versions of the code, or settings of one version (`vary`), and find out which one is faster. With only `base`, it measures that version on its own. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
                     "repo_path": {"type": "string", "description": "Absolute path of the Git repository."},
-                    "base": {"type": "string", "description": "The version to compare with: a branch, tag or commit, `.` for the current files, or the path of a worktree."},
+                    "base": {"type": "string", "description": "The version to compare with, or the only version to measure: a branch, tag or commit, `.` for the current files, or the path of a worktree."},
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": "The versions to test, written in the same way as `base`. Each one is a separate run. Required, unless you use `vary`."
+                        "description": "The versions to test, written in the same way as `base`. Each one is a separate run. Without `candidates` and `vary`, the run measures only `base`: its time, its cases and its profile."
                     },
                     "vary": {"type": "string", "description": "Compare settings of one version, as `NAME=VALUE1,VALUE2`. The build and the benchmark get the variable `NAME`. The first value is the baseline, and each other value is a separate run. Use this without `candidates`. Example: `JSON_LIBRARY=simdjson,rapidjson`."},
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
@@ -986,7 +991,7 @@ fn tool_definitions() -> Vec<Tool> {
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. Default: the name of the folder."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run both versions. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Several candidates share the limit equally. Default: no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
@@ -1295,11 +1300,6 @@ fn dispatch_tool(
                     ));
                 };
                 cands.push(s.to_string());
-            }
-            if cands.is_empty() && vary.is_none() {
-                return Err(ToolDispatchErr::ToolError(
-                    "`candidates` must have at least one item.".into(),
-                ));
             }
             let exe = std::env::current_exe().map_err(|e| {
                 ToolDispatchErr::ToolError(format!("Could not find the `verdict` program: {e}"))
@@ -1848,9 +1848,11 @@ fn dispatch_tool(
                 && let Ok(receipt) = api.get_json::<Value>(&format!("/v1/receipts/{slug}"))
             {
                 let clean = format_clean_receipt_json(&receipt);
-                summary["comparison"] = clean["comparison"].clone();
                 summary["baseline_median_ms"] = clean["baseline"]["median_ms"].clone();
-                summary["candidate_median_ms"] = clean["candidate"]["median_ms"].clone();
+                if !crate::is_one_version(&receipt) {
+                    summary["comparison"] = clean["comparison"].clone();
+                    summary["candidate_median_ms"] = clean["candidate"]["median_ms"].clone();
+                }
                 summary["checks"] = clean["checks"].clone();
             }
             Ok(summary)

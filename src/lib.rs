@@ -138,12 +138,20 @@ pub fn profile_label(profile_level: &Value) -> Option<&'static str> {
     }
 }
 
+/// True for a run, a receipt or a result with one version: nothing is compared.
+pub fn is_one_version(run: &Value) -> bool {
+    run["head_ref"].as_str() == Some("")
+}
+
 /// The `build` object of a run in JSON output: the time of each side and the cache state.
 /// `None` when the run has no build data.
 pub fn build_json(job: &Value) -> Option<Value> {
     let hit = job["build_cache_hit"].as_bool();
     if !job["build_base_ms"].is_number() && !job["build_head_ms"].is_number() && hit.is_none() {
         return None;
+    }
+    if is_one_version(job) {
+        return Some(json!({"baseline_ms": job["build_base_ms"], "cache_hit": hit}));
     }
     let mut build = json!({
         "baseline_ms": job["build_base_ms"],
@@ -308,6 +316,10 @@ fn mark_zero_sides(entries: &Value) -> Value {
     };
     let mark = |entry: &Value| {
         let mut e = entry.clone();
+        // A run with one version has no second time, so nothing is new or gone.
+        if entry.get("head_ms").is_none() {
+            return e;
+        }
         let is_zero = |key: &str| entry[key].as_f64() == Some(0.0);
         match (is_zero("base_ms"), is_zero("head_ms")) {
             (true, false) => {
@@ -384,6 +396,9 @@ fn fmt_count(n: f64) -> String {
 /// The count shows the work that the benchmark did. It does not change with the machine.
 pub fn instructions_summary(verdict: &serde_json::Value) -> Option<String> {
     let base = median_count(&verdict["base_instructions"])?;
+    if verdict["verdict_label"] == "Measured" {
+        return Some(fmt_count(base));
+    }
     let head = median_count(&verdict["head_instructions"])?;
     if base <= 0.0 {
         return None;

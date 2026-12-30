@@ -335,6 +335,24 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}]
             }),
         ),
+        ("GET", "/v1/jobs/run_one") => (
+            200,
+            json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_one", "created_at": 0,
+                "base_ref": "main", "head_ref": "", "base_label": "main", "head_label": "", "build_base_ms": 5.0, "build_cache_hit": false}),
+        ),
+        ("GET", "/v1/receipts/run_one") => (
+            200,
+            json!({
+                "slug": "run_one", "base_ref": "main", "head_ref": "", "bench_cmd": "./kv.test", "hardware": {},
+                "verdict": {"verdict_label": "Measured", "completed_rounds": 10, "total_rounds": 10, "base_median_ms": 1234.5,
+                    "median_ci99_low_ms": 1230.0, "median_ci99_high_ms": 1240.0, "base_samples_ms": [1234.5], "base_instructions": [2000000]},
+                "categories": [{"category": "user_compute", "base_ms": 1200.0}, {"category": "wait_idle", "base_ms": 0.0}],
+                "symbols": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
+                "project_functions": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
+                "cases": [{"name": "Get", "base_ns": 200.0, "rounds": 10, "metrics": [{"name": "allocs", "unit": "", "better": "lower", "base": 3.0, "rounds": 10}]}],
+                "cases_total": 1, "checks": []
+            }),
+        ),
         ("GET", "/v1/jobs/run_cases/raw-logs/stream") => {
             let mut log = String::from("=== build (baseline) ===\ngo version go1.27.5\n");
             for round in 1..=10 {
@@ -1071,9 +1089,6 @@ fn vary_compares_settings_of_one_version() {
     // Only one of the two ways to name the candidates.
     let both = ["bench", "main", "opt", "--vary", "LIB=a,b"];
     assert!(!run_verdict(api, TOKEN_PRO, &repo, &both).status.success());
-    let neither = run_verdict(api, TOKEN_PRO, &repo, &["bench", "main"]);
-    assert!(stderr_of(&neither).contains("<CANDIDATE>"));
-
     let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
     let text = stdout_of(&image);
     assert!(
@@ -1082,6 +1097,64 @@ fn vary_compares_settings_of_one_version() {
     );
     let old = run_verdict(api, TOKEN_PRO, &repo, &["image", "2020-01-01-00000000"]);
     assert!(stderr_of(&old).contains("No image found with version"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn one_version_runs_without_a_comparison() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-one-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+
+    let args = ["bench", "main", "--detach", "--json"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let queued: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
+    assert_eq!(queued["baseline"], "main");
+    assert!(queued.get("candidate").is_none(), "{queued}");
+    let job = {
+        let posts = posts.lock().unwrap();
+        let mut jobs = posts.iter().filter(|(path, _)| path == "/v1/jobs");
+        let job = jobs.next().unwrap().1.clone();
+        assert!(jobs.next().is_none());
+        job
+    };
+    assert_eq!(job["base_label"], "main");
+    for empty in ["head_ref", "head_label", "head_commit_sha"] {
+        assert_eq!(job[empty], "", "{empty}");
+    }
+
+    let gate = ["bench", "main", "--fail-on-regression"];
+    let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
+    assert!(gate.contains("compare two versions"), "{gate}");
+
+    let text = stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["results", "run_one"]));
+    for part in [
+        "1.23 s (99% confidence: 1.23 s to 1.24 s)",
+        "user 1.20 s",
+        "2.0 million",
+        "Get\n    200.0 ns\n    allocs: 3\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for part in ["->", "→", "andidate", "aseline", "faster", "gone"] {
+        assert!(!text.contains(part), "{part}: {text}");
+    }
+    let args = ["results", "run_one", "--json"];
+    let json: Value =
+        serde_json::from_str(&stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &args))).unwrap();
+    assert_eq!(json["baseline"]["confidence_99"]["low_ms"], 1230.0);
+    assert_eq!(
+        json["cases_summary"],
+        serde_json::json!({"total": 1, "shown": 1})
+    );
+    assert_eq!(json["next_step"]["action"], "report_result");
+    let raw = json.to_string();
+    for part in ["candidate", "comparison", "delta_pct", "\"change\""] {
+        assert!(!raw.contains(part), "{part}: {raw}");
+    }
     let _ = fs::remove_dir_all(&tmp);
 }
 

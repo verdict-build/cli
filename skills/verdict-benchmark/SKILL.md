@@ -6,7 +6,7 @@ license: MIT
 
 # Benchmark with Verdict
 
-Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
+Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). It can also measure one version on its own. A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
 
 When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
@@ -40,6 +40,7 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
 - `--env KEY=VALUE` sets a variable for `build` and `bench` on both versions, for example the amount of work.
 - `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions. To use it in each run, add `mount = ["<path>:<subdir>"]` to `verdict.toml`. That path starts at the root of the repository.
 - `--vary NAME=a,b,c` compares settings of one version, for example a library, a runtime or an option: `verdict bench . --vary JSON_LIBRARY=simdjson,rapidjson`. The build and the benchmark read the variable `NAME`. The first value is the baseline. Name one version and no candidate.
+- `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
 - `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
