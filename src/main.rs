@@ -23,6 +23,7 @@ use verdict_cli::local_run::{
     TempWorkspace, detect_local_cpu_model, local_host_warning, run_local,
 };
 use verdict_cli::mcp;
+use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{
     PROFILE_MISSING, comparison_url, errln, errp, is_about_benchmark, is_advice, is_final, outln,
@@ -135,6 +136,13 @@ enum Cmd {
             value_name = "LOCAL_PATH:SUBDIR"
         )]
         mounts: Vec<String>,
+        /// Keep a file or folder that the build or the benchmark writes, for example `work/results`. Get it with `verdict artifacts`. You can use this option more than once.
+        #[arg(
+            help_heading = "Build and benchmark",
+            long = "artifact",
+            value_name = "PATH"
+        )]
+        artifacts: Vec<String>,
         /// Set an environment variable for the build and the benchmark. All versions get the same value. You can use this option more than once. Do not use it for secrets, because the report shows the value.
         #[arg(
             help_heading = "Build and benchmark",
@@ -214,7 +222,7 @@ enum Cmd {
     },
     /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n  max_usd        The most that one command can cost, in US dollars (default: none)\n  baseline       What `verdict bench` compares with: a `name` and its `env`. To change it, edit the file\n  candidates     What `verdict bench` tests: a name and its `env` for each one. To change them, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n  artifacts      Files of the run to keep, the same as `--artifact`. To change this list, edit the file\n  max_usd        The most that one command can cost, in US dollars (default: none)\n  baseline       What `verdict bench` compares with: a `name` and its `env`. To change it, edit the file\n  candidates     What `verdict bench` tests: a name and its `env` for each one. To change them, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
@@ -313,6 +321,23 @@ enum Cmd {
         /// Do not show the result after the log.
         #[arg(long)]
         no_summary: bool,
+    },
+    /// Download the files that a run kept.
+    #[command(
+        after_help = "A run keeps the files that you name with `verdict bench --artifact <PATH>` or with `artifacts` in `verdict.toml`. Each version gets its own folder.\n\nExamples:\n  verdict artifacts run_9f0d39a5c5                       Download the files into the folder `run_9f0d39a5c5`\n  verdict artifacts run_9f0d39a5c5 --output results      Download the files into the folder `results`\n  verdict artifacts run_9f0d39a5c5 --side candidate      Only the files of the candidates\n  verdict artifacts run_9f0d39a5c5 --list                Show the sizes and download nothing"
+    )]
+    Artifacts {
+        /// Run ID, for example `run_9f0d39a5c5`.
+        run_id: String,
+        /// Folder for the files. Default: a new folder with the run ID as its name.
+        #[arg(long, short, value_name = "FOLDER")]
+        output: Option<PathBuf>,
+        /// Get only the files of one side: `baseline` or `candidate`. With several candidates, `candidate 2` is the second one in your command.
+        #[arg(long)]
+        side: Option<String>,
+        /// Show what the run kept and download nothing.
+        #[arg(long, conflicts_with = "output")]
+        list: bool,
     },
     /// Create a public link to a report, or revoke one.
     #[command(
@@ -944,48 +969,6 @@ fn is_valid_run_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
-/// Strip ANSI CSI/OSC escape sequences and raw C0 control chars (preserving `\n`, `\r`, `\t`)
-/// so hostile benchmark output cannot manipulate the user's terminal via `verdict logs`.
-fn strip_terminal_escapes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    for ch in chars.by_ref() {
-                        if ('@'..='~').contains(&ch) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(ch) = chars.next() {
-                        if ch == '\x07' {
-                            break;
-                        }
-                        if ch == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            }
-        } else if c.is_control() && !matches!(c, '\n' | '\r' | '\t') {
-            continue;
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 fn parse_max_usd_microusd(usd: f64) -> Result<u64, String> {
     if !usd.is_finite() || usd <= 0.0 {
         return Err("Invalid `--max-usd`: use an amount of more than 0.".into());
@@ -1170,6 +1153,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                     if !cfg.mount.is_empty() {
                         outln!("{:<15}{}", "mount", cfg.mount.join(", "));
+                    }
+                    if !cfg.artifacts.is_empty() {
+                        outln!("{:<15}{}", "artifacts", cfg.artifacts.join(", "));
                     }
                     if let Some(usd) = cfg.max_usd {
                         outln!("{:<15}{usd}", "max_usd");
@@ -2112,6 +2098,7 @@ fn run(cli: Cli) -> Result<(), String> {
             bench,
             bench_file,
             mounts,
+            artifacts,
             env,
             repo,
             cores,
@@ -2247,6 +2234,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 .collect::<Result<_, _>>()?;
             all_mounts.extend(flag_mounts);
             let mut cfg = cfg;
+            for path in artifacts {
+                if !cfg.artifacts.contains(path) {
+                    cfg.artifacts.push(path.clone());
+                }
+            }
             cfg.bench = verdict_cli::with_env(env, &cfg.bench)?;
             if !cfg.build.trim().is_empty() {
                 cfg.build = verdict_cli::with_env(env, &cfg.build)?;
@@ -2574,6 +2566,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("✓ Mounts      {} (from verdict.toml)", cfg.mount.join(", "));
                     errln!("{}", line);
                 }
+                if !cfg.artifacts.is_empty() {
+                    let line = if *local {
+                        "⚠ Note        A local run does not keep the files of `artifacts`.".into()
+                    } else {
+                        format!("✓ Files       keeps {}", cfg.artifacts.join(", "))
+                    };
+                    errln!("{}", line);
+                }
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     let tip_line = format!("⚠ Tip         {tip}");
                     errln!("{}", tip_line);
@@ -2656,7 +2656,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            let (job, results, share) = if *local {
+            let (job, results, share, kept) = if *local {
                 let cpu_model = detect_local_cpu_model();
                 let total_start = Instant::now();
                 let mut last_non_tty_line = String::new();
@@ -2799,7 +2799,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .into_iter()
                     .zip(receipts)
                     .collect();
-                (job, results, None)
+                (job, results, None, None)
             } else {
                 let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
 
@@ -2879,6 +2879,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "build_cmd": cfg.build,
                             "bench_cmd": cfg.bench,
                             "locked_paths": [],
+                            "artifacts": cfg.artifacts,
                             // Internal test switch: sends the run to machines of one type.
                             // Customers do not set it; `default` matches each machine.
                             "hardware_profile": std::env::var("VERDICT_HARDWARE_PROFILE")
@@ -2968,6 +2969,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         outln!("Status      queued");
                         outln!("Follow      verdict logs -f {job_id}");
                         outln!("Results     verdict results {job_id}");
+                        if !cfg.artifacts.is_empty() {
+                            outln!("Files       verdict artifacts {job_id}");
+                        }
                         if several {
                             outln!("Comparison  {}", comparison_url(&job_id));
                         }
@@ -3323,7 +3327,10 @@ fn run(cli: Cli) -> Result<(), String> {
                     )?),
                     None => None,
                 };
-                (final_job, results, share)
+                // The result is complete without the files, so an error here does not fail the run.
+                let kept = (!cfg.artifacts.is_empty())
+                    .then(|| verdict_cli::artifacts::list(&api, &job_id));
+                (final_job, results, share, kept)
             };
 
             if *as_json {
@@ -3358,9 +3365,24 @@ fn run(cli: Cli) -> Result<(), String> {
                         out["share"]["card_svg_url"] = link["card_svg_url"].clone();
                     }
                 }
+                match &kept {
+                    Some(Ok(listing)) => out["artifacts"] = listing["artifacts"].clone(),
+                    Some(Err(e)) => out["artifacts_error"] = json!(e),
+                    None => {}
+                }
                 outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 print_run(&job, &results, share.as_ref(), true);
+                if let Some(kept) = &kept {
+                    outln!();
+                    match kept {
+                        Ok(listing) => print_artifacts(listing),
+                        Err(e) => errln!("⚠ {e}"),
+                    }
+                    if let Some(id) = job["id"].as_str() {
+                        outln!("Get the files with `verdict artifacts {id}`.");
+                    }
+                }
             }
             run_outcome(&job, &results, || {
                 let versions = results
@@ -3740,6 +3762,38 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
             outcome
+        }
+        Cmd::Artifacts {
+            run_id,
+            output,
+            side,
+            list,
+        } => {
+            use verdict_cli::artifacts;
+            if !is_valid_run_id(run_id) {
+                return Err("Invalid run ID.".into());
+            }
+            let (api, _) = resolve_client(&cli)?;
+            let mut listing = artifacts::list(&api, run_id)?;
+            if let Some(side) = side {
+                artifacts::select(&mut listing, side)?;
+            }
+            if !*list {
+                let folder = output.clone().unwrap_or_else(|| PathBuf::from(run_id));
+                artifacts::download(&api, run_id, &mut listing, &folder)?;
+            }
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&listing).unwrap());
+            } else {
+                print_artifacts(&listing);
+            }
+            let missing = artifacts::rows(&listing)
+                .iter()
+                .any(|row| artifacts::problem(row).is_some());
+            if missing && !*list {
+                return Err("Some files are missing.".into());
+            }
+            Ok(())
         }
         Cmd::Logs {
             run_id,
@@ -4948,6 +5002,25 @@ fn fmt_cores(n: u32) -> String {
         "1 core".into()
     } else {
         format!("{n} cores")
+    }
+}
+
+/// One line for each version: its size, its folder on this computer and what is missing.
+fn print_artifacts(listing: &Value) {
+    use verdict_cli::artifacts;
+    for row in artifacts::rows(listing) {
+        let text = |key: &str| strip_terminal_escapes(row[key].as_str().unwrap_or(""));
+        let size = match row["status"].as_str() {
+            Some("ready") => fmt_bytes(row["size_bytes"].as_u64().unwrap_or(0)),
+            _ => "no files".into(),
+        };
+        outln!("{:<13} {size:>9}  {}", text("folder"), text("name"));
+        if row["path"].is_string() {
+            outln!("  {}", text("path"));
+        }
+        if let Some(problem) = artifacts::problem(row) {
+            outln!("  ⚠ {problem}");
+        }
     }
 }
 

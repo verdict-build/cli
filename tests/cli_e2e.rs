@@ -74,6 +74,29 @@ fn spawn_mock_api() -> (SocketAddr, Arc<AtomicUsize>, PostLog) {
     (addr, uploaded_bytes, posts)
 }
 
+/// The archive of one version: `work/results/times.csv` has the name of the side.
+fn files_archive(baseline: bool) -> Vec<u8> {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    let dir = std::env::temp_dir().join(format!("verdict-e2e-files-{}-{n}", std::process::id()));
+    fs::create_dir_all(dir.join("work/results")).unwrap();
+    let text = if baseline {
+        "baseline\n"
+    } else {
+        "candidate\n"
+    };
+    fs::write(dir.join("work/results/times.csv"), text).unwrap();
+    let out = Command::new("tar")
+        .args(["-czf", "-", "-C"])
+        .arg(&dir)
+        .arg("work")
+        .output()
+        .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    assert!(out.status.success());
+    out.stdout
+}
+
 /// The additional usage object of the mock account.
 fn mock_usage(token: &str) -> Value {
     let (state, enabled, limit_usd, accrued) = match token {
@@ -436,6 +459,43 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "tools": [{"name": "GCC", "version": "13.3.0", "group": "C and C++"}],
                 "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}]}),
         ),
+        (
+            "GET",
+            "/v1/jobs/run_files/artifacts"
+            | "/v1/jobs/run_cut/artifacts"
+            | "/v1/jobs/job_mock_01/artifacts",
+        ) => {
+            let row = |position: u64, name: &str, error: Value| {
+                json!({"position": position, "name": name, "status": "ready", "size_bytes": 200, "error": error,
+                    "download_url": format!("/v1/jobs/run_files/artifacts/{position}")})
+            };
+            (
+                200,
+                json!({"run_id": "run_files", "paths": ["work/results", "cpu.prof"], "expires_at": null, "artifacts": [
+                    row(0, "main", Value::Null),
+                    row(1, "opt", json!("The run did not make `cpu.prof`.")),
+                ]}),
+            )
+        }
+        ("GET", p)
+            if p.starts_with("/v1/jobs/run_files/artifacts/")
+                || p.starts_with("/v1/jobs/run_cut/artifacts/") =>
+        {
+            let archive = files_archive(p.ends_with("/0"));
+            // `run_cut` loses the end of the archive.
+            let sent = if p.contains("run_cut") {
+                archive.len() - 10
+            } else {
+                archive.len()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {sent}\r\nx-verdict-artifact-bytes: {}\r\nConnection: close\r\n\r\n",
+                archive.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&archive[..sent]);
+            return;
+        }
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
@@ -1680,13 +1740,14 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 13 tools, with their titles, hints and input schemas.
+    // tools/list: the 14 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     assert_eq!(
         names,
         [
+            "verdict_artifacts",
             "verdict_balance",
             "verdict_bench",
             "verdict_cancel",
@@ -2115,4 +2176,103 @@ fn a_wait_that_ends_too_early_is_not_a_failed_run() {
     // The failure of a candidate shows while the run continues.
     assert!(text.contains("✗ Failed      broken: "), "{text}");
     assert!(text.contains("These runs continue: run_active."), "{text}");
+}
+
+#[test]
+fn a_run_keeps_files_and_the_user_gets_them() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-files-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let config = repo.join(".verdict/verdict.toml");
+    let saved = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{saved}artifacts = [\"work/results\"]\n")).unwrap();
+    let (api, _, posts) = spawn_mock_api();
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, &repo, args);
+    let read = |path: &Path| fs::read_to_string(path.join("work/results/times.csv"));
+
+    // The file and the option add up, and a path is there one time.
+    let bench = run(&[
+        "bench",
+        "main",
+        "opt",
+        "--artifact",
+        "cpu.prof",
+        "--artifact",
+        "work/results",
+    ]);
+    assert!(bench.status.success(), "{}", stderr_of(&bench));
+    let jobs: Vec<Value> = posts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path == "/v1/jobs")
+        .map(|(_, body)| body["artifacts"].clone())
+        .collect();
+    assert_eq!(jobs, [json!(["work/results", "cpu.prof"])]);
+    let text = stdout_of(&bench);
+    assert!(text.contains("The run did not make `cpu.prof`."), "{text}");
+    assert!(text.contains("`verdict artifacts job_mock_01`"), "{text}");
+
+    let listed = run(&["artifacts", "run_files", "--list", "--json"]);
+    assert!(listed.status.success(), "{}", stderr_of(&listed));
+    let listing: Value = serde_json::from_str(&stdout_of(&listed)).unwrap();
+    assert_eq!(listing["artifacts"][1]["folder"], "candidate");
+    assert!(listing["artifacts"][1].get("path").is_none());
+    assert!(!repo.join("run_files").exists());
+
+    // The complete version succeeds. A version with a missing path is an error, and its other
+    // files are there.
+    let one = run(&["artifacts", "run_files", "--side", "baseline"]);
+    assert!(one.status.success(), "{}", stderr_of(&one));
+    assert_eq!(
+        read(&repo.join("run_files/baseline")).unwrap(),
+        "baseline\n"
+    );
+    let all = run(&["artifacts", "run_files", "--output", "out"]);
+    assert_eq!(all.status.code(), Some(1));
+    assert_eq!(read(&repo.join("out/candidate")).unwrap(), "candidate\n");
+
+    // A second download changes no file of the user.
+    fs::write(repo.join("out/candidate/work/results/times.csv"), "mine").unwrap();
+    let again = run(&["artifacts", "run_files", "--output", "out"]);
+    assert!(stderr_of(&again).contains("exists already"));
+    assert_eq!(read(&repo.join("out/candidate")).unwrap(), "mine");
+
+    // A download that is not complete leaves nothing behind.
+    let cut = run(&["artifacts", "run_cut", "--output", "cut"]);
+    assert!(!cut.status.success());
+    assert!(
+        stderr_of(&cut).contains("Could not download"),
+        "{}",
+        stderr_of(&cut)
+    );
+    assert_eq!(fs::read_dir(repo.join("cut")).unwrap().count(), 0);
+
+    let folder = tmp.join("mcp");
+    let call = |id: u64, args: Value| {
+        (
+            id,
+            "tools/call",
+            json!({"name": "verdict_artifacts", "arguments": args}),
+        )
+    };
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            call(
+                1,
+                json!({"run_id": "run_files", "output_dir": folder, "side": "baseline"}),
+            ),
+            call(2, json!({"run_id": "run_files", "output_dir": "relative"})),
+        ],
+    );
+    let row = &tool_json(&replies[&1])["artifacts"][0];
+    assert_eq!(
+        read(Path::new(row["path"].as_str().unwrap())).unwrap(),
+        "baseline\n"
+    );
+    assert_eq!(replies[&2]["result"]["isError"], true);
+    let _ = fs::remove_dir_all(&tmp);
 }

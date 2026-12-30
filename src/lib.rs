@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod api;
+pub mod artifacts;
 pub mod bundle;
 pub mod config;
 pub mod details;
