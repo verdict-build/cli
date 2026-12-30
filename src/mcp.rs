@@ -1099,7 +1099,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_status",
             "Check Run Status",
-            "Check how far a run is, and what it costs so far. Call this every 10 to 15 seconds until `status` is `succeeded`, `failed` or `cancelled`.",
+            "Check how far a run is, and what it costs so far. Call this every 10 to 15 seconds until `status` is `succeeded`, `partial`, `failed` or `cancelled`. `partial` means that some candidates failed and the others have a result.",
             READ_ONLY,
             run_id("Run ID, for example `run_9f0d39a5c5`."),
         ),
