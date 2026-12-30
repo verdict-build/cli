@@ -6,7 +6,7 @@ license: MIT
 
 # Benchmark with Verdict
 
-Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
+Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). It can also measure one version on its own. A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
 
 When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
@@ -23,7 +23,7 @@ Rules for the two commands:
 - `bench` is timed from start to exit. It must do a fixed amount of work and must not use the network.
 - Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen. With `pipefail`, a command that writes to `head` can fail with exit code 141: write the output to a file first.
 - `fsync` in the checkout (`/work`) and in `/tmp` does real filesystem work, but the storage is usually faster than a normal SSD. In `/dev/shm`, `fsync` does nothing.
-- Do not assume tool versions. Print them in `build` and read them in the log.
+- Do not assume tool versions. `verdict image --json` lists the operating system and the tools with their versions.
 
 ## Run a comparison
 
@@ -38,7 +38,9 @@ Read `baseline.median_ms` from the probe. If a round does not take 1 to 5 second
 A target is a Git ref, `.` (the working tree with its uncommitted changes) or the path of a worktree. To compare several candidates, name them all: `verdict bench main feat/a feat/b --rounds 10`.
 
 - `--env KEY=VALUE` sets a variable for `build` and `bench` on both versions, for example the amount of work.
-- `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions.
+- `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions. To use it in each run, add `mount = ["<path>:<subdir>"]` to `verdict.toml`. That path starts at the root of the repository.
+- `--vary NAME=a,b,c` compares settings of one version, for example a library, a runtime or an option: `verdict bench . --vary JSON_LIBRARY=simdjson,rapidjson`. The build and the benchmark read the variable `NAME`. The first value is the baseline. Name one version and no candidate.
+- `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
 - `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
@@ -80,6 +82,8 @@ A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
+  - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own 99% range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
+  - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, use the result of each case and not the total.
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
@@ -112,7 +116,7 @@ A failed build or round costs credits, so do not retry without a change. An infr
 With `--json`, errors go to stderr as `{"error", "error_code"}`. Exit codes of `verdict bench`:
 
 - 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
-- 3: `--fail-on-regression` found a slower candidate.
+- 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse.
 - 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`.
 
 `verdict wait` exits with 1 if a run did not succeed.

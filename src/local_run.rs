@@ -31,12 +31,13 @@ pub struct LocalRunOutcome {
     pub build_head_ms: Option<f64>,
 }
 
-struct TempWorkspace {
-    root: PathBuf,
+/// A temporary folder. It goes away with this value.
+pub struct TempWorkspace {
+    pub root: PathBuf,
 }
 
 impl TempWorkspace {
-    fn create(tag: &str) -> Result<Self, String> {
+    pub fn create(tag: &str) -> Result<Self, String> {
         let root = std::env::temp_dir().join(format!("verdict-local-{}-{tag}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root)
@@ -495,6 +496,15 @@ pub fn compare_paired(base: &[f64], cand: &[f64]) -> PairedStats {
     }
 }
 
+/// The 99% range of the median of one version, from the same order statistics as a change.
+/// `None` below 8 rounds.
+fn median_range(samples: &[f64]) -> Option<(f64, f64)> {
+    let k = binomial_ci99_index(samples.len())?;
+    let mut sorted = samples.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    Some((sorted[k], sorted[sorted.len() - 1 - k]))
+}
+
 /// Execute a local A/B benchmark run emitting identical progress snapshots and receipt JSON
 /// as remote Verdict workers, so both code paths share the exact same renderer.
 #[allow(clippy::too_many_arguments)]
@@ -541,15 +551,30 @@ where
     });
     tick = tick.wrapping_add(1);
     unpack_ref(&bundle_file, &art.base_ref_in_bundle, &base_dir)?;
-    unpack_ref(&bundle_file, &art.head_ref_in_bundle, &cand_dir)?;
+    // Without a name for the candidate, the run measures only the base.
+    let one = cand_label.is_empty();
+    if !one {
+        unpack_ref(&bundle_file, &art.head_ref_in_bundle, &cand_dir)?;
+    }
+    let side = |name: &str| {
+        if one {
+            String::new()
+        } else {
+            format!(" ({name})")
+        }
+    };
 
     let base_build_dur = run_shell_cmd_with_progress(
         &base_dir,
         build_cmd,
         12,
         "build",
-        "Building the baseline",
-        "build (baseline)",
+        if one {
+            "Building"
+        } else {
+            "Building the baseline"
+        },
+        &format!("build{}", side("baseline")),
         follow_logs,
         deadline,
         exec_start,
@@ -558,7 +583,7 @@ where
     )?;
     let head_build_dur = run_shell_cmd_with_progress(
         &cand_dir,
-        build_cmd,
+        if one { "" } else { build_cmd },
         18,
         "build",
         "Building the candidate",
@@ -574,7 +599,7 @@ where
     } else {
         (
             Some((base_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
-            Some((head_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
+            (!one).then(|| (head_build_dur.as_secs_f64() * 1000.0 * 100.0).round() / 100.0),
         )
     };
 
@@ -587,21 +612,36 @@ where
         let round_num = p + 1;
         let pct_start = (20 + (p * 75) / pairs).min(95);
         let pct_mid = (20 + ((p * 2 + 1) * 75) / (pairs * 2)).min(95);
-        let (b, c) = if p % 2 == 0 {
-            let msg_b = format!("Round {round_num}/{pairs} (baseline)");
+        let (b, c) = if one || p % 2 == 0 {
+            let msg_b = format!("Round {round_num}/{pairs}{}", side("baseline"));
             let b = run_shell_cmd_with_progress(
                 &base_dir,
                 bench_cmd,
                 pct_start,
                 "bench",
                 &msg_b,
-                &format!("round {round_num}/{pairs} (baseline)"),
+                &format!("round {round_num}/{pairs}{}", side("baseline")),
                 follow_logs,
                 deadline,
                 exec_start,
                 &mut tick,
                 &mut on_progress,
             )?;
+            if one {
+                base_ms.push(b.as_secs_f64() * 1000.0);
+                on_progress(&ProgressSnapshot {
+                    percent: (20 + (round_num * 75) / pairs).min(95),
+                    phase: "bench",
+                    message: &format!("Round {round_num}/{pairs} complete"),
+                    elapsed: exec_start.elapsed(),
+                    tick,
+                });
+                tick = tick.wrapping_add(1);
+                if round_num < pairs {
+                    std::thread::sleep(settle);
+                }
+                continue;
+            }
             std::thread::sleep(settle);
             let msg_c = format!("Round {round_num}/{pairs} (candidate)");
             let c = run_shell_cmd_with_progress(
@@ -634,14 +674,14 @@ where
                 &mut on_progress,
             )?;
             std::thread::sleep(settle);
-            let msg_b = format!("Round {round_num}/{pairs} (baseline)");
+            let msg_b = format!("Round {round_num}/{pairs}{}", side("baseline"));
             let b = run_shell_cmd_with_progress(
                 &base_dir,
                 bench_cmd,
                 pct_mid,
                 "bench",
                 &msg_b,
-                &format!("round {round_num}/{pairs} (baseline)"),
+                &format!("round {round_num}/{pairs}{}", side("baseline")),
                 follow_logs,
                 deadline,
                 exec_start,
@@ -675,8 +715,9 @@ where
     }
 
     let stats = compare_paired(&base_ms, &cand_ms);
+    let range = median_range(&base_ms);
 
-    let receipt = json!({
+    let mut receipt = json!({
         "slug": Value::Null,
         "repo": repo_name,
         "base_ref": base_label,
@@ -712,6 +753,22 @@ where
             "locked_harness_sha256": Value::Null
         }
     });
+
+    if one {
+        // The same fields as the report of a run with one version.
+        receipt["verdict"] = json!({
+            "benchmark_name": bench_cmd,
+            "base_median_ms": median(&base_ms),
+            "median_ci99_low_ms": range.map(|r| r.0),
+            "median_ci99_high_ms": range.map(|r| r.1),
+            "base_rsd_pct": rsd_pct(&base_ms),
+            "base_samples_ms": base_ms,
+            "verdict_label": "Measured",
+            "completed_rounds": pairs as u32,
+            "total_rounds": pairs as u32,
+            "partial_reason": Value::Null
+        });
+    }
 
     // Unused import guard for io on non-TTY
     let _ = io::ErrorKind::Other;

@@ -182,6 +182,9 @@ pub struct RepoConfig {
     pub build_cache: bool,
     #[serde(default = "default_exclude_patterns")]
     pub exclude: Vec<String>,
+    /// The same as `--mount`, for each run. A relative path starts at the root of the repository.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mount: Vec<String>,
 }
 
 fn default_build_cache() -> bool {
@@ -311,6 +314,7 @@ impl RepoConfig {
             log_retention: None,
             build_cache: default_build_cache(),
             exclude: default_exclude_patterns(),
+            mount: Vec::new(),
         })
     }
 
@@ -332,8 +336,9 @@ impl RepoConfig {
                 .unwrap_or_else(|| "plan default".into())),
             "build_cache" => Ok(self.build_cache.to_string()),
             "exclude" => Ok(self.exclude.join(",")),
+            "mount" => Ok(self.mount.join(",")),
             _ => Err(format!(
-                "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
+                "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
             )),
         }
     }
@@ -400,6 +405,12 @@ impl RepoConfig {
                 "false" | "0" | "no" | "off" => self.build_cache = false,
                 _ => return Err("`build_cache` must be `true` or `false`.".into()),
             },
+            "mount" => {
+                return Err(
+                    "`mount` is a list. Edit it in `verdict.toml`, or run `verdict config unset mount` to remove it."
+                        .into(),
+                );
+            }
             "exclude" => {
                 return Err(
                     "`exclude` is a list. Edit it in `verdict.toml`, or run `verdict config unset exclude` to restore the default."
@@ -408,7 +419,7 @@ impl RepoConfig {
             }
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
+                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
                 ));
             }
         }
@@ -427,9 +438,10 @@ impl RepoConfig {
             "log_retention" => self.log_retention = None,
             "build_cache" => self.build_cache = default_build_cache(),
             "exclude" => self.exclude = default_exclude_patterns(),
+            "mount" => self.mount = Vec::new(),
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude."
+                    "Unknown key `{key}`. Use one of: base, build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount."
                 ));
             }
         }
@@ -634,6 +646,7 @@ impl RepoConfig {
             log_retention: None,
             build_cache,
             exclude: default_exclude_patterns(),
+            mount: Vec::new(),
         };
         let path = cfg.save(repo_root)?;
         eprintln!("Saved {}", path.display());

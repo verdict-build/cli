@@ -23,6 +23,8 @@ type CaseKey = (String, String);
 pub struct CaseCollector {
     section: Option<(u32, Side)>,
     lines: CaseLines,
+    /// The headers of the rounds name no version, because the run has only one.
+    one_version: bool,
     order: Vec<CaseKey>,
     /// Nanoseconds for each case, round and side. One round can print a case more than one time.
     samples: BTreeMap<CaseKey, BTreeMap<(u32, Side), Vec<f64>>>,
@@ -33,12 +35,16 @@ impl CaseCollector {
         let line = line.trim_end();
         if let Some(inner) = section_header(line) {
             self.section = parse_round_header(inner);
+            self.one_version |= self.section.is_some() && !inner.contains('(');
             self.lines = CaseLines::default();
             return;
         }
         let Some(at) = self.section else { return };
         if let Some(case) = self.lines.push(line) {
-            self.add(at, (case.package, case.name), case.ns);
+            // A skipped case has no time.
+            if let Some(ns) = case.ns {
+                self.add(at, (case.package, case.name), ns);
+            }
         }
     }
 
@@ -74,7 +80,12 @@ impl CaseCollector {
                 } else {
                     key.1.clone()
                 };
-                case_json(&name, &of_side(Side::Base), &of_side(Side::Head))
+                let base = of_side(Side::Base);
+                if self.one_version {
+                    let times: Vec<f64> = base.values().copied().collect();
+                    return json!({"name": name, "baseline_ns": median(&times), "rounds": times.len()});
+                }
+                case_json(&name, &base, &of_side(Side::Head))
             })
             .collect()
     }
@@ -143,7 +154,7 @@ pub fn section_header(line: &str) -> Option<&str> {
     matches!(first.as_str(), "build" | "round" | "profile" | "unpack").then_some(inner)
 }
 
-/// `round 3/10 (candidate)` -> round 3, candidate.
+/// `round 3/10 (candidate)` -> round 3, candidate. `round 3/10` is a round of the only version.
 fn parse_round_header(inner: &str) -> Option<(u32, Side)> {
     let low = inner.to_ascii_lowercase();
     let round = low
@@ -153,7 +164,7 @@ fn parse_round_header(inner: &str) -> Option<(u32, Side)> {
         .trim()
         .parse()
         .ok()?;
-    if low.contains("(baseline)") {
+    if low.contains("(baseline)") || !low.contains('(') {
         Some((round, Side::Base))
     } else if low.contains("(candidate)") {
         Some((round, Side::Head))

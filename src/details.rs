@@ -25,18 +25,80 @@ pub fn name_sides(rows: &mut Value) {
 /// no cases for this run.
 pub fn receipt_cases(receipt: &Value) -> Option<Vec<Value>> {
     let rows = receipt["cases"].as_array()?;
-    Some(rows.iter().map(case_row).collect())
+    let row = if crate::is_one_version(receipt) {
+        one_version_case
+    } else {
+        case_row
+    };
+    Some(rows.iter().map(row).collect())
+}
+
+/// A case of a run with one version: its time and its metrics, without a comparison.
+fn one_version_case(case: &Value) -> Value {
+    let mut row =
+        json!({"name": case["name"], "baseline_ns": case["base_ns"], "rounds": case["rounds"]});
+    if case["base_skipped"].is_string() {
+        row["baseline_skipped"] = case["base_skipped"].clone();
+    }
+    if let Some(metrics) = case["metrics"].as_array().filter(|m| !m.is_empty()) {
+        let metric = |m: &Value| {
+            json!({"name": m["name"], "unit": m["unit"], "better": m["better"],
+                "baseline": m["base"], "rounds": m["rounds"]})
+        };
+        row["metrics"] = metrics.iter().map(metric).collect();
+    }
+    row
+}
+
+/// Changes a result with one version: it has no candidate and no comparison, and the 99% range of
+/// its median.
+pub fn show_one_version(out: &mut Value, receipt: &Value) {
+    if !crate::is_one_version(receipt) {
+        return;
+    }
+    if let Some(out) = out.as_object_mut() {
+        out.remove("candidate");
+        out.remove("comparison");
+    }
+    let verdict = &receipt["verdict"];
+    let (low, high) = (
+        &verdict["median_ci99_low_ms"],
+        &verdict["median_ci99_high_ms"],
+    );
+    out["baseline"]["confidence_99"] = match low.is_number() {
+        true => json!({"low_ms": low, "high_ms": high}),
+        false => Value::Null,
+    };
+    for origin in ["project", "library", "kernel", "unknown"] {
+        let row = out.pointer_mut(&format!("/profiling/time_by_origin/{origin}"));
+        if let Some(row) = row.and_then(Value::as_object_mut) {
+            row.remove("candidate_ms");
+        }
+    }
 }
 
 fn case_row(case: &Value) -> Value {
     let (base, head) = (&case["base_ns"], &case["head_ns"]);
     let mut row = json!({"name": case["name"], "baseline_ns": base, "candidate_ns": head, "rounds": case["rounds"]});
+    for (from, to) in [
+        ("base_skipped", "baseline_skipped"),
+        ("head_skipped", "candidate_skipped"),
+    ] {
+        if case[from].is_string() {
+            row[to] = case[from].clone();
+        }
+    }
+    if let Some(metrics) = case["metrics"].as_array().filter(|m| !m.is_empty()) {
+        row["metrics"] = metrics.iter().map(metric_row).collect();
+    }
     let (Some(b), Some(h)) = (base.as_f64(), head.as_f64()) else {
-        row["only_in"] = json!(if head.is_null() {
-            "baseline"
-        } else {
-            "candidate"
-        });
+        if !is_skipped(&row) {
+            row["only_in"] = json!(if head.is_null() {
+                "baseline"
+            } else {
+                "candidate"
+            });
+        }
         return row;
     };
     row["speedup_ratio"] = json!(b / h);
@@ -61,6 +123,96 @@ fn case_row(case: &Value) -> Value {
     row
 }
 
+/// True if a version skipped the case and gave a reason.
+pub fn is_skipped(row: &Value) -> bool {
+    row["baseline_skipped"].is_string() || row["candidate_skipped"].is_string()
+}
+
+fn metric_row(metric: &Value) -> Value {
+    let enough_rounds = metric["rounds"].as_u64().unwrap_or(0) >= 8;
+    let (low, high) = (&metric["ci99_low_pct"], &metric["ci99_high_pct"]);
+    json!({
+        "name": metric["name"],
+        "unit": metric["unit"],
+        "better": metric["better"],
+        "baseline": metric["base"],
+        "candidate": metric["head"],
+        "rounds": metric["rounds"],
+        "delta_pct": metric["delta_pct"],
+        "confidence_99": match enough_rounds && low.is_number() {
+            true => json!({"low_pct": low, "high_pct": high, "p_value": metric["p_value"]}),
+            false => Value::Null,
+        },
+        "verdict": crate::verdict_word(
+            metric["verdict_label"].as_str().unwrap_or("Inconclusive"),
+            low.as_f64().unwrap_or(f64::MIN),
+            high.as_f64().unwrap_or(f64::MAX),
+        ),
+    })
+}
+
+/// What `--fail-on-regression` and `--fail-on-metric` find in a receipt: one phrase for each
+/// clear regression. An error if no case has one of the metrics.
+pub fn regressions(
+    receipt: &Value,
+    label: &str,
+    time: bool,
+    metrics: &[String],
+) -> Result<Vec<String>, String> {
+    let enough = |rounds: &Value| rounds.as_u64().unwrap_or(0) >= 8;
+    let cases = receipt["cases"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    // If only one version skipped a case, that version did less work, and the total is not a fair
+    // comparison. Then the cases that both versions ran decide.
+    let skipped = |c: &Value, side: &str| c[side].is_string();
+    let same_work = cases
+        .iter()
+        .all(|c| skipped(c, "base_skipped") == skipped(c, "head_skipped"));
+    let verdict = &receipt["verdict"];
+    if time && same_work {
+        if enough(&verdict["completed_rounds"]) && verdict["verdict_label"] == "Slower" {
+            let pct = verdict["delta_pct"].as_f64().unwrap_or(0.0);
+            found.push(format!("`{label}` is {pct:.1}% slower"));
+        }
+    } else if time {
+        for case in cases {
+            if enough(&case["rounds"]) && case["verdict_label"] == "Slower" {
+                let name = case["name"].as_str().unwrap_or_default();
+                let pct = case["delta_pct"].as_f64().unwrap_or(0.0);
+                found.push(format!("`{label}` is {pct:.1}% slower in `{name}`"));
+            }
+        }
+    }
+    for wanted in metrics {
+        let mut known = false;
+        for case in cases {
+            let list = case["metrics"].as_array().into_iter().flatten();
+            for metric in list.filter(|m| m["name"] == wanted.as_str()) {
+                known = true;
+                if enough(&metric["rounds"]) && metric["verdict_label"] == "Worse" {
+                    let name = case["name"].as_str().unwrap_or_default();
+                    let change = metric["delta_pct"]
+                        .as_f64()
+                        .map(|pct| format!(" ({pct:+.1}%)"))
+                        .unwrap_or_default();
+                    found.push(format!(
+                        "`{wanted}` of `{label}` is worse in `{name}`{change}"
+                    ));
+                }
+            }
+        }
+        if !known {
+            return Err(format!(
+                "`--fail-on-metric {wanted}`: no case of `{label}` has this metric. Print it in the `metrics` of a `verdict_case` line."
+            ));
+        }
+    }
+    Ok(found)
+}
+
 /// Adds `cases` and `cases_summary`. The changed cases come first in a long list, and the list
 /// has a limit unless `all` is true.
 pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
@@ -69,6 +221,7 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     }
     let count = |word: &str| rows.iter().filter(|r| r["verdict"] == word).count();
     let one_side = rows.iter().filter(|r| r["only_in"].is_string()).count();
+    let skipped = rows.iter().filter(|r| is_skipped(r)).count();
     let (faster, slower) = (count("Faster"), count("Slower"));
     let shown = if all {
         rows.len()
@@ -79,21 +232,48 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         "total": total.max(rows.len()),
         "faster": faster,
         "slower": slower,
-        "no_clear_change": rows.len() - faster - slower - one_side,
+        "no_clear_change": rows.len() - faster - slower - one_side - skipped,
         "only_in_one_version": one_side,
         "shown": shown,
     });
+    let one_version = rows.iter().all(|r| r.get("candidate_ns").is_none());
+    if one_version {
+        summary = json!({"total": total.max(rows.len()), "shown": shown});
+    }
+    if skipped > 0 {
+        summary["skipped"] = json!(skipped);
+    }
+    let metrics: Vec<&Value> = rows
+        .iter()
+        .filter_map(|r| r["metrics"].as_array())
+        .flatten()
+        .collect();
+    if !metrics.is_empty() && !one_version {
+        let count = |word: &str| metrics.iter().filter(|m| m["verdict"] == word).count();
+        summary["metrics"] = json!({"better": count("Better"), "worse": count("Worse")});
+    }
     if shown < total {
-        summary["notice"] = json!(
-            "The list starts with the cases of one version only, then the largest changes. For all cases, use `verdict results <run_id> --cases --json`, or `verdict_results` with `cases: true`."
-        );
+        let order = match one_version {
+            true => "",
+            false => {
+                "The list starts with the cases that only one version has or that a version skipped, then the largest changes. "
+            }
+        };
+        summary["notice"] = json!(format!(
+            "{order}For all cases, use `verdict results <run_id> --cases --json`, or `verdict_results` with `cases: true`."
+        ));
     }
     let mut rows = rows;
     if shown < rows.len() {
+        let has_worse_metric = |r: &Value| {
+            let list = r["metrics"].as_array();
+            list.is_some_and(|list| list.iter().any(|m| m["verdict"] == "Worse"))
+        };
         let rank = |r: &Value| {
             let class = match r["verdict"].as_str() {
-                _ if r["only_in"].is_string() => 0,
+                _ if r["only_in"].is_string() || is_skipped(r) => 0,
                 Some("Faster" | "Slower") => 1,
+                _ if has_worse_metric(r) => 1,
                 _ => 2,
             };
             (class, r["delta_pct"].as_f64().unwrap_or(0.0).abs())
@@ -192,6 +372,11 @@ pub fn set_next_step(out: &mut Value) {
                 advice.join(" ")
             ),
         })
+    } else if out.get("candidate").is_none() {
+        json!({
+            "action": "report_result",
+            "reason": "Verdict found no problem in this run. Report the median time, its 99% range and the report link. To find out if a change is faster, run both versions in one command. Do not compare the times of two runs.",
+        })
     } else {
         json!({
             "action": "report_result",
@@ -241,6 +426,77 @@ mod tests {
             "a full list keeps the order of the output"
         );
         assert!(all["cases_summary"].get("notice").is_none());
+    }
+
+    #[test]
+    fn a_case_shows_its_metrics_and_the_reason_to_skip_it() {
+        let receipt = json!({"cases": [
+            {"name": "stream", "head_ns": 7.0, "rounds": 0, "base_skipped": "no streaming API"},
+            {"name": "parse", "base_ns": 5.0, "head_ns": 5.0, "rounds": 10, "delta_pct": 0.0,
+             "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "p_value": 1.0, "verdict_label": "Inconclusive",
+             "metrics": [
+                {"name": "allocs", "unit": "", "better": "lower", "base": 0.0, "head": 3.0,
+                 "rounds": 10, "p_value": 0.002, "verdict_label": "Worse"},
+                {"name": "size", "unit": "B", "better": "lower", "base": 9.0, "head": 9.0, "rounds": 10,
+                 "delta_pct": 0.0, "ci99_low_pct": 0.0, "ci99_high_pct": 0.0, "p_value": 1.0,
+                 "verdict_label": "Inconclusive"}]},
+        ]});
+        let mut out = json!({});
+        add_cases(&mut out, receipt_cases(&receipt).unwrap(), 2, false);
+        let (stream, parse) = (&out["cases"][0], &out["cases"][1]);
+        assert_eq!(stream["baseline_skipped"], "no streaming API");
+        assert!(stream.get("only_in").is_none());
+        assert_eq!(parse["metrics"][0]["verdict"], "Worse");
+        assert!(parse["metrics"][0]["confidence_99"].is_null());
+        assert_eq!(parse["metrics"][1]["verdict"], "No difference");
+        let summary = &out["cases_summary"];
+        assert_eq!(
+            (&summary["skipped"], &summary["no_clear_change"]),
+            (&json!(1), &json!(1))
+        );
+        assert_eq!(summary["metrics"], json!({"better": 0, "worse": 1}));
+    }
+
+    #[test]
+    fn a_gate_uses_the_cases_when_one_version_skipped_a_case() {
+        let case = |label: &str| {
+            json!({"name": "parse", "rounds": 10, "delta_pct": 5.0, "verdict_label": label,
+            "metrics": [{"name": "memory", "rounds": 10, "delta_pct": 50.0, "verdict_label": "Worse"}]})
+        };
+        let receipt = |cases: Value| {
+            json!({"cases": cases,
+            "verdict": {"completed_rounds": 10, "delta_pct": 80.0, "verdict_label": "Slower"}})
+        };
+        let skip = json!({"name": "stream", "head_ns": 7.0, "rounds": 0, "base_skipped": "no API"});
+        let time = |r: &Value| regressions(r, "new", true, &[]).unwrap();
+
+        assert_eq!(
+            time(&receipt(json!([case("Faster")]))),
+            ["`new` is 80.0% slower"]
+        );
+        assert!(time(&receipt(json!([case("Faster"), skip]))).is_empty());
+        assert_eq!(
+            time(&receipt(json!([case("Slower"), skip]))),
+            ["`new` is 5.0% slower in `parse`"]
+        );
+        let both = receipt(
+            json!([case("Faster"), {"name": "x", "base_skipped": "a", "head_skipped": "a"}]),
+        );
+        assert_eq!(time(&both), ["`new` is 80.0% slower"]);
+
+        let metric = |name: &str| {
+            regressions(
+                &receipt(json!([case("Faster")])),
+                "new",
+                false,
+                &[name.into()],
+            )
+        };
+        assert_eq!(
+            metric("memory").unwrap(),
+            ["`memory` of `new` is worse in `parse` (+50.0%)"]
+        );
+        assert!(metric("memori").is_err());
     }
 
     #[test]

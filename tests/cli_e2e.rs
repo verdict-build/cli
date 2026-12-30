@@ -335,6 +335,24 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}]
             }),
         ),
+        ("GET", "/v1/jobs/run_one") => (
+            200,
+            json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_one", "created_at": 0,
+                "base_ref": "main", "head_ref": "", "base_label": "main", "head_label": "", "build_base_ms": 5.0, "build_cache_hit": false}),
+        ),
+        ("GET", "/v1/receipts/run_one") => (
+            200,
+            json!({
+                "slug": "run_one", "base_ref": "main", "head_ref": "", "bench_cmd": "./kv.test", "hardware": {},
+                "verdict": {"verdict_label": "Measured", "completed_rounds": 10, "total_rounds": 10, "base_median_ms": 1234.5,
+                    "median_ci99_low_ms": 1230.0, "median_ci99_high_ms": 1240.0, "base_samples_ms": [1234.5], "base_instructions": [2000000]},
+                "categories": [{"category": "user_compute", "base_ms": 1200.0}, {"category": "wait_idle", "base_ms": 0.0}],
+                "symbols": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
+                "project_functions": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
+                "cases": [{"name": "Get", "base_ns": 200.0, "rounds": 10, "metrics": [{"name": "allocs", "unit": "", "better": "lower", "base": 3.0, "rounds": 10}]}],
+                "cases_total": 1, "checks": []
+            }),
+        ),
         ("GET", "/v1/jobs/run_cases/raw-logs/stream") => {
             let mut log = String::from("=== build (baseline) ===\ngo version go1.27.5\n");
             for round in 1..=10 {
@@ -353,6 +371,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             );
             return;
         }
+        ("GET", "/v1/image" | "/v1/image/2026-12-15-0a1b2c3d") => (
+            200,
+            json!({"version": "2026-12-15-0a1b2c3d", "os": "Ubuntu", "first_used_at": 0,
+                "tools": [{"name": "GCC", "version": "13.3.0", "group": "C and C++"}],
+                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}]}),
+        ),
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
@@ -502,16 +526,6 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         parsed["share"]["share_url"].as_str().unwrap(),
         "https://verdict.build/s/s_mocktok"
     );
-
-    // 2a-bis. Omitting explicit CANDIDATE must fail cleanly (zero implicit guessing!)
-    let out_missing = Command::new(bin)
-        .current_dir(&repo)
-        .env("VERDICT_API_URL", format!("http://{api_addr}"))
-        .env("VERDICT_TOKEN", "vrd_test_token")
-        .args(["bench", "main"])
-        .output()
-        .unwrap();
-    assert!(!out_missing.status.success());
 
     // 2b. `verdict bench main opt --json` (branch vs branch!)
     run_git(&["checkout", "-b", "opt"]);
@@ -1019,6 +1033,122 @@ fn plan_usage_shows_additional_usage_and_billing_changes_go_to_the_browser() {
 }
 
 #[test]
+fn vary_compares_settings_of_one_version() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-vary-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    fs::create_dir_all(tmp.join("data")).unwrap();
+    fs::write(tmp.join("data/input.json"), "{}").unwrap();
+    let config = repo.join(".verdict/verdict.toml");
+    let saved = fs::read_to_string(&config).unwrap();
+    // `verdict init` writes enough rounds for a 99% range.
+    assert!(saved.contains("rounds = 10\n"), "{saved}");
+    fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
+    let (api, _, posts) = spawn_mock_api();
+
+    let vary = ["bench", "main", "--vary", "LIB=a,b,c"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &vary);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let progress = stderr_of(&out);
+    assert!(
+        progress.contains("../data:testdata (from verdict.toml)"),
+        "{progress}"
+    );
+    assert!(!progress.contains("are the same commit"), "{progress}");
+    let jobs: Vec<Value> = posts
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _)| path == "/v1/jobs")
+        .map(|(_, body)| body.clone())
+        .collect();
+    let labels: Vec<_> = jobs
+        .iter()
+        .map(|j| {
+            (
+                j["base_label"].as_str().unwrap(),
+                j["head_label"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(labels, [("LIB=a", "LIB=b"), ("LIB=a", "LIB=c")]);
+    assert_eq!(jobs[0]["build_cmd"], ". ./.verdict-vary\ntrue");
+    assert_eq!(jobs[0]["bench_cmd"], ". ./.verdict-vary\nsh bench.sh");
+
+    // Only one of the two ways to name the candidates.
+    let both = ["bench", "main", "opt", "--vary", "LIB=a,b"];
+    assert!(!run_verdict(api, TOKEN_PRO, &repo, &both).status.success());
+    let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
+    let text = stdout_of(&image);
+    assert!(
+        text.contains("C and C++\n  GCC  13.3.0") && text.contains("zlib1g-dev 1:1.3"),
+        "{text}"
+    );
+    let old = run_verdict(api, TOKEN_PRO, &repo, &["image", "2020-01-01-00000000"]);
+    assert!(stderr_of(&old).contains("No image found with version"));
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn one_version_runs_without_a_comparison() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-one-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+
+    let args = ["bench", "main", "--detach", "--json"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let queued: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
+    assert_eq!(queued["baseline"], "main");
+    assert!(queued.get("candidate").is_none(), "{queued}");
+    let job = {
+        let posts = posts.lock().unwrap();
+        let mut jobs = posts.iter().filter(|(path, _)| path == "/v1/jobs");
+        let job = jobs.next().unwrap().1.clone();
+        assert!(jobs.next().is_none());
+        job
+    };
+    assert_eq!(job["base_label"], "main");
+    for empty in ["head_ref", "head_label", "head_commit_sha"] {
+        assert_eq!(job[empty], "", "{empty}");
+    }
+
+    let gate = ["bench", "main", "--fail-on-regression"];
+    let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
+    assert!(gate.contains("compare two versions"), "{gate}");
+
+    let text = stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["results", "run_one"]));
+    for part in [
+        "1.23 s (99% confidence: 1.23 s to 1.24 s)",
+        "user 1.20 s",
+        "2.0 million",
+        "Get\n    200.0 ns\n    allocs: 3\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    for part in ["->", "→", "andidate", "aseline", "faster", "gone"] {
+        assert!(!text.contains(part), "{part}: {text}");
+    }
+    let args = ["results", "run_one", "--json"];
+    let json: Value =
+        serde_json::from_str(&stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &args))).unwrap();
+    assert_eq!(json["baseline"]["confidence_99"]["low_ms"], 1230.0);
+    assert_eq!(
+        json["cases_summary"],
+        serde_json::json!({"total": 1, "shown": 1})
+    );
+    assert_eq!(json["next_step"]["action"], "report_result");
+    let raw = json.to_string();
+    for part in ["candidate", "comparison", "delta_pct", "\"change\""] {
+        assert!(!raw.contains(part), "{part}: {raw}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn balance_and_bench_limits_follow_the_plan() {
     let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-plans-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
@@ -1312,7 +1442,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 12 tools, with their titles, hints and input schemas.
+    // tools/list: the 13 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
@@ -1323,6 +1453,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
             "verdict_bench",
             "verdict_cancel",
             "verdict_checkout",
+            "verdict_image",
             "verdict_logs",
             "verdict_plans",
             "verdict_results",
@@ -1340,10 +1471,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true})
     );
     let schema = &bench["inputSchema"];
-    assert_eq!(
-        schema["required"],
-        json!(["repo_path", "base", "candidates"])
-    );
+    assert_eq!(schema["required"], json!(["repo_path", "base"]));
     assert_eq!(schema["additionalProperties"], false);
     assert_eq!(schema["properties"]["wait"]["default"], false);
     assert_eq!(schema["properties"]["build_cache"]["default"], true);
