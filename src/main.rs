@@ -186,9 +186,6 @@ enum Cmd {
         after_help = "The file also gets `rounds = 10`. To change it later, use `verdict config set rounds 20`, or edit the file.\n\nExamples:\n  verdict init                                              Use the suggested commands\n  verdict init --build \"make\" --bench \"./bench --count 20\"    Use your own commands"
     )]
     Init {
-        /// Has no effect. Older guides still use it.
-        #[arg(long, hide = true)]
-        base: Option<String>,
         /// Command that prepares your code. Default: a suggestion for your project.
         #[arg(long)]
         build: Option<String>,
@@ -1098,7 +1095,6 @@ fn run(cli: Cli) -> Result<(), String> {
     let repo_root = resolve_repo_root(&cwd);
     match &cli.cmd {
         Cmd::Init {
-            base: _,
             build,
             bench,
             cores,
@@ -1116,7 +1112,6 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let (def_build, def_bench) = RepoConfig::suggest_defaults(&repo_root);
             let cfg = RepoConfig {
-                retired_base: Default::default(),
                 build: build.clone().unwrap_or(def_build),
                 bench: bench.clone().unwrap_or(def_bench),
                 cores: *cores,
@@ -2071,8 +2066,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     Ok(())
                 }
                 Some(PlanCmd::Manage { no_browser }) => {
-                    // The server says if paid plans are open. When it cannot say (an older
-                    // server or a network error), show the billing page as before.
+                    // The server says if paid plans are open. After a network error, show the
+                    // billing page.
                     let features: Option<Value> = api.get_json("/v1/features").ok();
                     if features.as_ref().and_then(|f| f["billing"].as_bool()) == Some(false) {
                         return Err(verdict_cli::PAID_PLANS_CLOSED.into());
@@ -2177,7 +2172,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     c
                 }
                 (None, b, Some(bn)) => RepoConfig {
-                    retired_base: Default::default(),
                     build: b.cloned().unwrap_or_default(),
                     bench: bn.clone(),
                     cores: cores.unwrap_or(1),
@@ -2528,7 +2522,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 bundle_bytes: Vec<u8>,
                 art: verdict_cli::bundle::BundleArtifact,
             }
-            let effective_excludes = cfg.effective_exclude_patterns();
+            let effective_excludes = cfg.exclude.clone();
             // Fail fast: verify every ref/worktree and build all clean bundles before submitting any job!
             let mut prepared = Vec::with_capacity(candidate_targets.len());
             for (idx, target) in candidate_targets.iter().enumerate() {
@@ -3835,13 +3829,7 @@ fn run(cli: Cli) -> Result<(), String> {
             match api.get_json::<Value>(&format!("/v1/receipts/{run_id}")) {
                 Ok(raw) => {
                     let job_opt = job_res.ok();
-                    let stored = verdict_cli::details::receipt_cases(&raw);
-                    let case_rows = match stored {
-                        Some(rows) => Some(rows),
-                        // An older run has its cases only in the log.
-                        None if *cases => Some(verdict_cli::fetch_cases(&api, run_id)?),
-                        None => None,
-                    };
+                    let case_rows = verdict_cli::details::receipt_cases(&raw);
                     if cli.json {
                         let mut clean = build_enriched_result_json(
                             &raw,

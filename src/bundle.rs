@@ -208,11 +208,6 @@ fn untracked_files(dir: &Path) -> Result<std::collections::HashSet<String>, Stri
     .collect())
 }
 
-/// Legacy helper checking the default exclude list from `config::default_exclude_patterns()`.
-pub fn is_denied_path(rel_path: &str) -> bool {
-    is_excluded_path(rel_path, &crate::config::default_exclude_patterns())
-}
-
 #[derive(Clone, Debug)]
 pub struct BundleArtifact {
     pub bundle_path: PathBuf,
@@ -946,25 +941,6 @@ pub fn create_clean_bundle_targets_with_mounts(
     })
 }
 
-/// Legacy convenience wrapper used by existing unit/e2e tests.
-pub fn create_clean_bundle(
-    repo: &Path,
-    base_ref: &str,
-    head_ref: Option<&str>,
-    out_bundle: &Path,
-) -> Result<BundleArtifact, String> {
-    let base = DiffTarget::GitRef(base_ref.to_string());
-    let head = match head_ref {
-        Some(r) => DiffTarget::GitRef(r.to_string()),
-        None => DiffTarget::Worktree {
-            label: ".".into(),
-            dir: repo.to_path_buf(),
-        },
-    };
-    let defaults = crate::config::default_exclude_patterns();
-    create_clean_bundle_targets(repo, &base, &head, &defaults, out_bundle)
-}
-
 #[cfg(test)]
 mod tests {
     use super::git_out;
@@ -1112,21 +1088,6 @@ mod tests {
             assert!(check.join("main.c").is_file());
         }
         let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn a_config_with_the_old_secret_list_follows_git() {
-        let empty = std::env::temp_dir().join(format!("verdict-no-config-{}", std::process::id()));
-        fs::create_dir_all(&empty).unwrap();
-        let mut cfg = crate::config::RepoConfig::load_or_default(&empty).unwrap();
-        let _ = fs::remove_dir_all(&empty);
-        cfg.exclude = crate::config::default_secret_patterns();
-        cfg.exclude
-            .extend(["node_modules".to_string(), "data".to_string()]);
-        assert_eq!(cfg.effective_exclude_patterns(), ["node_modules", "data"]);
-        // A list that the user wrote stays as it is.
-        cfg.exclude = vec!["*.pem".into(), "data".into()];
-        assert_eq!(cfg.effective_exclude_patterns(), ["*.pem", "data"]);
     }
 
     #[test]
