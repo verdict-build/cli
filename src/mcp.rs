@@ -962,17 +962,17 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_bench",
             "Run Bare-Metal Benchmark",
-            "Compare two or more versions of the code, and find out which one is faster. With only `baseline`, it measures that version on its own. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
+            "Compare two or more versions of the code, and find out which one is faster. With only `baseline`, it measures that version on its own. Without `baseline`, it runs the baseline and the candidates that `verdict.toml` names. This uploads the code and uses credits, unless `local` is true. The call returns the run IDs immediately. Read the result later with `verdict_results`.",
             [false, false, false, true],
             json!({
                 "type": "object",
                 "properties": {
                     "repo_path": {"type": "string", "description": "Absolute path of the Git repository."},
-                    "baseline": {"type": "string", "description": "The version to compare with, or the only version to measure: a branch, tag or commit, `.` for the current files, or the path of a worktree."},
+                    "baseline": {"type": "string", "description": "The version to compare with, or the only version to measure: a branch, tag or commit, `.` for the current files, or the path of a worktree. Without it, the call runs the `[baseline]` and the `[candidates]` of `verdict.toml`."},
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `baseline`. Each one is a separate run with its own cost. Without `candidates`, the run measures only `baseline`: its time, its cases and its profile."
+                        "description": "The versions to test, written in the same way as `baseline`. Each one is a separate run with its own cost. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
                     },
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
@@ -992,7 +992,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
-                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Several candidates share the limit equally. Default: no limit."},
+                    "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Several candidates share the limit equally. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
@@ -1005,7 +1005,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
                     "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run IDs immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the runs finish. Many clients stop a call after 60 seconds, which can cancel the run."}
                 },
-                "required": ["repo_path", "baseline"]
+                "required": ["repo_path"]
             }),
         ),
         tool_def(
@@ -1269,12 +1269,7 @@ fn dispatch_tool(
                     "`repo_path`: `{repo_path}` is not a directory."
                 )));
             }
-            let base = args
-                .get("baseline")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| ToolDispatchErr::ToolError("`baseline` is required.".into()))?;
+            let base = args.get("baseline").and_then(Value::as_str).map(str::trim);
             let no_candidates = Vec::new();
             let cands_arr = args
                 .get("candidates")
@@ -1523,9 +1518,14 @@ fn dispatch_tool(
                 }
             }
             // Terminate flags with `--` so targets starting with `-` can never be parsed as flags!
-            cmd.arg("--").arg(base);
-            for c in &cands {
-                cmd.arg(c);
+            match base {
+                Some(base) => {
+                    cmd.arg("--").arg(base).args(&cands);
+                }
+                None if cands.is_empty() => {}
+                None => {
+                    cmd.arg(format!("--candidates={}", cands.join(",")));
+                }
             }
             cmd.env("VERDICT_API_URL", &api.base_url);
             if let Some(ref tok) = api.bearer_token {
