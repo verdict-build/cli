@@ -275,7 +275,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({"token": "c_1", "share_url": "https://verdict.build/s/c_1", "label": ""}),
         ),
-        ("POST", "/v1/receipts/verdict-myrepo-abc123/shares") => (
+        ("POST", "/v1/receipts/job_mock_01/shares") => (
             200,
             json!({
                 "token": "s_mocktok",
