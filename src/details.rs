@@ -339,7 +339,7 @@ pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
 
 /// Sets `next_step`: what to do with this result, and the question for the user. Agents follow
 /// one clear step more often than a list of findings. Call it when all checks are in `out`.
-pub fn set_next_step(out: &mut Value) {
+pub fn set_next_step(out: &mut Value, receipt: &Value) {
     let checks = out["checks"].as_array().cloned().unwrap_or_default();
     let titles = |advice: bool| -> Vec<String> {
         let of_level = checks
@@ -391,6 +391,16 @@ pub fn set_next_step(out: &mut Value) {
             "reason": "Verdict found no problem in this run. Report the change, the 99% range and the report link.",
         })
     };
+    // A suite whose total time hides its cases: the counts are the result.
+    let counts = &receipt["case_counts"];
+    if let Some(text) = crate::suite::counts_text(counts).filter(|_| crate::suite::is_mixed(counts))
+        && out["next_step"]["action"] == "report_result"
+    {
+        let reason = out["next_step"]["reason"].as_str().unwrap_or_default();
+        out["next_step"]["reason"] = json!(format!(
+            "The candidate is {text}. Report these numbers first, because the total time hides them. {reason}"
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -531,7 +541,7 @@ mod tests {
     fn the_next_step_depends_on_the_worst_check() {
         let step = |checks: Value, completed: u64| {
             let mut out = json!({"checks": checks, "rounds": {"completed": completed}});
-            set_next_step(&mut out);
+            set_next_step(&mut out, &Value::Null);
             out["next_step"].clone()
         };
         let problem =
@@ -563,6 +573,15 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("notes in `checks`")
+        );
+        let mut suite = json!({"checks": [note], "rounds": {"completed": 10}});
+        let counts = json!({"total": 9, "faster": 5, "slower": 2, "mixed": true});
+        set_next_step(&mut suite, &json!({"case_counts": counts}));
+        assert!(
+            suite["next_step"]["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("The candidate is faster in 5 of 9 cases, slower in 2. Report these")
         );
         let both = step(json!([note, advice]), 10);
         assert!(!both["ask_user"].as_str().unwrap().contains("metric"));

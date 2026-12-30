@@ -302,7 +302,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         crate::details::add_cases(&mut out, rows, total, false);
     }
     crate::details::show_one_version(&mut out, r);
-    crate::details::set_next_step(&mut out);
+    crate::details::set_next_step(&mut out, r);
     out
 }
 
@@ -486,7 +486,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
     if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
-        obj["progress"] = job["progress"].clone();
+        obj["progress"] = json!(crate::progress_json(job));
     }
     crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj

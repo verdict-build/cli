@@ -367,7 +367,10 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         }
         ("GET", "/v1/jobs/run_active") => (
             200,
-            json!({"id": "run_active", "status": "running", "charged_microusd": 0, "created_at": 0, "candidates": [
+            json!({"id": "run_active", "status": "running", "charged_microusd": 0, "created_at": 0,
+                "progress": {"phase": "bench", "completed_rounds": 2, "total_rounds": 10, "percent": 35, "message": "Round 3/10",
+                    "estimate": {"seconds_left": 7800, "total_microusd": 4100000}},
+                "candidates": [
                 {"id": "run_active", "ref": "good", "label": "good", "status": "running", "status_reason": ""},
                 {"id": "run_active_2", "ref": "broken", "label": "broken", "status": "failed", "status_reason": "build failed"},
             ]}),
@@ -388,7 +391,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                     {"name": "BenchmarkRead", "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": -50.0, "ci99_low_pct": -50.0, "ci99_high_pct": -50.0, "p_value": 0.001, "verdict_label": "Faster"},
                     {"name": "BenchmarkWrite", "base_ns": 50.0, "head_ns": 50.0, "rounds": 10, "delta_pct": 0.0, "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "p_value": 1.0, "verdict_label": "Inconclusive"}
                 ],
-                "cases_total": 2
+                "cases_total": 2, "case_counts": {"total": 2, "faster": 1, "slower": 0, "mixed": true}
             }),
         ),
         ("GET", "/v1/jobs/run_one") => (
@@ -2022,6 +2025,39 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         text.contains("200.0 ns -> 100.0 ns  50.0% faster (2.00x"),
         "{text}"
     );
+    assert!(
+        text.contains("Faster in 1 of 2 cases · total time: No difference"),
+        "{text}"
+    );
+    let out = run_verdict(
+        api,
+        TOKEN,
+        Path::new("/"),
+        &["results", "run_cases", "--csv"],
+    );
+    let text = stdout_of(&out);
+    assert!(
+        text.ends_with("BenchmarkRead,time,ns,lower,200.0,100.0,-50.0,Faster\nBenchmarkWrite,time,ns,lower,50.0,50.0,0.0,No difference\n"),
+        "{text}{}",
+        stderr_of(&out)
+    );
+    let text = stdout_of(&run_verdict(
+        api,
+        TOKEN,
+        Path::new("/"),
+        &["status", "run_active"],
+    ));
+    assert!(
+        text.contains("about 2 h 10 min left · expected cost of the run: $4.10"),
+        "{text}"
+    );
+    let text = stdout_of(&run_verdict(
+        api,
+        TOKEN,
+        Path::new("/"),
+        &["status", "run_active", "--json"],
+    ));
+    assert!(text.contains("\"total_cost_usd\": 4.1"), "{text}");
     let out = run_verdict(
         api,
         TOKEN,
