@@ -301,7 +301,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/receipts/job_mock_01") => (200, mock_receipt("job_mock_01", "opt", -20.0)),
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
-                json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "build_ms": 5.0,
+                json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "dirty": label != "small", "build_ms": 5.0,
                     "status": if ok { "succeeded" } else { "failed" },
                     "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
                     "has_report": ok})
@@ -309,7 +309,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             (
                 200,
                 json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
-                "has_report": false, "created_at": 0, "base_label": "main", "build_base_ms": 5.0, "build_cache_hit": false,
+                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": false,
                 "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
                     candidate("run_many", "small", true),
                     candidate("run_many_2", "big", true),
@@ -1344,6 +1344,7 @@ fn equal_versions_all_run_with_their_own_labels() {
         labels,
         ["main (control)", "opt", "opt (2)", "main (control 2)"]
     );
+    assert!(sent.iter().all(|c| c["dirty"] == false));
     let mut refs: Vec<_> = sent.iter().map(|c| c["ref"].as_str().unwrap()).collect();
     refs.push(jobs[0]["base_ref"].as_str().unwrap());
     refs.sort();
@@ -1491,6 +1492,14 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         tool_json(&replies[&1])["results"][1]["candidate"]["ref"],
         "big"
     );
+    // The CLI and MCP show which versions had uncommitted changes, also for a failed one.
+    for out in [all, tool_json(&replies[&1])] {
+        let dirty: Vec<_> = (0..3)
+            .map(|i| out["results"][i]["candidate"]["dirty"].clone())
+            .collect();
+        assert_eq!(dirty, [Value::Null, json!(true), json!(true)], "{out}");
+        assert_eq!(out["results"][0]["baseline"]["dirty"], true);
+    }
     let status = tool_json(&replies[&2]);
     assert_eq!(status["status"], "partial");
     assert_eq!(status["candidates"][0]["comparison"]["delta_pct"], -2.0);

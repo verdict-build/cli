@@ -321,6 +321,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
     }
+    crate::add_dirty(&mut clean, view);
     if let Some(build) = crate::build_json(view) {
         clean["build"] = build;
     }

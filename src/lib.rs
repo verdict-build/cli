@@ -315,6 +315,19 @@ pub fn candidate_name(view: &Value) -> &str {
     text("label").or_else(|| text("ref")).unwrap_or_default()
 }
 
+/// Marks each version of a result that had changes that are not in its commit.
+pub fn add_dirty(out: &mut Value, view: &Value) {
+    let sides = [
+        ("baseline", &view["base_dirty"]),
+        ("candidate", &view["candidate"]["dirty"]),
+    ];
+    for (side, dirty) in sides {
+        if dirty == true && out[side].is_object() {
+            out[side]["dirty"] = json!(true);
+        }
+    }
+}
+
 /// The ID of the report of a view, or `None` when the view has no report. It is the ID of the
 /// candidate. A run of one version has no candidate, so its report has the ID of the run.
 pub fn report_id(view: &Value) -> Option<&str> {
@@ -403,6 +416,7 @@ pub fn several_results(
                 "candidate": {"ref": candidate_name(view), "commit": candidate["commit_sha"]},
                 "status": view["status"],
             });
+            add_dirty(&mut row, view);
             if view["status"] != "succeeded" {
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);

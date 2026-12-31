@@ -2898,11 +2898,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 let candidates: Vec<Value> = labels
                     .iter()
                     .zip(&outcome.results)
-                    .map(|(label, result)| {
+                    .zip(&art.candidates)
+                    .map(|((label, result), packed)| {
                         let failure = result.receipt.as_ref().err();
                         json!({
                             "id": Value::Null,
                             "label": label,
+                            "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                             "status": if failure.is_some() { "failed" } else { "succeeded" },
                             "status_reason": failure.map_or("", String::as_str),
                             "build_ms": result.build_ms,
@@ -2921,6 +2924,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "local": true,
                     "worker_cpu_model": outcome.cpu_model,
                     "base_label": base_target.label(),
+                    "base_commit_sha": art.base.commit_sha,
+                    "base_dirty": art.base.dirty,
                     "build_cmd": cfg.build,
                     "build_base_ms": outcome.build_base_ms,
                     "build_cache_hit": Value::Null,
@@ -2994,6 +2999,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "ref": packed.ref_in_bundle,
                             "label": side.label(),
                             "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                         })
                     })
                     .collect();
@@ -3473,20 +3479,6 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if *as_json {
                 let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
-                // The service does not know which candidates have uncommitted changes.
-                for (i, packed) in art.candidates.iter().enumerate().filter(|(_, c)| c.dirty) {
-                    let candidate = match out["results"].as_array_mut() {
-                        Some(rows) => rows
-                            .iter_mut()
-                            .find(|row| row["position"] == i + 1)
-                            .and_then(|row| row.get_mut("candidate")),
-                        None => out.get_mut("candidate"),
-                    };
-                    if let Some(candidate) = candidate.and_then(Value::as_object_mut) {
-                        candidate.insert("commit".into(), json!(packed.commit_sha));
-                        candidate.insert("dirty".into(), json!(true));
-                    }
-                }
                 out["local"] = json!(*local);
                 if let Some(warning) = few_rounds {
                     out["warning"] = json!(warning);
@@ -4888,9 +4880,7 @@ fn build_enriched_result_json(
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
-        if job["base_dirty"].as_bool() == Some(true) {
-            clean["baseline"]["dirty"] = json!(true);
-        }
+        verdict_cli::add_dirty(&mut clean, job);
         if let Some(sha) = job["candidate"]["commit_sha"]
             .as_str()
             .filter(|s| !s.is_empty())
