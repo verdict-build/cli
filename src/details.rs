@@ -33,6 +33,56 @@ pub fn receipt_cases(receipt: &Value) -> Option<Vec<Value>> {
     Some(rows.iter().map(row).collect())
 }
 
+/// The totals that the customer defined, in the form of `receipt_cases`.
+pub fn receipt_totals(receipt: &Value) -> Vec<Value> {
+    let names = crate::winner::names(receipt);
+    let totals = receipt["case_totals"].as_array().into_iter().flatten();
+    let row = |total: &Value| {
+        let one = crate::is_one_version(receipt);
+        let mut row = match one {
+            true => one_version_case(total),
+            false => case_row(total),
+        };
+        // A total without a time has a note that says why. It is not a case of one version.
+        row.as_object_mut().map(|row| row.remove("only_in"));
+        row["cases"] = total["cases"].clone();
+        if total["note"].is_string() {
+            row["note"] = total["note"].clone();
+        }
+        if let Some(names) = names.as_ref().filter(|_| is_clear(&row["verdict"])) {
+            let delta = row["delta_pct"].as_f64().unwrap_or(0.0);
+            row["summary"] = json!(crate::winner::sentence(names, delta));
+        }
+        row
+    };
+    totals.map(row).collect()
+}
+
+fn is_clear(verdict: &Value) -> bool {
+    verdict == "Faster" || verdict == "Slower"
+}
+
+/// Adds the result in words, when it must name the versions, and the totals of the customer.
+pub fn add_summary_and_totals(out: &mut Value, receipt: &Value) {
+    if let Some(names) = crate::winner::names(receipt) {
+        let counts = &receipt["case_counts"];
+        let subject = crate::winner::subject(Some(&names));
+        let mixed = crate::suite::counts_text(counts, Some(&names))
+            .filter(|_| crate::suite::is_mixed(counts))
+            .map(|text| format!("{subject}{text}"));
+        let delta = out["comparison"]["delta_pct"].as_f64().unwrap_or(0.0);
+        let clear = is_clear(&out["comparison"]["verdict"]);
+        let total = clear.then(|| crate::winner::sentence(&names, delta));
+        if let Some(text) = mixed.or(total) {
+            out["comparison"]["summary"] = json!(text);
+        }
+    }
+    let totals = receipt_totals(receipt);
+    if !totals.is_empty() {
+        out["totals"] = Value::Array(totals);
+    }
+}
+
 /// A case of a run with one version: its time and its metrics, without a comparison.
 fn one_version_case(case: &Value) -> Value {
     let mut row =
@@ -164,6 +214,8 @@ pub fn regressions(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
+    let names = crate::winner::names(receipt);
+    let than = names.map_or_else(String::new, |n| format!(" than `{}`", n.baseline));
     let mut found = Vec::new();
     // If only one version skipped a case, that version did less work, and the total is not a fair
     // comparison. Then the cases that both versions ran decide.
@@ -175,14 +227,14 @@ pub fn regressions(
     if time && same_work {
         if enough(&verdict["completed_rounds"]) && verdict["verdict_label"] == "Slower" {
             let pct = verdict["delta_pct"].as_f64().unwrap_or(0.0);
-            found.push(format!("`{label}` is {pct:.1}% slower"));
+            found.push(format!("`{label}` is {pct:.1}% slower{than}"));
         }
     } else if time {
         for case in cases {
             if enough(&case["rounds"]) && case["verdict_label"] == "Slower" {
                 let name = case["name"].as_str().unwrap_or_default();
                 let pct = case["delta_pct"].as_f64().unwrap_or(0.0);
-                found.push(format!("`{label}` is {pct:.1}% slower in `{name}`"));
+                found.push(format!("`{label}` is {pct:.1}% slower{than} in `{name}`"));
             }
         }
     }
@@ -297,12 +349,13 @@ pub fn profile_samples(receipt: &Value) -> Vec<(&'static str, u64)> {
         .collect()
 }
 
-/// Adds the number of samples, the functions of the project and the share of each origin to
-/// `profiling`.
+/// Adds the number of samples, the marked parts, the functions of the project and the share of each
+/// origin to `profiling`.
 pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
     for (side, count) in profile_samples(receipt) {
         profiling["samples"][side] = json!(count);
     }
+    crate::marked::add_marks(profiling, receipt, all);
     let symbols = receipt["symbols"]
         .as_array()
         .map(Vec::as_slice)
@@ -412,12 +465,15 @@ pub fn set_next_step(out: &mut Value, receipt: &Value) {
     };
     // A suite whose total time hides its cases: the counts are the result.
     let counts = &receipt["case_counts"];
-    if let Some(text) = crate::suite::counts_text(counts).filter(|_| crate::suite::is_mixed(counts))
+    let names = crate::winner::names(receipt);
+    if let Some(text) =
+        crate::suite::counts_text(counts, names.as_ref()).filter(|_| crate::suite::is_mixed(counts))
         && out["next_step"]["action"] == "report_result"
     {
         let reason = out["next_step"]["reason"].as_str().unwrap_or_default();
         out["next_step"]["reason"] = json!(format!(
-            "The candidate is {text}. Report these numbers first, because the total time hides them. {reason}"
+            "{} is {text}. Report these numbers first, because the total time hides them. {reason}",
+            names.map_or("The candidate".into(), |n| n.candidate)
         ));
     }
 }

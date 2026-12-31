@@ -295,6 +295,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         crate::details::add_cases(&mut out, rows, total, false);
     }
+    crate::details::add_summary_and_totals(&mut out, r);
     crate::details::show_one_version(&mut out, r);
     crate::details::set_next_step(&mut out, r);
     out
@@ -337,6 +338,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["stopped_early"] = json!(true);
         if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
             comp.insert("verdict".into(), Value::Null);
+            comp.remove("summary");
         }
     }
     if all_cases {
@@ -567,6 +569,7 @@ fn mcp_words(msg: &str) -> String {
         out.push_str(&match &flag[..end] {
             "mount" => "mounts".to_string(),
             "artifact" => "artifacts".to_string(),
+            "total" => "totals".to_string(),
             "output" => "output_dir".to_string(),
             name => name.replace('-', "_"),
         });
@@ -578,6 +581,22 @@ fn mcp_words(msg: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The values of `--total` for the `totals` of a call.
+fn total_args(totals: &Value) -> Result<Vec<String>, String> {
+    let wrong = "`totals` must be an object with a list of case names for each total, for example `{\"restart\": [\"close\", \"open\"]}`.";
+    let mut out = Vec::new();
+    for (name, cases) in totals.as_object().ok_or(wrong)? {
+        let cases = cases.as_array().ok_or(wrong)?;
+        let cases: Option<Vec<&str>> = cases.iter().map(Value::as_str).collect();
+        let cases = cases.filter(|c| !c.is_empty()).ok_or(wrong)?;
+        if name.contains('=') {
+            return Err(format!("The name of the total `{name}` cannot have a `=`."));
+        }
+        out.push(crate::totals::write_option(name, &cases));
+    }
+    Ok(out)
 }
 
 /// Check the arguments of a call against the schema of the tool: an unknown name or a wrong
@@ -1047,6 +1066,11 @@ fn tool_definitions() -> Vec<Tool> {
                         "items": {"type": "string"},
                         "description": "Files or folders that the build or the benchmark writes and that the run keeps, for example `work/results`. Get them with `verdict_artifacts`. Default: from `verdict.toml`."
                     },
+                    "totals": {
+                        "type": "object",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "description": "Add up the times of some cases, for example `{\"restart\": [\"close\", \"open\"]}`. Each total has a name and the names of its cases, and a `*` in a case name is any text. The result has the change of each total with its 99% range. Use it when work can move from one case to another. A total here replaces the one of `verdict.toml` with the same name. Default: from `verdict.toml`."
+                    },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
@@ -1059,14 +1083,14 @@ fn tool_definitions() -> Vec<Tool> {
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
-                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. Default: no profile."},
+                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. To leave out the setup and to get the functions of each case, let the program print `{\"verdict_case\": \"name\", \"start_ns\": ..., \"end_ns\": ...}` for each measured part, in nanoseconds since 1970. Default: no profile."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Stop each run after this many seconds, from 10 to 604800. 0 means no limit."},
                     "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower with 99% confidence. This needs a candidate, `wait: true` and at least 8 rounds."},
                     "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse with 99% confidence, for example `peak_memory`. This needs a candidate, `wait: true` and at least 8 rounds."},
-                    "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function of the profile. By default, you get the most important ones."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function and every marked case of the profile. By default, you get the most important ones."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public link that shows this profile. This needs `wait: true` and the same `profile`. For a link that shows only the times, use `verdict_share`."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
                     "wait": {"type": "boolean", "default": false, "description": "By default, the call returns the run ID immediately, and you check the progress with `verdict_status` every 10 to 15 seconds. With `true`, the call returns when the run is finished. Many clients stop a call after 60 seconds, which can cancel the run."}
@@ -1155,7 +1179,7 @@ fn tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
-                    "all_symbols": {"type": "boolean", "default": false, "description": "Include every function of the profile. By default, you get the most important ones."},
+                    "all_symbols": {"type": "boolean", "default": false, "description": "Include every function and every marked case of the profile. By default, you get the most important ones."},
                     "full_commands": {"type": "boolean", "default": false, "description": "Do not shorten long build and benchmark commands."},
                     "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases."}
                 },
@@ -1508,6 +1532,11 @@ fn dispatch_tool(
                 };
                 for path in paths {
                     cmd.arg(format!("--artifact={path}"));
+                }
+            }
+            if let Some(v) = args.get("totals") {
+                for total in total_args(v).map_err(ToolDispatchErr::ToolError)? {
+                    cmd.arg(format!("--total={total}"));
                 }
             }
             if let Some(v) = args.get("env") {

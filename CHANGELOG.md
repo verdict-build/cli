@@ -1,0 +1,17 @@
+# Changelog
+
+One line for each version, newest first. The line says what a user or an agent can do now that was
+not possible before. The CLI shows it one time after an update, and the release has the same text.
+The build fails when the version in `Cargo.toml` has no line here.
+
+## 0.18.0
+
+`--total "restart=close,open"` and `[totals]` in `verdict.toml` add up the times of some cases, and results name the versions: "bbolt is 12% faster than kvlite". A profile can cover only the measured part of a program, and each case.
+
+## 0.17.0
+
+Runs can have a label and a group, and `verdict compare` shows several runs next to each other. `verdict bench main main feat` measures a control, and the CLI tries again after a network error.
+
+## 0.16.0
+
+Each run and its report have the same ID.

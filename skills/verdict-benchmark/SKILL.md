@@ -10,6 +10,8 @@ Verdict times one command on a baseline and on a candidate, in alternating round
 
 When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
+After an update, the first command prints `New in verdict` on stderr one time. Do what the message says: run `verdict skill sync` if it asks for it, and read this skill again.
+
 ## Set up
 
 1. Run `verdict doctor --json` to check the sign-in, the config and the credits.
@@ -57,6 +59,15 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
 - `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
 - To add a control, name the baseline two times: `verdict bench main main feat --rounds 10`. The second `main` is an equal copy (`main (control)`), and its change shows the noise of this run. Trust a change of `feat`, also in one case, only if it is clearly larger than the change of the control. The control counts as a candidate and costs credits. `verdict bench main main` alone shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
+- To get one number for some cases, for example the time of a restart that has the cases `close` and `open`, define a total before the run. `verdict bench main . --total "restart=close,open"` defines it for one run. To have it in each run, use `verdict.toml`:
+
+  ```toml
+  [totals]
+  restart = ["close", "open"]
+  reads = ["read/*"]
+  ```
+
+  `*` in a case name is any text. With MCP, use `totals`. A total is the sum of the times of its cases in each round, with its own 99% range. Do not add the medians of the cases yourself: this gives no range. A run that is complete cannot get a new total. `--local` does not calculate totals.
 
 ### Suites with long rounds
 
@@ -123,13 +134,15 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 | `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
 | `Inconclusive` | Contains 0%, wider, or no range | Use more rounds (10, then 20), or do more work in each round |
 
-A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
+A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite". If the benchmark is weak, say so before you give a number.
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
   - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own 99% range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
+  - Verdict also reads the allocations that Go (`-benchmem`), JMH (`-prof gc`), BenchmarkDotNet (`MemoryDiagnoser`) and Divan (`AllocProfiler`) print for each case. They are the metrics `allocated` and `allocations`.
   - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, use the result of each case and not the total.
+  - `totals` has the totals that the run defined, each with its change, range and `verdict`. If an entry has a `note`, read it first: it says which case is missing. A total of a few cases does not change the verdict of the run.
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
@@ -145,10 +158,16 @@ Add `--profile runtime,symbols` to a comparison.
 - `profiling.time_by_origin` splits the CPU time between the code of the project (`project`), its libraries and runtime (`library`), and the kernel (`kernel`). `unknown` is code without a name.
 - `profiling.project_functions` lists the functions of the repository. The time of each one includes the library and kernel functions that it calls, so start here to find what to change.
 - `profiling.symbols` lists the time of each function on both versions, without the functions that it calls. `origin` says whose code it is. The data comes from one more run of `bench` after the timed rounds, so it does not slow them. That run costs the same per minute as the rounds.
+- If the program does setup work, let it mark its measured parts. Then the functions cover only these parts, and each case gets its own functions in `profiling.cases`. Read the clock before and after the part, and print one line, on stdout or stderr: `{"verdict_case": "parse/large", "start_ns": 1790496000000000000, "end_ns": 1790496000200000000}`.
+  - The two values are nanoseconds since 1970: `time.time_ns()` in Python, `time.Now().UnixNano()` in Go, `SystemTime` in Rust, `performance.timeOrigin + performance.now()` in JavaScript (milliseconds, so multiply by 1e6), `${EPOCHREALTIME/./}000` in bash.
+  - A case can have many parts, and several threads can print lines. Mark parts of a millisecond or more, not each operation. Print the lines after the measured work. The line can also have `ns` and `metrics`.
+  - `profiling.covered_pct` is the part of the CPU time that the profile covers. If it is 100, no sample is in a marked part, and the check `profile_marks` says why.
+  - The marks change only the profile. The time of a round is still the time of the complete command.
+  - Verdict counts CPU instructions only for a complete round. For the instructions of one case, run that case alone.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
 - `strace` is installed. To count system calls, run `verdict bench main --rounds 1 --bench "strace -f -c <command>"` and read the log. Do not use the times of that run.
-- If `symbols_truncated` is true, `--all-symbols` returns every row.
+- If `symbols_truncated` is true or `cases_notice` is there, `--all-symbols` returns every row.
 
 ## Handle a failure
 

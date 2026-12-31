@@ -23,7 +23,7 @@ A run has two commands, `build` and `bench`.
 
 The default of 10 rounds is a good number. A 99% range needs at least 8. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
 
-You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time. This extra run also costs the same per minute.
+You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time. This extra run also costs the same per minute. A program that marks its measured parts gets a profile without its setup, and one for each case: see "Find the cause" in the skill `verdict-benchmark`.
 
 ## Read the run data
 

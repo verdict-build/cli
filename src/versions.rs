@@ -1,6 +1,9 @@
 //! The labels of the versions of a run. Each output shows them: the table, the JSON, the MCP
 //! tools, the report and the emails.
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
 use crate::bundle::PackedVersion;
 
 const UNCOMMITTED: &str = " + uncommitted changes";
@@ -47,6 +50,63 @@ pub fn version_labels(
 /// True if the candidate has the same commit and the same files as the baseline.
 pub fn is_control(baseline: &PackedVersion, candidate: &PackedVersion) -> bool {
     baseline.commit_sha == candidate.commit_sha && baseline.tree_sha == candidate.tree_sha
+}
+
+/// The Git repository of each folder, as a number: 0 for the one of the first folder, then 1 for the
+/// next other one. Worktrees and clones of one project are the same repository.
+pub fn repositories(dirs: &[&Path]) -> Vec<usize> {
+    let mut found: Vec<Repository> = Vec::new();
+    dirs.iter()
+        .map(|dir| {
+            let own = Repository::of(dir);
+            if let Some(at) = found.iter().position(|r| r.is_same(&own)) {
+                return at;
+            }
+            found.push(own);
+            found.len() - 1
+        })
+        .collect()
+}
+
+struct Repository {
+    dir: PathBuf,
+    git_dir: Option<PathBuf>,
+}
+
+impl Repository {
+    fn of(dir: &Path) -> Self {
+        let git_dir = git(dir, &["rev-parse", "--git-common-dir"])
+            .and_then(|path| dir.join(path).canonicalize().ok());
+        Self {
+            dir: dir.to_path_buf(),
+            git_dir,
+        }
+    }
+
+    /// Two clones have the same first commit. A clone without its old commits has the same address.
+    fn is_same(&self, other: &Self) -> bool {
+        if self.git_dir == other.git_dir {
+            return true;
+        }
+        let shared = |args: &[&str]| {
+            let lines = |dir: &Path| git(dir, args).unwrap_or_default();
+            let (a, b) = (lines(&self.dir), lines(&other.dir));
+            a.lines()
+                .any(|line| !line.is_empty() && b.lines().any(|other| other == line))
+        };
+        shared(&["config", "--get", "remote.origin.url"])
+            || shared(&["rev-list", "--max-parents=0", "HEAD"])
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    Some(String::from_utf8(out.stdout).ok()?.trim().to_string())
 }
 
 /// Shortens a label for a table to about `max` characters. The marks at its end stay, because two
@@ -147,5 +207,37 @@ mod tests {
         );
         assert_eq!(short_label(&format!("{long} (2)"), 10), "a-very-lo… (2)");
         assert_eq!(short_label(&format!("x/{long}"), 10), "…r-a-table");
+    }
+
+    #[test]
+    fn worktrees_and_clones_are_one_repository() {
+        let top = std::env::temp_dir().join(format!("verdict-repositories-{}", std::process::id()));
+        std::fs::create_dir_all(&top).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let id = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+            let args: Vec<&str> = id.iter().chain(args).copied().collect();
+            assert!(git(dir, &args).is_some(), "git {args:?}");
+        };
+        let new = |name: &str| {
+            let dir = top.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            run(&dir, &["init", "-q"]);
+            run(&dir, &["commit", "-q", "--allow-empty", "-m", name]);
+            dir
+        };
+        let (kv, other) = (new("kv"), new("other"));
+        run(&kv, &["worktree", "add", "-q", "../worktree"]);
+        run(&top, &["clone", "-q", "kv", "clone"]);
+        run(&top.join("clone"), &["remote", "remove", "origin"]);
+        let dirs = [
+            kv,
+            top.join("worktree"),
+            other.clone(),
+            top.join("clone"),
+            other,
+        ];
+        let dirs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        assert_eq!(repositories(&dirs), [0, 0, 1, 0, 1]);
+        let _ = std::fs::remove_dir_all(&top);
     }
 }
