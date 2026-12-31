@@ -6117,8 +6117,19 @@ fn print_human_run_summary(
 
         if let Some(syms) = r["symbols"].as_array().filter(|a| !a.is_empty()) {
             let shown = syms.len().min(6);
+            let samples: Vec<String> = verdict_cli::details::profile_samples(r)
+                .iter()
+                .map(|(side, count)| match one {
+                    true => count.to_string(),
+                    false => format!("{side} {count}"),
+                })
+                .collect();
+            let samples = match samples.is_empty() {
+                true => String::new(),
+                false => format!(" (samples: {})", samples.join(", ")),
+            };
             outln!(
-                "{:<col_w$}top {shown} of {} symbols:",
+                "{:<col_w$}top {shown} of {} symbols{samples}:",
                 "Symbols",
                 syms.len()
             );
