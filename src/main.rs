@@ -152,7 +152,7 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. A result needs at least 8 rounds. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
         /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.

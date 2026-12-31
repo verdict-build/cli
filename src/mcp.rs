@@ -1063,7 +1063,7 @@ fn tool_definitions() -> Vec<Tool> {
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. Default: the name of the folder."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. A result needs at least 8 rounds. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
