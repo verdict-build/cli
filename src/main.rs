@@ -55,9 +55,6 @@ struct Cli {
     /// Override the API endpoint.
     #[arg(long, env = "VERDICT_API_URL", hide = true)]
     api_url: Option<String>,
-    /// Override the upload endpoint.
-    #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
-    worker_upload_url: Option<String>,
     /// Use the repository in this folder instead of the current one.
     #[arg(
         short = 'C',
@@ -654,7 +651,7 @@ enum SkillCmd {
     },
 }
 
-fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
+fn resolve_client(cli: &Cli) -> Result<ApiClient, String> {
     let explicit_tok = cli
         .token
         .as_deref()
@@ -679,11 +676,7 @@ fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
         })
         .unwrap_or_else(|| DEFAULT_API_URL.into());
     let tok = explicit_tok.or_else(|| saved.as_ref().map(|c| c.api_token.clone()));
-    let upload = cli
-        .worker_upload_url
-        .clone()
-        .or_else(|| saved.and_then(|c| c.worker_upload_url));
-    Ok((ApiClient::new(&url, tok), upload))
+    Ok(ApiClient::new(&url, tok))
 }
 
 fn format_with_commas(whole: u64) -> String {
@@ -1104,7 +1097,7 @@ fn try_open_browser(url: &str) {
 /// The client for a public answer. It uses the sign-in only if there is one.
 fn client_without_sign_in(cli: &Cli) -> ApiClient {
     match resolve_client(cli) {
-        Ok((api, _)) => api,
+        Ok(api) => api,
         Err(_) => {
             let base = cli.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
             ApiClient::new(base, None)
@@ -1422,7 +1415,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::Login { no_browser } => {
-            let (api, upload) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let start: Value = api.post_json("/v1/auth/device/start", &json!({}))?;
             let uri = start["verification_uri"].as_str().unwrap_or("");
             let complete_uri = start["verification_uri_complete"]
@@ -1457,7 +1450,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         let email = poll["user"]["email"].as_str().unwrap_or("").to_string();
                         let creds = Credentials {
                             api_url: api.base_url.clone(),
-                            worker_upload_url: upload,
                             api_token: tok,
                             user_login: login.clone(),
                         };
@@ -1483,7 +1475,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Whoami => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let me: Value = api.get_json("/v1/me")?;
             if as_json {
                 outln!("{}", serde_json::to_string_pretty(&me).unwrap());
@@ -1563,7 +1555,7 @@ fn run(cli: Cli) -> Result<(), String> {
             group,
         } => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             if !*all && *limit == 0 {
                 return Err("Invalid `--limit 0`: use at least 1, or pass `--all`.".into());
             }
@@ -1677,7 +1669,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let path =
                 verdict_cli::compare::compare_path(run_ids, group.as_deref(), baseline.as_deref())?;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let view: Value = api.get_json(&path)?;
             if *csv {
                 outln!("{}", verdict_cli::compare::csv(&view));
@@ -1705,7 +1697,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     change[key] = json!(value);
                 }
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let job: Value = api
                 .patch_json(&format!("/v1/jobs/{run_id}"), &change)
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
@@ -1722,7 +1714,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Groups { repo, action } => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             if let Some(GroupsCmd::Rename { old, new }) = action {
                 let done: Value =
                     api.patch_json("/v1/groups", &json!({"name": old, "new_name": new}))?;
@@ -1756,7 +1748,7 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let res: Value = api.post_json(&format!("/v1/jobs/{run_id}/cancel"), &json!({}))?;
             let status = res["status"].as_str().unwrap_or("cancelled");
             if cli.json {
@@ -1773,7 +1765,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Tokens { action } => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             match action {
                 None | Some(TokensCmd::List) if !as_json => {
                     let res: Value = api.get_json("/v1/tokens")?;
@@ -1859,7 +1851,7 @@ fn run(cli: Cli) -> Result<(), String> {
             // How busy the service is. An answer without it is not an error.
             let mut queue = Value::Null;
             let (auth_ok, auth_detail) =
-                match resolve_client(&cli).map(|(api, _)| api.with_retry(Retry::never())) {
+                match resolve_client(&cli).map(|api| api.with_retry(Retry::never())) {
                     Ok(api) => match api.get_json::<Value>("/v1/me") {
                         Ok(me) => {
                             queue = api.get_json("/v1/queue").unwrap_or_default();
@@ -2119,7 +2111,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Usage => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let usage: Value = api.get_json("/v1/usage")?;
             if cli.json {
                 outln!("{}", serde_json::to_string_pretty(&usage).unwrap());
@@ -2130,7 +2122,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Balance => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let bal: Value = api.get_json("/v1/billing/balance")?;
             if as_json {
                 outln!("{}", serde_json::to_string_pretty(&bal).unwrap());
@@ -2293,7 +2285,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Plan { action } => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             match action {
                 None | Some(PlanCmd::Status) => {
                     let sub: Value = api.get_json("/v1/billing/subscription")?;
@@ -2464,7 +2456,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     None => RepoConfig::new(String::new(), String::new()).named_versions(named)?,
                 }),
             };
-            let api_and_upload = if *local {
+            let remote_api = if *local {
                 None
             } else {
                 Some(resolve_client(&cli)?)
@@ -2682,7 +2674,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let line = format!("⚠ Note        {warn}");
                     errln!("{}", line);
                 }
-            } else if let Some((ref api, _)) = api_and_upload {
+            } else if let Some(ref api) = remote_api {
                 // Fail fast on auth and zero credits BEFORE packaging or uploading bundles;
                 // the API service remains the sole enforcement authority for plans and quotas.
                 let bal = api.get_json::<Value>("/v1/billing/balance")?;
@@ -3135,7 +3127,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .collect();
                 (job, results, None, None)
             } else {
-                let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
+                let api = remote_api.expect("remote mode resolves API client");
 
                 // Check the upload limit before the service makes a job, so that no job stays without code.
                 if bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
@@ -3248,7 +3240,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "log_retention_sec": effective_log_retention_sec,
                             "profile_level": profile_wire,
                             "max_microusd": max_microusd,
-                            "await_bundle": upload_url.is_none(),
+                            "await_bundle": true,
                             "build_cache": cfg.build_cache && !*no_build_cache,
                             "label": label,
                             "group": group,
@@ -3264,24 +3256,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     errp!("\r\x1b[2K▸ Uploading   code for {job_id}...");
                     let _ = io::stderr().flush();
                 }
-                let uploaded = if let Some(ref u) = upload_url {
-                    ApiClient::new(u, None)
-                        .with_retry(api_retry)
-                        .put_bytes(&format!("/upload/{job_id}"), &bundle_bytes)
-                } else {
-                    let progress = |done: usize, total: usize| {
-                        if tty {
-                            let mib = |bytes: usize| bytes / (1024 * 1024);
-                            errp!(
-                                "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
-                                mib(done),
-                                mib(total)
-                            );
-                            let _ = io::stderr().flush();
-                        }
-                    };
-                    api.put_bundle(&job_id, &bundle_bytes, &progress)
+                let progress = |done: usize, total: usize| {
+                    if tty {
+                        let mib = |bytes: usize| bytes / (1024 * 1024);
+                        errp!(
+                            "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
+                            mib(done),
+                            mib(total)
+                        );
+                        let _ = io::stderr().flush();
+                    }
                 };
+                let uploaded = api.put_bundle(&job_id, &bundle_bytes, &progress);
                 clear_line();
                 if let Err(e) = uploaded {
                     // A run without its code must not stay in the queue. One try is enough: the
@@ -3799,7 +3785,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{run_id}"))
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
@@ -3886,7 +3872,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "`--list` does not work with `--include`, `--label` or `--hide-repo`.".into(),
                 );
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             if let Some(tok) = revoke {
                 if !is_valid_run_id(tok) {
                     return Err("Invalid share token.".into());
@@ -3991,7 +3977,7 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{run_id}"))
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
@@ -4059,7 +4045,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Err(format!("Invalid run ID `{rid}`."));
                 }
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let started = Instant::now();
             let deadline = timeout.map(|s| started + Duration::from_secs(s));
             let mut last_state: Vec<String> = vec![String::new(); run_ids.len()];
@@ -4167,7 +4153,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let mut listing = artifacts::list(&api, run_id)?;
             if let Some(side) = side {
                 artifacts::select(&mut listing, side)?;
@@ -4214,7 +4200,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 grep: grep.clone(),
             };
             filter.validate()?;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let tty = io::stdout().is_terminal() && io::stderr().is_terminal();
 
             // When reattaching to an active run on a TTY (`verdict logs <id>` or `verdict logs -f <id>`),
@@ -5080,7 +5066,7 @@ jobs:
             Ok(())
         }
         Cmd::Mcp { action: None } => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             mcp::run_stdio(&api).map_err(|e| e.to_string())
         }
     }
