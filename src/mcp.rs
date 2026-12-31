@@ -453,7 +453,6 @@ fn strip_ansi_mcp(raw: &str) -> String {
 
 fn sanitize_job_summary(job: &Value) -> Value {
     let run_id = job["id"].as_str().unwrap_or("");
-    let status = job["status"].as_str().unwrap_or("");
     let charged = job["charged_microusd"].as_i64().unwrap_or(0);
     let base = job["base_label"]
         .as_str()
@@ -483,8 +482,8 @@ fn sanitize_job_summary(job: &Value) -> Value {
         obj["cpu"] = Value::String(cpu.to_string());
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
-    if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
-        obj["progress"] = json!(crate::progress_json(job));
+    if let Some(progress) = crate::progress_json(job) {
+        obj["progress"] = progress;
     }
     crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj

@@ -427,6 +427,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_cases") => (
             200,
             json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
+                "progress": {"phase": "finalize", "completed_rounds": 10, "total_rounds": 10, "percent": 100, "message": "Round 10/10", "estimate": null},
                 "candidates": [{"id": "run_cases", "ref": "b", "label": "b", "status": "succeeded", "status_reason": "", "has_report": true}]}),
         ),
         ("GET", "/v1/receipts/run_cases") => (
@@ -2288,6 +2289,17 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     assert_eq!(result["cases"][0]["verdict"], "Faster");
     assert_eq!(result["cases"][1]["verdict"], "No difference");
     assert_eq!(error(6), "No run found with ID `run_missing`.");
+    // The progress stays after the end of the run.
+    let args = json!({"name": "verdict_status", "arguments": {"run_id": "run_cases"}});
+    let status = tool_json(&mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1]);
+    assert_eq!(status["progress"]["percent"], 100);
+    let args = ["status", "run_cases", "--json"];
+    let status = stdout_of(&run_verdict(api, TOKEN, Path::new("."), &args));
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["progress"]["completed_rounds"], 10);
+    let args = ["wait", "run_cases"];
+    let err = stderr_of(&run_verdict(api, TOKEN, Path::new("."), &args));
+    assert!(err.contains("run_cases  succeeded"), "{err}");
     assert!(
         requests_with_token(TOKEN)
             .iter()

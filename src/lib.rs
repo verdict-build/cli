@@ -275,7 +275,7 @@ pub fn is_final(job: &Value) -> bool {
     )
 }
 
-/// The progress of an active run for JSON output, with the cost in USD.
+/// The progress of a run for JSON output, with the cost in USD. A finished run has its end state.
 pub fn progress_json(job: &Value) -> Option<Value> {
     let mut progress = job["progress"].as_object()?.clone();
     if let Some(estimate) = progress.remove("estimate").filter(Value::is_object) {

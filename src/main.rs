@@ -3805,7 +3805,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let state_key = format!("{st}:{phase_msg}");
                     if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
-                        if phase_msg.is_empty() {
+                        if phase_msg.is_empty() || is_final(&job) {
                             errln!("▸ {rid}  {st} ({el})");
                         } else {
                             let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
