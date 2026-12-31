@@ -161,7 +161,7 @@ enum Cmd {
         /// How many physical cores each run gets. Use the smallest number that your program uses, because you pay for each core during the whole run. Default: `cores` in `verdict.toml`, or 1.
         #[arg(help_heading = "Measurement", long)]
         cores: Option<u32>,
-        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function. `symbols` runs the benchmark one more time for each version, and you pay for this time as for the rounds.
+        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function. `symbols` runs the benchmark one more time for each version, and you pay for this time as for the rounds. The program can mark its measured parts, so that the functions do not include the setup: see https://verdict.build/docs/profiling.
         #[arg(help_heading = "Measurement", long)]
         profile: Option<String>,
         /// Build everything again, without the build cache.
@@ -206,7 +206,7 @@ enum Cmd {
         /// Do not save the log. This is the same as `--log-retention 0`.
         #[arg(help_heading = "Result", long)]
         no_logs: bool,
-        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
+        /// With `--json`, include every function and every marked case of the profile. Without this option, you get the most important ones.
         #[arg(help_heading = "Result", long)]
         all_symbols: bool,
         /// With `--json`, do not shorten long build and benchmark commands.
@@ -316,7 +316,7 @@ enum Cmd {
     Results {
         /// Run ID, for example `run_9f0d39a5c5`.
         run_id: String,
-        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
+        /// With `--json`, include every function and every marked case of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
         /// With `--json`, do not shorten long build and benchmark commands.
@@ -342,7 +342,7 @@ enum Cmd {
         /// Stop waiting after this time, in seconds or with a unit: `90`, `20m`, `2h`. The runs themselves continue.
         #[arg(long, value_parser = verdict_cli::parse_seconds)]
         timeout: Option<u64>,
-        /// With `--json`, include every function of the profile. Without this option, you get the most important ones.
+        /// With `--json`, include every function and every marked case of the profile. Without this option, you get the most important ones.
         #[arg(long)]
         all_symbols: bool,
         /// With `--json`, do not shorten long build and benchmark commands.
@@ -6342,6 +6342,9 @@ fn print_human_run_summary(
                 true => String::new(),
                 false => format!(" (samples: {})", samples.join(", ")),
             };
+            if let Some(covered) = verdict_cli::marked::covered_text(r) {
+                outln!("{:<col_w$}covers {covered}", "Profile");
+            }
             outln!(
                 "{:<col_w$}top {shown} of {} symbols{samples}:",
                 "Symbols",
@@ -6365,6 +6368,11 @@ fn print_human_run_summary(
                     fmt_duration_ms(h),
                     verdict_cli::fmt_profile_change(b, h, d)
                 );
+            }
+            let cases = verdict_cli::marked::terminal_lines(r);
+            for (n, line) in cases.iter().enumerate() {
+                let title = if n == 0 { "Marked cases" } else { "" };
+                outln!("{title:<col_w$}{line}");
             }
         }
     }

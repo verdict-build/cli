@@ -9,6 +9,7 @@ pub mod config;
 pub mod details;
 pub mod local_run;
 pub mod log_hint;
+pub mod marked;
 pub mod mcp;
 pub mod mcp_install;
 pub mod output;

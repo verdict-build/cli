@@ -129,6 +129,7 @@ A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
   - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own 99% range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
+  - Verdict also reads the allocations that Go (`-benchmem`), JMH (`-prof gc`), BenchmarkDotNet (`MemoryDiagnoser`) and Divan (`AllocProfiler`) print for each case. They are the metrics `allocated` and `allocations`.
   - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, use the result of each case and not the total.
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
@@ -145,10 +146,16 @@ Add `--profile runtime,symbols` to a comparison.
 - `profiling.time_by_origin` splits the CPU time between the code of the project (`project`), its libraries and runtime (`library`), and the kernel (`kernel`). `unknown` is code without a name.
 - `profiling.project_functions` lists the functions of the repository. The time of each one includes the library and kernel functions that it calls, so start here to find what to change.
 - `profiling.symbols` lists the time of each function on both versions, without the functions that it calls. `origin` says whose code it is. The data comes from one more run of `bench` after the timed rounds, so it does not slow them. That run costs the same per minute as the rounds.
+- If the program does setup work, let it mark its measured parts. Then the functions cover only these parts, and each case gets its own functions in `profiling.cases`. Read the clock before and after the part, and print one line, on stdout or stderr: `{"verdict_case": "parse/large", "start_ns": 1790496000000000000, "end_ns": 1790496000200000000}`.
+  - The two values are nanoseconds since 1970: `time.time_ns()` in Python, `time.Now().UnixNano()` in Go, `SystemTime` in Rust, `performance.timeOrigin + performance.now()` in JavaScript (milliseconds, so multiply by 1e6), `${EPOCHREALTIME/./}000` in bash.
+  - A case can have many parts, and several threads can print lines. Mark parts of a millisecond or more, not each operation. Print the lines after the measured work. The line can also have `ns` and `metrics`.
+  - `profiling.covered_pct` is the part of the CPU time that the profile covers. If it is 100, no sample is in a marked part, and the check `profile_marks` says why.
+  - The marks change only the profile. The time of a round is still the time of the complete command.
+  - Verdict counts CPU instructions only for a complete round. For the instructions of one case, run that case alone.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
 - `strace` is installed. To count system calls, run `verdict bench main --rounds 1 --bench "strace -f -c <command>"` and read the log. Do not use the times of that run.
-- If `symbols_truncated` is true, `--all-symbols` returns every row.
+- If `symbols_truncated` is true or `cases_notice` is there, `--all-symbols` returns every row.
 
 ## Handle a failure
 

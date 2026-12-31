@@ -297,12 +297,13 @@ pub fn profile_samples(receipt: &Value) -> Vec<(&'static str, u64)> {
         .collect()
 }
 
-/// Adds the number of samples, the functions of the project and the share of each origin to
-/// `profiling`.
+/// Adds the number of samples, the marked parts, the functions of the project and the share of each
+/// origin to `profiling`.
 pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
     for (side, count) in profile_samples(receipt) {
         profiling["samples"][side] = json!(count);
     }
+    crate::marked::add_marks(profiling, receipt, all);
     let symbols = receipt["symbols"]
         .as_array()
         .map(Vec::as_slice)
