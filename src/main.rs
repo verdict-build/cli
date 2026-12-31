@@ -1108,10 +1108,8 @@ fn friendly_stop_reason(raw: &str) -> String {
 /// The page of a finished run: its report, or the comparison of its candidates.
 fn report_link(job: &Value) -> Option<String> {
     let views = verdict_cli::result_views(job);
-    let slug = views
-        .iter()
-        .find_map(|view| view["receipt_slug"].as_str())?;
-    Some(run_url(job["id"].as_str().unwrap_or(slug)))
+    let report = views.iter().find_map(verdict_cli::report_id)?;
+    Some(run_url(job["id"].as_str().unwrap_or(report)))
 }
 
 fn sanitize_run_json(j: &Value) -> Value {
@@ -2877,7 +2875,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "status": if failure.is_some() { "failed" } else { "succeeded" },
                             "status_reason": failure.map_or("", String::as_str),
                             "build_ms": result.build_ms,
-                            "receipt_slug": Value::Null,
+                            "has_report": false,
                         })
                     })
                     .collect();
@@ -2888,7 +2886,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "status_reason": "",
                     "charged_microusd": 0,
                     "cores": cfg.cores,
-                    "receipt_slug": Value::Null,
+                    "has_report": false,
                     "local": true,
                     "worker_cpu_model": outcome.cpu_model,
                     "base_label": base_target.label(),
@@ -4850,8 +4848,8 @@ fn build_enriched_result_json(
             clean["build"] = build;
         }
         clean["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
-        if let Some(slug) = job["receipt_slug"].as_str() {
-            clean["report_url"] = json!(run_url(slug));
+        if let Some(id) = verdict_cli::report_id(job) {
+            clean["report_url"] = json!(run_url(id));
             clean["report_access"] = json!("private");
         }
         if let Some(c_at) = job["created_at"].as_i64() {
@@ -4950,12 +4948,12 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     let mut profiling = verdict_cli::format_profiling_json(
         &r["categories"],
         &r["symbols"],
-        r["slug"].as_str(),
+        r["run_id"].as_str(),
         all_symbols,
     );
     verdict_cli::details::add_origins(&mut profiling, r, all_symbols);
     let mut out = json!({
-        "run_id": r["slug"],
+        "run_id": r["run_id"],
         "created_at": r["created_at"],
         "created_at_iso": r["created_at"].as_i64().map(verdict_cli::iso_utc),
         "bench_cmd": r["bench_cmd"],
@@ -6100,18 +6098,18 @@ fn print_human_run_summary(
         let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
         outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     }
-    let slug = job
-        .and_then(|j| j["receipt_slug"].as_str())
-        .or_else(|| receipt.and_then(|r| r["slug"].as_str()));
-    if let Some(slug) = slug {
-        outln!("{:<col_w$}{}", "Report", run_url(slug));
+    let report_id = job
+        .and_then(verdict_cli::report_id)
+        .or_else(|| receipt.and_then(|r| r["run_id"].as_str()));
+    if let Some(id) = report_id {
+        outln!("{:<col_w$}{}", "Report", run_url(id));
     }
     if let Some(sh) = share
         && let Some(surl) = sh["share_url"].as_str()
     {
         outln!("{:<col_w$}{surl} (public)", "Public share");
     }
-    if let Some(run_id) = slug {
+    if let Some(run_id) = report_id {
         outln!(
             "{:<col_w$}run `verdict results {run_id} --json`",
             "Raw results"
@@ -6312,8 +6310,8 @@ fn run_outcome(
 /// The results that `id` names, with their reports.
 fn fetch_results(api: &ApiClient, job: &Value, id: &str) -> Result<Vec<RunResult>, String> {
     let with_report = |view: Value| {
-        let receipt = match view["receipt_slug"].as_str() {
-            Some(slug) => Some(api.get_json_with_retry(&format!("/v1/receipts/{slug}"), 5)?),
+        let receipt = match verdict_cli::report_id(&view) {
+            Some(id) => Some(api.get_json_with_retry(&format!("/v1/receipts/{id}"), 5)?),
             None => None,
         };
         Ok((view, receipt))
@@ -6469,8 +6467,8 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
                 fmt_duration_ms(num("base_median_ms")),
                 fmt_duration_ms(num("head_median_ms"))
             );
-            let url = match r["slug"].as_str() {
-                Some(slug) => format!("  {}", run_url(slug)),
+            let url = match r["run_id"].as_str() {
+                Some(id) => format!("  {}", run_url(id)),
                 None => String::new(),
             };
             format!("{times}  {summary}{url}")
@@ -6827,7 +6825,7 @@ mod weak_benchmark_tests {
     #[test]
     fn checks_become_a_warning_and_a_json_field() {
         let receipt = json!({
-            "slug": "run_0123456789",
+            "run_id": "run_0123456789",
             "verdict": {"completed_rounds": 10, "total_rounds": 10},
             "hardware": {},
             "checks": [
