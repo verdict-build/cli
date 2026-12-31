@@ -46,7 +46,7 @@ pub fn version_labels(
 
 /// True if the candidate has the same commit and the same files as the baseline.
 pub fn is_control(baseline: &PackedVersion, candidate: &PackedVersion) -> bool {
-    baseline.commit_sha == candidate.commit_sha && baseline.tree == candidate.tree
+    baseline.commit_sha == candidate.commit_sha && baseline.tree_sha == candidate.tree_sha
 }
 
 /// Shortens a label for a table to about `max` characters. The marks at its end stay, because two
@@ -84,7 +84,7 @@ mod tests {
         PackedVersion {
             ref_in_bundle: String::new(),
             commit_sha: commit.into(),
-            tree: tree.into(),
+            tree_sha: tree.into(),
             dirty,
         }
     }

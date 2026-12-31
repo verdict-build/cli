@@ -83,6 +83,26 @@ A command with several candidates also has one `run_id`. To see the cases that a
 
 To find a lost run ID, use `verdict runs --json`. Filter with `verdict runs --repo <name>`. The name of `verdict bench --repo <name>` also selects the build cache: use the same name for the same project, also in worktrees, because a new name starts with an empty cache.
 
+## Keep the runs of one task together
+
+When you try more than one change for a task, give all its runs the same group and give each run a label:
+
+```bash
+verdict bench main . --rounds 10 --group faster-scan --label "arena allocator" --json
+verdict compare --group faster-scan --json
+```
+
+- Use one group for each optimization task, and one label for each try. The label says what is different, for example `arena allocator, 64 KiB blocks`. Do not repeat the branch name: the result has it.
+- Give the user the name of the group. They see the runs of a group together on the website.
+- `verdict label <run_id> "<text>" --group <name>` changes both later. `verdict groups` lists the groups, and `verdict runs --group <name>` lists the runs of one.
+- `verdict compare <run_id> <run_id>` compares runs that are not in one group. In the answer, `candidates` has the total change of each version, and `cases` has the change of each case by `run_id`. Read `notes` before you use the numbers. A candidate with `result: null` has no result, and `reason` says why.
+- Without `--baseline`, each change is against the baseline of its own run. Two runs did not share rounds, so never report from two of these changes that one try is faster than another one.
+- To compare the tries with each other, choose one: `verdict compare --group faster-scan --baseline <run_id>`. All changes are then against that version, through the baseline that the runs share. Report a direction only when `verdict_label` is `Faster` or `Slower`, and say that the versions ran in different runs.
+- The best answer comes from one run. Put the best tries in it before you decide: `verdict bench main try-a try-b --rounds 10`.
+- Keep the baseline commit, the benchmark command and the cores the same for all runs of a group. If not, `comparable` is `false`, and `reason` tells you what is different.
+
+With MCP, use `label` and `group` of `verdict_bench`, then `verdict_compare`, `verdict_label` and `verdict_groups`.
+
 ## Decide
 
 Read the JSON in this order. With several candidates, the fields of the run (`run_id`, `status`, `cost_usd`, `comparison_url`) are at the top, and each entry in `results` has the fields below for one candidate, the fastest first. `position` is the place of the candidate in the command.
@@ -146,8 +166,7 @@ With `--json`, errors go to stderr as `{"error", "error_code"}`. `verdict bench`
 
 - 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
 - 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse.
-- 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`.
-
+- 4: the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. After a lost connection the run is still active: check `verdict status <run_id>`. `error_code: "network"` means that the CLI could not reach Verdict, also after about one minute of new tries. The code did not fail. Check `verdict runs` before you start the run again.
 - 5: the time of `verdict wait --timeout` is over. Nothing failed, and the run continues.
 
 In all cases, stdout has the results that exist.

@@ -72,11 +72,14 @@ pub enum Failure {
 /// - `POST /v1/jobs` has an idempotency key: the service gives the same run again.
 /// - A second cancel changes nothing. A second sign-in code replaces a code that nobody saw, and
 ///   the service gives the token of a sign-in one time only.
+/// - A change of the label or the group of a run writes the same text again. To rename a group a
+///   second time gives an error, because the old name is gone, so that runs one time.
 ///
 /// Each other POST can make a second token, share link or checkout, so it runs one time.
 pub fn is_repeatable(method: &str, path: &str) -> bool {
     match method {
         "GET" | "PUT" | "DELETE" => true,
+        "PATCH" => path.starts_with("/v1/jobs/"),
         "POST" => {
             matches!(
                 path,
@@ -102,8 +105,12 @@ fn purpose(method: &str, path: &str) -> &'static str {
         "POST" if is("/tokens") => "create the token",
         "DELETE" if is("/tokens") => "revoke the token",
         "POST" if is("/billing/") => "open the checkout",
+        "PATCH" if path == "/v1/groups" => "rename the group",
+        "PATCH" => "change the label or the group",
         "POST" if is("/auth/logout") => "sign you out",
         "POST" if is("/auth/") => "sign you in",
+        _ if path == "/v1/groups" => "list the groups",
+        _ if path == "/v1/compare" => "compare the runs",
         _ if is("/shares") => "read the share links",
         _ if is("/tokens") => "read the tokens",
         _ if is("logs") => "read the log",

@@ -305,6 +305,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     let [all_symbols, full_commands, all_cases] = all;
     let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
     clean["status"] = view["status"].clone();
+    crate::compare::add_names(&mut clean, view);
     clean["cost_usd"] = json!(microusd_to_usd(
         view["charged_microusd"].as_i64().unwrap_or(0)
     ));
@@ -469,6 +470,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
     if let Some(progress) = crate::progress_json(job) {
         obj["progress"] = progress;
     }
+    crate::compare::add_names(&mut obj, job);
     crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj
 }
@@ -1051,6 +1053,8 @@ fn tool_definitions() -> Vec<Tool> {
                         "description": "Environment variables for the build and the benchmark. All versions get the same values. Example: `{\"COUNT\": \"20\"}`. Do not use this for secrets, because the report shows the values."
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. The name also selects the build cache, so use the same name for the same project. Default: the name of the folder."},
+                    "label": {"type": "string", "description": "A short text for this run, for example what you try."},
+                    "group": {"type": "string", "description": "A name that puts runs together, for example one group for each task. `verdict_compare` compares the runs of a group."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
@@ -1081,8 +1085,65 @@ fn tool_definitions() -> Vec<Tool> {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many runs to return. Default: 20."},
                     "cursor": {"type": "integer", "minimum": 1, "description": "To get older runs, pass the `next_cursor` of the previous answer."},
                     "repo": {"type": "string", "description": "Return only the runs of the repository with this name."},
-                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only the runs with this status."}
+                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only the runs with this status."},
+                    "group": {"type": "string", "description": "Return only the runs of this group."}
                 }
+            }),
+        ),
+        tool_def(
+            "verdict_compare",
+            "Compare Several Runs",
+            "Compare the results of several runs, or of all runs in a group. `candidates` has one entry for each version, and `cases` has the change of each case by `run_id`. Without `baseline`, each change is against the baseline of its own run: different runs do not share rounds, so never say that one candidate is faster than another one. With `baseline`, all changes are against that version, and `verdict_label` says if there is a clear difference. For the best answer, put the versions in one run with `verdict_bench`. Read `notes` first. When `comparable` is false, `reason` says why.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "The IDs of the runs. The ID of a candidate, for example `run_9f0d39a5c5_2`, selects only that candidate. Use this or `group`."},
+                    "group": {"type": "string", "description": "Compare all runs of this group, the oldest first."},
+                    "baseline": {"type": "string", "description": "Show all results against this version: the ID of a run, or of a candidate in the comparison. Verdict connects two runs through the baseline that both measured."},
+                    "cases": {"type": "boolean", "default": false, "description": "Return every case. By default, a long list has only the cases with the largest clear changes."}
+                }
+            }),
+        ),
+        tool_def(
+            "verdict_label",
+            "Label a Run",
+            "Change the label or the group of a run. A field that you leave out stays the same.",
+            [false, true, true, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
+                    "label": {"type": "string", "description": "The new label. An empty text removes it."},
+                    "group": {"type": "string", "description": "The group of the run. A new name makes a new group. An empty text takes the run out of its group."}
+                },
+                "required": ["run_id"]
+            }),
+        ),
+        tool_def(
+            "verdict_groups",
+            "List Groups of Runs",
+            "List the groups of runs, the last used first, with the number of runs, the repositories and the cost.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Return only the groups with runs of this repository, and count only these runs."}
+                }
+            }),
+        ),
+        tool_def(
+            "verdict_group_rename",
+            "Rename a Group",
+            "Give a group of runs another name. If the new name exists, the two groups become one, and you cannot undo that.",
+            [false, true, false, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The name of the group now."},
+                    "new_name": {"type": "string", "description": "The new name."}
+                },
+                "required": ["name", "new_name"]
             }),
         ),
         tool_def(
@@ -1471,6 +1532,11 @@ fn dispatch_tool(
             if let Some(r) = args.get("repo").and_then(Value::as_str) {
                 cmd.arg("--repo").arg(r);
             }
+            for key in ["label", "group"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str) {
+                    cmd.arg(format!("--{key}={text}"));
+                }
+            }
             if args.get("full_commands").and_then(Value::as_bool) == Some(true) {
                 cmd.arg("--full-commands");
             }
@@ -1743,8 +1809,10 @@ fn dispatch_tool(
             };
             let repo = args.get("repo").and_then(Value::as_str);
             let status = args.get("status").and_then(Value::as_str);
-            let filters =
-                crate::runs_filter_query(repo, status).map_err(ToolDispatchErr::ToolError)?;
+            let group = args.get("group").and_then(Value::as_str);
+            let filters = crate::runs_filter_query(repo, status)
+                .map_err(ToolDispatchErr::ToolError)?
+                + &crate::compare::group_filter(group);
             let path = match cursor {
                 Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}{filters}"),
                 None => format!("/v1/jobs?limit={limit}{filters}"),
@@ -1765,7 +1833,7 @@ fn dispatch_tool(
             });
             if has_more && let Some(c) = next_cursor {
                 let mut call = format!("limit={limit}, cursor={c}");
-                for (key, value) in [("repo", repo), ("status", status)] {
+                for (key, value) in [("repo", repo), ("status", status), ("group", group)] {
                     if let Some(v) = value {
                         call.push_str(&format!(", {key}=\"{v}\""));
                     }
@@ -1831,6 +1899,60 @@ fn dispatch_tool(
                 _ => format!("Run `{id}` has no result yet."),
             };
             Err(ToolDispatchErr::ToolError(msg))
+        }
+        "verdict_compare" => {
+            let ids = args.get("run_ids").and_then(Value::as_array);
+            let ids: Vec<String> = ids
+                .into_iter()
+                .flatten()
+                .map(|id| validate_id_token(id.as_str().unwrap_or(""), "run_ids").map(String::from))
+                .collect::<Result<_, _>>()
+                .map_err(ToolDispatchErr::ToolError)?;
+            let group = args.get("group").and_then(Value::as_str);
+            let baseline = match args.get("baseline").and_then(Value::as_str) {
+                Some(id) => {
+                    Some(validate_id_token(id, "baseline").map_err(ToolDispatchErr::ToolError)?)
+                }
+                None => None,
+            };
+            let mut view: Value = crate::compare::compare_path(&ids, group, baseline)
+                .and_then(|path| api.get_json(&path))
+                .map_err(ToolDispatchErr::ToolError)?;
+            if args.get("cases").and_then(Value::as_bool) != Some(true) {
+                crate::compare::shorten_cases(&mut view);
+            }
+            Ok(view)
+        }
+        "verdict_label" => {
+            let id = run_id_arg()?;
+            let mut change = json!({});
+            for key in ["label", "group"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str) {
+                    change[key] = match text.trim() {
+                        "" => Value::Null,
+                        _ => json!(text),
+                    };
+                }
+            }
+            let job: Value = api
+                .patch_json(&format!("/v1/jobs/{id}"), &change)
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
+            Ok(sanitize_job_summary(&job))
+        }
+        "verdict_groups" => {
+            let repo = args.get("repo").and_then(Value::as_str);
+            api.get_json(&crate::compare::groups_path(repo))
+                .map_err(ToolDispatchErr::ToolError)
+        }
+        "verdict_group_rename" => {
+            for key in ["name", "new_name"] {
+                if !args[key].is_string() {
+                    return Err(ToolDispatchErr::ToolError(format!("`{key}` is required.")));
+                }
+            }
+            let body = json!({"name": args["name"], "new_name": args["new_name"]});
+            api.patch_json("/v1/groups", &body)
+                .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_balance" => {
             let raw: Value = api
