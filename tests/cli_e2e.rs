@@ -1197,6 +1197,24 @@ fn repo_config_defaults_mounts_and_image() {
     assert_eq!(jobs[0]["build_cmd"], "true");
     assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
+    // `--mount` replaces the mount of the file with the same target. The files do not mix.
+    fs::create_dir_all(tmp.join("other")).unwrap();
+    fs::write(tmp.join("other/new.json"), "{}").unwrap();
+    let args = ["bench", "main", "--detach", "--mount", "../other:testdata"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    assert!(stderr_of(&out).contains("(2 files)"), "{}", stderr_of(&out));
+    assert!(!stderr_of(&out).contains("../data:testdata"));
+    let sent = sent_jobs(&posts).len();
+    let args = [
+        "bench",
+        "main",
+        "--mount=../other:lib",
+        "--mount=../data:lib",
+    ];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    assert!(err.contains("/other` and `"), "{err}");
+    assert_eq!(sent_jobs(&posts).len(), sent, "nothing was sent");
+
     let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
     let text = stdout_of(&image);
     assert!(

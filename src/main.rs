@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    DiffTarget, MountSpec, PackedVersion, VersionSource, create_clean_bundle, parse_config_mount,
-    parse_diff_target, parse_mount_spec,
+    DiffTarget, MountSpec, PackedVersion, VersionSource, check_mounts, create_clean_bundle,
+    parse_config_mount, parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
 use verdict_cli::local_run::{
@@ -130,7 +130,7 @@ enum Cmd {
             conflicts_with = "bench"
         )]
         bench_file: Option<PathBuf>,
-        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once.
+        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once, with another target each time. It replaces the mount of `verdict.toml` with the same target.
         #[arg(
             help_heading = "Build and benchmark",
             long = "mount",
@@ -2329,14 +2329,21 @@ fn run(cli: Cli) -> Result<(), String> {
                         .into(),
                 );
             }
-            // A file of `--mount` wins over the same file of `mount` in `verdict.toml`.
-            let mut all_mounts: Vec<MountSpec> = cfg
-                .mount
-                .iter()
-                .map(|m| parse_config_mount(&repo_root, m))
-                .collect::<Result<_, _>>()?;
-            all_mounts.extend(flag_mounts);
+            // `--mount` replaces the complete mount of `verdict.toml` that has the same target.
             let mut cfg = cfg;
+            let mut all_mounts: Vec<MountSpec> = Vec::new();
+            for raw in std::mem::take(&mut cfg.mount) {
+                let mount = parse_config_mount(&repo_root, &raw)?;
+                if flag_mounts
+                    .iter()
+                    .all(|f| f.dest_subdir != mount.dest_subdir)
+                {
+                    all_mounts.push(mount);
+                    cfg.mount.push(raw);
+                }
+            }
+            all_mounts.extend(flag_mounts);
+            check_mounts(&all_mounts)?;
             for path in artifacts {
                 if !cfg.artifacts.contains(path) {
                     cfg.artifacts.push(path.clone());

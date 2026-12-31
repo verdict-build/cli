@@ -510,6 +510,98 @@ fn file_git_mode(path: &Path) -> &'static str {
     "100644"
 }
 
+/// The files of a mount: the path on this computer, the path in the upload, and true for a file
+/// that git does not track. A file that the user names itself is uploaded. In a folder without
+/// git, no file is tracked.
+fn mount_files(m: &MountSpec) -> Result<Vec<(PathBuf, String, bool)>, String> {
+    let meta = fs::symlink_metadata(&m.source)
+        .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
+    if meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Ok(vec![(m.source.clone(), m.dest_subdir.clone(), false)]);
+    }
+    let in_git = m.source.join(".git").exists();
+    let untracked = if in_git {
+        Some(untracked_files(&m.source)?)
+    } else {
+        None
+    };
+    let rels: Vec<String> = if in_git {
+        git_out(
+            &m.source,
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            &[],
+        )?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+    } else {
+        let mut v = Vec::new();
+        collect_plain_files(&m.source, &m.source, &mut v)?;
+        v.sort();
+        v
+    };
+    Ok(rels
+        .into_iter()
+        .filter_map(|rel| {
+            let abs = m.source.join(&rel);
+            let keep = fs::symlink_metadata(&abs)
+                .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
+                .unwrap_or(false);
+            let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
+            keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
+        })
+        .collect())
+}
+
+/// Refuses two mounts whose files would mix in one folder. The benchmark could then use files of
+/// the wrong source, and the result would not show it. A mount inside the folder of another mount
+/// is correct when the other one has no files there.
+pub fn check_mounts(mounts: &[MountSpec]) -> Result<(), String> {
+    let inside = |path: &str, folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for (i, a) in mounts.iter().enumerate() {
+        for b in &mounts[i + 1..] {
+            if a.dest_subdir == b.dest_subdir {
+                return Err(format!(
+                    "Two mounts have the same target `{}`: `{}` and `{}`. Their files would mix. Give each mount its own target.",
+                    a.dest_subdir,
+                    a.source.display(),
+                    b.source.display()
+                ));
+            }
+            let (outer, inner) = if inside(&b.dest_subdir, &a.dest_subdir) {
+                (a, b)
+            } else if inside(&a.dest_subdir, &b.dest_subdir) {
+                (b, a)
+            } else {
+                continue;
+            };
+            let target = &inner.dest_subdir;
+            let mixes = mount_files(outer)?
+                .iter()
+                .any(|(_, path, _)| path == target || inside(path, target) || inside(target, path));
+            if mixes {
+                return Err(format!(
+                    "The files of two mounts would mix in `{target}`: `{}` (target `{}`) already has files there, and `{}` has the target `{target}`. Give one of them another target.",
+                    outer.source.display(),
+                    outer.dest_subdir,
+                    inner.source.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stage external `--mount` files directly into `repo_root`'s object store and the isolated
 /// temporary `GIT_INDEX_FILE` without mutating either repository's working tree or index.
 fn stage_mounts_into_index(
@@ -521,54 +613,7 @@ fn stage_mounts_into_index(
 ) -> Result<usize, String> {
     let mut added = 0usize;
     for m in mounts {
-        let meta = fs::symlink_metadata(&m.source)
-            .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
-        // The third value is true for a file that git does not track. A file that the user names
-        // itself is uploaded. In a directory without git, no file is tracked.
-        let pairs: Vec<(PathBuf, String, bool)> =
-            if meta.file_type().is_file() || meta.file_type().is_symlink() {
-                vec![(m.source.clone(), m.dest_subdir.clone(), false)]
-            } else {
-                let in_git = m.source.join(".git").exists();
-                let untracked = if in_git {
-                    Some(untracked_files(&m.source)?)
-                } else {
-                    None
-                };
-                let rels: Vec<String> = if in_git {
-                    git_out(
-                        &m.source,
-                        &[
-                            "ls-files",
-                            "--cached",
-                            "--others",
-                            "--exclude-standard",
-                            "-z",
-                        ],
-                        &[],
-                    )?
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-                } else {
-                    let mut v = Vec::new();
-                    collect_plain_files(&m.source, &m.source, &mut v)?;
-                    v.sort();
-                    v
-                };
-                rels.into_iter()
-                    .filter_map(|rel| {
-                        let abs = m.source.join(&rel);
-                        let keep = fs::symlink_metadata(&abs)
-                            .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
-                            .unwrap_or(false);
-                        let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
-                        keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
-                    })
-                    .collect()
-            };
-
+        let pairs = mount_files(m)?;
         let secret_patterns = untracked_secret_patterns(exclude_patterns);
         // One git process reads all files, because a mount can have thousands of them.
         let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -1014,7 +1059,7 @@ pub fn create_clean_bundle(
 #[cfg(test)]
 mod tests {
     use super::git_out;
-    use super::{is_excluded_path, parse_mount_spec};
+    use super::{MountSpec, is_excluded_path, parse_mount_spec, unique_run_nonce};
     use std::fs;
     use std::path::Path;
 
@@ -1207,6 +1252,36 @@ mod tests {
         assert!(super::parse_config_mount(&root, ".aws/config:data").is_err());
         assert!(super::parse_config_mount(&root, "kvbench:_kvbench").is_ok());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_that_would_mix_are_refused() {
+        let tmp = std::env::temp_dir().join(format!("verdict-mix-{}", unique_run_nonce()));
+        for dir in ["one/data", "two"] {
+            fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        fs::write(tmp.join("one/data/a"), "1").unwrap();
+        fs::write(tmp.join("two/b"), "2").unwrap();
+        let mounts = |list: &[&str]| -> Result<(), String> {
+            let specs: Vec<MountSpec> = list
+                .iter()
+                .map(|m| parse_mount_spec(&tmp, m).unwrap())
+                .collect();
+            super::check_mounts(&specs)
+        };
+        let same = mounts(&["one:lib", "two:lib/"]).unwrap_err();
+        assert!(same.contains("/one`") && same.contains("/two`"), "{same}");
+        for list in [
+            ["one:lib", "two:lib/data"],
+            ["two:lib/data", "one:lib"],
+            ["two/b:lib", "one:lib/x"],
+        ] {
+            let mixed = mounts(&list).unwrap_err();
+            assert!(mixed.contains("would mix"), "{mixed}");
+        }
+        assert_eq!(mounts(&["one:lib", "two:lib/other"]), Ok(()));
+        assert_eq!(mounts(&["one:lib", "two:lib2"]), Ok(()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -1049,7 +1049,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "mounts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`."
+                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`. Each one needs its own `<subdir>`. It replaces the mount of `verdict.toml` with the same `<subdir>`."
                     },
                     "artifacts": {
                         "type": "array",
