@@ -38,6 +38,8 @@ const CLI_VERSION: &str = concat!(
 );
 const DEFAULT_API_URL: &str = "https://api.verdict.build";
 
+mod compare_table;
+
 #[derive(Parser)]
 #[command(
     name = "verdict",
@@ -180,6 +182,12 @@ enum Cmd {
         /// Name of the repository in your list of runs. Default: the name of the folder.
         #[arg(help_heading = "Result", long)]
         repo: Option<String>,
+        /// A short text for this run, for example what you try. You see it in the list of runs. To change it later, use `verdict label`.
+        #[arg(help_heading = "Result", long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Put this run in a group, for example one group for each task. To compare all runs of a group, use `verdict compare --group`.
+        #[arg(help_heading = "Result", long, value_name = "NAME")]
+        group: Option<String>,
         /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
         #[arg(help_heading = "Result", long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
@@ -243,6 +251,63 @@ enum Cmd {
         /// Show only the runs with this status: `queued`, `running`, `succeeded`, `failed` or `cancelled`.
         #[arg(long)]
         status: Option<String>,
+        /// Show only the runs of this group.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+    },
+    /// Compare the results of several runs in one table.
+    #[command(
+        after_help = "Without `--baseline`, each column shows the change against the baseline of its own run. Different runs do not share rounds, so do not compare two columns by their size.\n\nWith `--baseline`, all columns show the change against that version. Verdict connects two runs through the baseline that both measured, so their baselines, commands and machines must be the same. For the best answer, put the versions in one run: `verdict bench A B`.\n\nExamples:\n  verdict compare run_9f0d39a5c5 run_1b2c3d4e5f      Two runs, with all their candidates\n  verdict compare run_9f0d39a5c5_2 run_1b2c3d4e5f    Only the second candidate of the first run\n  verdict compare --group faster-scan                All runs of a group\n  verdict compare --group faster-scan --baseline run_9f0d39a5c5    All results against one version\n  verdict compare --group faster-scan --csv          A table for a spreadsheet"
+    )]
+    Compare {
+        /// The IDs of the runs, or of single candidates.
+        #[arg(
+            value_name = "RUN_ID",
+            required_unless_present = "group",
+            conflicts_with = "group"
+        )]
+        run_ids: Vec<String>,
+        /// Compare all runs of this group, the oldest first.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+        /// Show all results against this version: the ID of a run, or of a candidate in the comparison.
+        #[arg(long, value_name = "RUN_ID")]
+        baseline: Option<String>,
+        /// Print the table as CSV. Times are in nanoseconds.
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Change the label or the group of a run.
+    #[command(
+        after_help = "Examples:\n  verdict label run_9f0d39a5c5 \"arena, second try\"      Set the label\n  verdict label run_9f0d39a5c5 --group faster-scan      Put the run in a group\n  verdict label run_9f0d39a5c5 --clear --clear-group    Remove both"
+    )]
+    Label {
+        /// Run ID, for example `run_9f0d39a5c5`.
+        run_id: String,
+        /// The new label.
+        #[arg(
+            conflicts_with = "clear",
+            required_unless_present_any = ["group", "clear", "clear_group"]
+        )]
+        text: Option<String>,
+        /// Put the run in this group. A new name makes a new group.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_group")]
+        group: Option<String>,
+        /// Remove the label.
+        #[arg(long)]
+        clear: bool,
+        /// Take the run out of its group.
+        #[arg(long)]
+        clear_group: bool,
+    },
+    /// List your groups of runs, or rename one.
+    #[command(args_conflicts_with_subcommands = true)]
+    Groups {
+        /// Show only the groups with runs of this repository, and count only these runs.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
+        #[command(subcommand)]
+        action: Option<GroupsCmd>,
     },
     /// Show the result of a finished run.
     Results {
@@ -457,6 +522,19 @@ enum Cmd {
         /// Install the pages, so that `man verdict` works.
         #[arg(long)]
         install: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum GroupsCmd {
+    /// Give a group another name. If the new name exists, the two groups become one.
+    Rename {
+        /// The name of the group now.
+        #[arg(value_name = "OLD")]
+        old: String,
+        /// The new name.
+        #[arg(value_name = "NEW")]
+        new: String,
     },
 }
 
@@ -1137,6 +1215,7 @@ fn sanitize_run_json(j: &Value) -> Value {
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
+    verdict_cli::compare::add_names(&mut obj, j);
     verdict_cli::add_candidates(&mut obj, j, friendly_stop_reason);
     obj
 }
@@ -1465,13 +1544,15 @@ fn run(cli: Cli) -> Result<(), String> {
             all,
             repo,
             status,
+            group,
         } => {
             let as_json = cli.json;
             let (api, _) = resolve_client(&cli)?;
             if !*all && *limit == 0 {
                 return Err("Invalid `--limit 0`: use at least 1, or pass `--all`.".into());
             }
-            let filters = verdict_cli::runs_filter_query(repo.as_deref(), status.as_deref())?;
+            let filters = verdict_cli::runs_filter_query(repo.as_deref(), status.as_deref())?
+                + &verdict_cli::compare::group_filter(group.as_deref());
             let target = if *all { usize::MAX } else { *limit as usize };
             let mut jobs: Vec<Value> = Vec::new();
             let mut cursor: Option<u64> = None;
@@ -1543,6 +1624,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let cost = fmt_usd(j["charged_microusd"].as_i64().unwrap_or(0));
                 let report = report_link(j).unwrap_or_else(|| "-".into());
                 outln!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
+                if let Some(names) = compare_table::names_line(j) {
+                    outln!("  {names}");
+                }
                 if views.len() > 1 && j["status"] == "succeeded" {
                     for view in &views {
                         let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
@@ -1559,6 +1643,90 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     outln!("\nShowing {} runs. Pass `--all` to show all.", jobs.len());
                 }
+            }
+            Ok(())
+        }
+        Cmd::Compare {
+            run_ids,
+            group,
+            baseline,
+            csv,
+        } => {
+            let mut ids = run_ids.iter().chain(baseline);
+            if let Some(id) = ids.find(|id| !is_valid_run_id(id)) {
+                return Err(format!("Invalid run ID `{id}`."));
+            }
+            let path =
+                verdict_cli::compare::compare_path(run_ids, group.as_deref(), baseline.as_deref())?;
+            let (api, _) = resolve_client(&cli)?;
+            let view: Value = api.get_json(&path)?;
+            if *csv {
+                outln!("{}", verdict_cli::compare::csv(&view));
+                errp!("{}", compare_table::remarks(&view));
+            } else if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&view).unwrap());
+            } else {
+                outp!("{}", compare_table::comparison(&view, terminal_size().0));
+            }
+            Ok(())
+        }
+        Cmd::Label {
+            run_id,
+            text,
+            group,
+            clear,
+            clear_group,
+        } => {
+            if !is_valid_run_id(run_id) {
+                return Err("Invalid run ID.".into());
+            }
+            let mut change = json!({});
+            for (key, value, remove) in [("label", text, clear), ("group", group, clear_group)] {
+                if value.is_some() || *remove {
+                    change[key] = json!(value);
+                }
+            }
+            let (api, _) = resolve_client(&cli)?;
+            let job: Value = api
+                .patch_json(&format!("/v1/jobs/{run_id}"), &change)
+                .map_err(|e| verdict_cli::run_error(run_id, e))?;
+            if cli.json {
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&sanitize_run_json(&job)).unwrap()
+                );
+            } else {
+                let names = compare_table::names_line(&job);
+                let names = names.unwrap_or_else(|| "no label and no group".into());
+                outln!("Run {}: {names}", job["id"].as_str().unwrap_or(run_id));
+            }
+            Ok(())
+        }
+        Cmd::Groups { repo, action } => {
+            let (api, _) = resolve_client(&cli)?;
+            if let Some(GroupsCmd::Rename { old, new }) = action {
+                let done: Value =
+                    api.patch_json("/v1/groups", &json!({"name": old, "new_name": new}))?;
+                if cli.json {
+                    outln!("{}", serde_json::to_string_pretty(&done).unwrap());
+                } else {
+                    let name = done["name"].as_str().unwrap_or(new);
+                    let runs = done["runs"].as_u64().unwrap_or(0);
+                    let s = if runs == 1 { "" } else { "s" };
+                    outln!("The group `{name}` has {runs} run{s}.");
+                }
+                return Ok(());
+            }
+            let found: Value = api.get_json(&verdict_cli::compare::groups_path(repo.as_deref()))?;
+            let groups = verdict_cli::compare::list(&found, "groups");
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&found).unwrap());
+            } else if groups.is_empty() {
+                outln!(
+                    "No groups. Put a run in a group with `verdict bench --group <NAME>` or `verdict label <RUN_ID> --group <NAME>`."
+                );
+            } else {
+                outp!("{}", compare_table::groups(groups));
             }
             Ok(())
         }
@@ -2203,6 +2371,8 @@ fn run(cli: Cli) -> Result<(), String> {
             artifacts,
             env,
             repo,
+            label,
+            group,
             cores,
             timeout,
             profile,
@@ -2427,6 +2597,11 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             if *detach && *local {
                 return Err("`--detach` does not work with `--local`.".into());
+            }
+            if *local && (label.is_some() || group.is_some()) && !*as_json && !cli.quiet {
+                errln!(
+                    "▸ Note        A local run is not saved, so `--label` and `--group` have no effect."
+                );
             }
             if *detach && (gate.is_some() || share_wire.is_some()) {
                 return Err(
@@ -2975,6 +3150,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "base_ref": art.base.ref_in_bundle,
                             "base_commit_sha": art.base.commit_sha,
                             "base_dirty": art.base.dirty,
+                            "base_tree_sha": art.base.tree_sha,
                             "base_label": base_target.label(),
                             // Empty: the run measures only the base.
                             "candidates": candidates,
@@ -2996,6 +3172,8 @@ fn run(cli: Cli) -> Result<(), String> {
                             "max_microusd": max_microusd,
                             "await_bundle": upload_url.is_none(),
                             "build_cache": cfg.build_cache && !*no_build_cache,
+                            "label": label,
+                            "group": group,
                         }),
                     )
                     .inspect_err(|_| clear_line())?;
@@ -3037,6 +3215,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 if interactive {
                     errln!("✓ Accepted    {job_id}");
+                    if let Some(names) = compare_table::names_line(&accepted) {
+                        errln!("▸ Run         {names}");
+                    }
                 }
 
                 // `--detach` / `--no-wait`: return immediately with the run ID.
@@ -3053,6 +3234,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "report_access": "private",
                             "bundle": { "skipped_submodules": art.skipped_submodules },
                         });
+                        verdict_cli::compare::add_names(&mut out, &accepted);
                         match candidate_targets.as_slice() {
                             [] => {}
                             [one] => out["candidate"] = json!(one.label()),
@@ -3069,6 +3251,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         outln!("Run ID      {job_id}");
                         outln!("Status      queued");
+                        for (key, title) in [("label", "Label"), ("group", "Group")] {
+                            if let Some(text) = accepted[key].as_str() {
+                                outln!("{title:<11} {text}");
+                            }
+                        }
                         outln!("Follow      verdict logs -f {job_id}");
                         outln!("Results     verdict results {job_id}");
                         if !cfg.artifacts.is_empty() {
@@ -4824,6 +5011,7 @@ fn build_enriched_result_json(
     let mut clean = format_clean_result_json_opts(raw_receipt, all_symbols, full_commands);
     if let Some(job) = job_opt {
         clean["status"] = job["status"].clone();
+        verdict_cli::compare::add_names(&mut clean, job);
         let charged = job["charged_microusd"].as_i64().unwrap_or(0);
         clean["cost_usd"] = json!(microusd_to_json_usd(charged));
         if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
@@ -6095,6 +6283,7 @@ fn print_human_run_summary(
         }
     }
     if let Some(j) = job {
+        print_names(j, col_w);
         let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
         outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     }
@@ -6386,6 +6575,15 @@ fn run_json(
     }
 }
 
+/// The rows with the label and the group of a run, when it has them.
+fn print_names(job: &Value, col_w: usize) {
+    for (key, title) in [("label", "Label"), ("group", "Group")] {
+        if let Some(text) = job[key].as_str() {
+            outln!("{title:<col_w$}{text}");
+        }
+    }
+}
+
 /// Prints the result of a run: the full summary of one result, or one line for each candidate.
 fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_logs_hint: bool) {
     if let [(view, receipt)] = results {
@@ -6493,6 +6691,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             friendly_stop_reason(reason)
         );
     }
+    print_names(job, col_w);
     let cost = job["charged_microusd"].as_i64().unwrap_or(0);
     outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     if let Some(id) = run_id {

@@ -4,6 +4,7 @@
 pub mod api;
 pub mod artifacts;
 pub mod bundle;
+pub mod compare;
 pub mod config;
 pub mod details;
 pub mod local_run;
@@ -349,7 +350,9 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
 }
 
 /// The fields of a result that are the same for all candidates of a run.
-const RUN_FIELDS: [&str; 13] = [
+const RUN_FIELDS: [&str; 15] = [
+    "label",
+    "group",
     "bench_cmd",
     "bench_cmd_bytes",
     "bench_cmd_sha256",
@@ -382,6 +385,7 @@ pub fn several_results(
         "baseline": text("base_label").or_else(|| text("base_ref")),
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
     });
+    compare::add_names(&mut out, job);
     if let Some(id) = job["id"].as_str() {
         out["comparison_url"] = json!(run_url(id));
     }

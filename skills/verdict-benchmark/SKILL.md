@@ -81,6 +81,26 @@ A command with several candidates also has one `run_id`. A log that has `lost_by
 
 To find a lost run ID, use `verdict runs --json`. If other agents use the same account, name your runs with `verdict bench --repo <name>` and filter with `verdict runs --repo <name>`.
 
+## Keep the runs of one task together
+
+When you try more than one change for a task, give all its runs the same group and give each run a label:
+
+```bash
+verdict bench main . --rounds 10 --group faster-scan --label "arena allocator" --json
+verdict compare --group faster-scan --json
+```
+
+- Use one group for each optimization task, and one label for each try. The label says what is different, for example `arena allocator, 64 KiB blocks`. Do not repeat the branch name: the result has it.
+- Give the user the name of the group. They see the runs of a group together on the website.
+- `verdict label <run_id> "<text>" --group <name>` changes both later. `verdict groups` lists the groups, and `verdict runs --group <name>` lists the runs of one.
+- `verdict compare <run_id> <run_id>` compares runs that are not in one group. In the answer, `candidates` has the total change of each version, and `cases` has the change of each case by `run_id`. Read `notes` before you use the numbers. A candidate with `result: null` has no result, and `reason` says why.
+- Without `--baseline`, each change is against the baseline of its own run. Two runs did not share rounds, so never report from two of these changes that one try is faster than another one.
+- To compare the tries with each other, choose one: `verdict compare --group faster-scan --baseline <run_id>`. All changes are then against that version, through the baseline that the runs share. Report a direction only when `verdict_label` is `Faster` or `Slower`, and say that the versions ran in different runs.
+- The best answer comes from one run. Put the best tries in it before you decide: `verdict bench main try-a try-b --rounds 10`.
+- Keep the baseline commit, the benchmark command and the cores the same for all runs of a group. If not, `comparable` is `false`, and `reason` tells you what is different.
+
+With MCP, use `label` and `group` of `verdict_bench`, then `verdict_compare`, `verdict_label` and `verdict_groups`.
+
 ## Decide
 
 Read the JSON in this order. With several candidates, the fields of the run (`run_id`, `status`, `cost_usd`, `comparison_url`) are at the top, and each entry in `results` has the fields below for one candidate, the fastest first. `position` is the place of the candidate in the command.

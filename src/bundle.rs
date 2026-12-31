@@ -226,6 +226,8 @@ pub struct BundleArtifact {
 pub struct PackedVersion {
     pub ref_in_bundle: String,
     pub commit_sha: String,
+    /// The ID of all packed files. Two versions with the same files have the same ID.
+    pub tree_sha: String,
     pub dirty: bool,
 }
 
@@ -942,6 +944,7 @@ pub fn create_clean_bundle(
             versions.push(PackedVersion {
                 ref_in_bundle,
                 commit_sha: first.commit_sha.clone(),
+                tree_sha: first.tree_sha.clone(),
                 dirty: first.dirty,
             });
             continue;
@@ -963,9 +966,15 @@ pub fn create_clean_bundle(
         let ref_in_bundle = format!("refs/verdict/snap-{name}");
         git_out(repo_root, &["update-ref", &ref_in_bundle, &orphan], &[])?;
         ref_guard.refs.push(ref_in_bundle.clone());
+        let tree_sha = git_out(
+            repo_root,
+            &["rev-parse", &format!("{orphan}^{{tree}}")],
+            &[],
+        )?;
         versions.push(PackedVersion {
             ref_in_bundle,
             commit_sha,
+            tree_sha: tree_sha.trim().into(),
             dirty,
         });
     }

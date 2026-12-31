@@ -505,6 +505,22 @@ impl ApiClient {
         }
     }
 
+    pub fn patch_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+    ) -> Result<Resp, String> {
+        self.validate_token()?;
+        let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        let resp = self
+            .build_request(&self.agent(), "PATCH", path)
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .send_bytes(&payload)
+            .map_err(|e| self.handle_error(e))?;
+        Self::parse_json_response(resp)
+    }
+
     pub fn delete_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
         self.validate_token()?;
         let agent = self.agent();

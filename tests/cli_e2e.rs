@@ -202,6 +202,33 @@ fn mock_receipt(id: &str, head: &str, delta: f64) -> Value {
     })
 }
 
+/// The answer of `GET /v1/compare`: a run that was compared, a run of one version, and a failed run.
+fn mock_compare() -> Value {
+    let cases: Vec<Value> = (1..=25)
+        .map(|i| {
+            json!({"name": format!("case{i}"), "candidates": [
+                {"run_id": "run_a", "verdict_label": "Slower", "delta_pct": i, "ci99_low_pct": i, "ci99_high_pct": i, "base_ns": 10.0, "head_ns": 11.0, "rounds": 10},
+                {"run_id": "run_b_2", "base_ns": 12.0, "head_ns": null, "rounds": 10}
+            ]})
+        })
+        .collect();
+    json!({
+        "id": "", "fastest": null,
+        "candidates": [
+            {"run_id": "run_b_2", "label": null, "group": "fast scan", "base_ref": "v2", "head_ref": "", "position": 2, "status": "succeeded",
+                "comparable": false, "reason": "This run measured one version, so it has no change.",
+                "result": {"verdict_label": "Measured", "completed_rounds": 10, "base_median_ms": 900.0, "head_median_ms": 0}},
+            {"run_id": "run_a", "label": "arena", "group": "fast scan", "base_ref": "main", "head_ref": "feat/a", "position": 1, "status": "succeeded",
+                "comparable": true, "reason": null,
+                "result": {"verdict_label": "Faster", "completed_rounds": 10, "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0, "base_median_ms": 1000.0, "head_median_ms": 800.0}},
+            {"run_id": "run_x", "label": null, "group": "fast scan", "base_ref": "main", "head_ref": "x", "position": 3, "status": "failed",
+                "comparable": false, "reason": "The candidate has no result.", "result": null}
+        ],
+        "cases": cases,
+        "notes": [{"id": "separate_runs", "title": "These candidates come from different runs", "detail": "Use `verdict bench A B`.", "run_ids": []}]
+    })
+}
+
 fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -263,7 +290,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
     }
 
     let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if method == "POST" {
+    if method == "POST" || method == "PATCH" {
         posts
             .lock()
             .unwrap()
@@ -276,7 +303,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             json!({
                 "id": "job_mock_01",
                 "status": "queued",
-                "charged_microusd": 0
+                "charged_microusd": 0,
+                "label": req_json["label"],
+                "group": req_json["group"]
             }),
         ),
         ("PUT", "/v1/jobs/job_mock_01/bundle") => {
@@ -522,6 +551,42 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             let _ = stream.write_all(&archive[..sent]);
             return;
         }
+        ("GET", p)
+            if p.starts_with("/v1/jobs?")
+                && p.contains("group=fast%20scan")
+                && !p.contains("cursor=") =>
+        {
+            (
+                200,
+                json!({"jobs": [
+                {"id": "run_named", "status": "queued", "created_at": 0, "cores": 1, "candidates": [], "label": "arena", "group": "fast scan"},
+                {"id": "run_plain", "status": "queued", "created_at": 0, "cores": 1, "candidates": [], "label": null, "group": null}
+            ], "total": 9, "has_more": true, "next_cursor": 5}),
+            )
+        }
+        ("PATCH", "/v1/jobs/run_named") => (
+            200,
+            json!({"id": "run_named", "status": "succeeded", "created_at": 0, "candidates": [],
+                "label": req_json["label"], "group": req_json["group"]}),
+        ),
+        ("GET", "/v1/groups" | "/v1/groups?repo=a%2Fb") => (
+            200,
+            json!({"groups": [{"name": "fast scan", "runs": 3, "repositories": ["a/b", "a/c"], "first_run_at": 0,
+                "last_run_at": NEXT_MONTH_UNIX, "charged_usd": 1.25}]}),
+        ),
+        ("PATCH", "/v1/groups") => (200, json!({"name": req_json["new_name"], "runs": 1})),
+        ("GET", "/v1/compare?run=run_a&run=run_b_2" | "/v1/compare?group=fast%20scan") => {
+            (200, mock_compare())
+        }
+        ("GET", "/v1/compare?group=fast%20scan&baseline=run_a") => {
+            let mut view = mock_compare();
+            view["baseline_run_id"] = json!("run_a");
+            (200, view)
+        }
+        ("GET", "/v1/compare?group=big") => (
+            400,
+            json!({"error": "A comparison can have 50 candidates or fewer, and this one has 51."}),
+        ),
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
@@ -1823,7 +1888,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 15 tools, with their titles, hints and input schemas.
+    // tools/list: the 19 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
@@ -1835,7 +1900,11 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
             "verdict_bench",
             "verdict_cancel",
             "verdict_checkout",
+            "verdict_compare",
+            "verdict_group_rename",
+            "verdict_groups",
             "verdict_image",
+            "verdict_label",
             "verdict_logs",
             "verdict_plans",
             "verdict_results",
@@ -2359,4 +2428,205 @@ fn a_run_keeps_files_and_the_user_gets_them() {
     );
     assert_eq!(replies[&2]["result"]["isError"], true);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn runs_have_labels_and_groups() {
+    let (api, _, posts) = spawn_mock_api();
+    let dir = std::env::temp_dir().join(format!("verdict-e2e-labels-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    init_bench_repo(&dir);
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, &dir, args);
+    let last = || posts.lock().unwrap().last().cloned().unwrap();
+    let names = ["--label", "arena, try 2", "--group", "fast scan"];
+
+    let out = run(&[&["bench", "main", "opt", "--detach"], &names[..]].concat());
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("Label       arena, try 2\nGroup       fast scan\n"),
+        "{text}{}",
+        stderr_of(&out)
+    );
+    assert!(
+        stderr_of(&out).contains("Label: arena, try 2 · Group: fast scan"),
+        "{}",
+        stderr_of(&out)
+    );
+    let (path, body) = posts.lock().unwrap()[0].clone();
+    assert_eq!(path, "/v1/jobs");
+    let tree = body["base_tree_sha"].as_str().unwrap();
+    assert!(
+        tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{tree}"
+    );
+    assert_eq!(
+        (&body["label"], &body["group"]),
+        (&json!("arena, try 2"), &json!("fast scan"))
+    );
+    let out = run(&[&["bench", "main", "opt", "--detach", "--json"], &names[..]].concat());
+    let started: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(started["group"], "fast scan");
+    run(&["bench", "main", "opt", "--detach"]);
+    assert!(last().1["label"].is_null());
+
+    // The list shows the names only for a run that has them.
+    let text = stdout_of(&run(&["runs", "--group", "fast scan"]));
+    assert_eq!(text.matches("Label:").count(), 1, "{text}");
+    assert!(
+        text.contains("  Label: arena · Group: fast scan\n"),
+        "{text}"
+    );
+    let list: Value =
+        serde_json::from_slice(&run(&["runs", "--group", "fast scan", "--json"]).stdout).unwrap();
+    assert_eq!(list["runs"][0]["label"], "arena");
+
+    // A missing field stays the same, and `null` removes the value.
+    let text = stdout_of(&run(&["label", "run_named", "new text"]));
+    assert_eq!(text, "Run run_named: Label: new text\n");
+    assert_eq!(last().1, json!({"label": "new text"}));
+    run(&["label", "run_named", "--clear", "--group", "g"]);
+    assert_eq!(last().1, json!({"label": null, "group": "g"}));
+    let text = stdout_of(&run(&["label", "run_named", "--clear-group"]));
+    assert_eq!(last().1, json!({"group": null}));
+    assert_eq!(text, "Run run_named: no label and no group\n");
+    for wrong in [
+        &["label", "run_named"][..],
+        &["label", "run_named", "x", "--clear"],
+        &["label", "run_named", "--group", "g", "--clear-group"],
+    ] {
+        assert_eq!(run(wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    assert!(stderr_of(&run(&["label", "run_missing", "x"])).contains("not found"));
+
+    let text = stdout_of(&run(&["groups", "--repo", "a/b"]));
+    assert!(
+        text.contains("fast scan  3     2027-01-01  $1.25"),
+        "{text}"
+    );
+    let text = stdout_of(&run(&["groups", "rename", "fast scan", "scan"]));
+    assert_eq!(text, "The group `scan` has 1 run.\n");
+    assert_eq!(
+        last(),
+        (
+            "/v1/groups".into(),
+            json!({"name": "fast scan", "new_name": "scan"})
+        )
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compare_shows_runs_side_by_side() {
+    let (api, _, _) = spawn_mock_api();
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, Path::new("/"), args);
+    let text = stdout_of(&run(&["compare", "run_a", "run_b_2"]));
+    assert_eq!(text, stdout_of(&run(&["compare", "--group", "fast scan"])));
+    let row = |start: &str| {
+        let line = text.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("{start}: {text}"))
+    };
+    assert!(row("Total").contains("20.0% faster") && row("Total").ends_with("900.00 ms"));
+    assert!(row("99% range").contains("-21.0% to -19.0%"));
+    assert!(row("case25 ").contains("25.0% slower") && row("case25 ").ends_with("12.0 ns"));
+    row("- These candidates come from different runs.");
+    row("- run_x (failed): ");
+    row("- run_b_2 (succeeded): This run measured one version");
+    // The label of a run does not describe the version that its chosen baseline replaced.
+    let chosen = run(&["compare", "--group", "fast scan", "--baseline", "run_a"]);
+    let chosen = stdout_of(&chosen);
+    assert!(
+        chosen.lines().next().unwrap().contains("feat/a"),
+        "{chosen}"
+    );
+
+    let view: Value =
+        serde_json::from_slice(&run(&["compare", "run_a", "run_b_2", "--json"]).stdout).unwrap();
+    assert_eq!(view, mock_compare());
+    let csv = run(&["compare", "--group", "fast scan", "--csv"]);
+    assert!(stdout_of(&csv).starts_with("case,unit,arena baseline,arena,arena change_pct,"));
+    assert_eq!(stdout_of(&csv).lines().count(), 27);
+    let total = "(total),ns,1000000000,800000000,-20,-21,-19,Faster,900000000,,,,,\n";
+    assert!(stdout_of(&csv).contains(total), "{}", stdout_of(&csv));
+    assert!(stderr_of(&csv).contains("run_x (failed)"));
+
+    assert_eq!(run(&["compare"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["compare", "run_a", "--group", "g"]).status.code(),
+        Some(2)
+    );
+    assert!(stderr_of(&run(&["compare", "--group", "big"])).contains("50 candidates or fewer"));
+}
+
+#[test]
+fn mcp_labels_groups_and_compares_runs() {
+    let (api, _, posts) = spawn_mock_api();
+    let call = |id, name: &str, arguments: Value| {
+        (
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            call(
+                1,
+                "verdict_compare",
+                json!({"run_ids": ["run_a", "run_b_2"]}),
+            ),
+            call(
+                2,
+                "verdict_compare",
+                json!({"group": "fast scan", "cases": true}),
+            ),
+            call(3, "verdict_compare", json!({})),
+            call(4, "verdict_groups", json!({"repo": "a/b"})),
+            call(
+                5,
+                "verdict_label",
+                json!({"run_id": "run_named", "label": "", "group": "g"}),
+            ),
+            call(6, "verdict_runs", json!({"group": "fast scan"})),
+            call(7, "verdict_group_rename", json!({"name": "x"})),
+            call(
+                8,
+                "verdict_compare",
+                json!({"group": "fast scan", "baseline": "run_a"}),
+            ),
+        ],
+    );
+    let short = tool_json(&replies[&1]);
+    assert_eq!(short["cases"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        (&short["cases"][0]["name"], &short["cases_total"]),
+        (&json!("case25"), &json!(25))
+    );
+    assert_eq!(tool_json(&replies[&2]), mock_compare());
+    assert_eq!(replies[&3]["result"]["isError"], true);
+    assert_eq!(tool_json(&replies[&4])["groups"][0]["runs"], 3);
+    let labelled = tool_json(&replies[&5]);
+    assert_eq!(
+        (labelled.get("label"), &labelled["group"]),
+        (None, &json!("g"))
+    );
+    let runs = tool_json(&replies[&6]);
+    assert_eq!(runs["runs"][0]["label"], "arena");
+    assert!(
+        runs["how_to_read_more"]
+            .as_str()
+            .unwrap()
+            .contains("group=\"fast scan\"")
+    );
+    assert_eq!(replies[&7]["result"]["isError"], true);
+    assert_eq!(tool_json(&replies[&8])["baseline_run_id"], "run_a");
+    let posts = posts.lock().unwrap();
+    assert_eq!(
+        *posts,
+        [(
+            "/v1/jobs/run_named".to_string(),
+            json!({"label": null, "group": "g"})
+        )]
+    );
 }
