@@ -28,6 +28,7 @@ use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::retry::{self, Retry};
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
+use verdict_cli::whats_new;
 use verdict_cli::{
     MIN_ROUNDS, PROFILE_MISSING, errln, errp, few_rounds_warning, is_about_benchmark, is_advice,
     is_final, outln, outp, run_status, run_url,
@@ -148,6 +149,9 @@ enum Cmd {
             value_name = "PATH"
         )]
         artifacts: Vec<String>,
+        /// Add up the times of some cases, for example `restart=close,open`. The result then has the change of the total with its 99% range. A `*` in the name of a case is any text. You can use this option more than once. It replaces the total of `verdict.toml` with the same name.
+        #[arg(help_heading = "Result", long = "total", value_name = "NAME=CASE,CASE")]
+        totals: Vec<String>,
         /// Set an environment variable for the build and the benchmark. All versions get the same value. You can use this option more than once. Do not use it for secrets, because the report shows the value.
         #[arg(
             help_heading = "Build and benchmark",
@@ -233,7 +237,7 @@ enum Cmd {
     },
     /// Show or change the settings of this repository.
     #[command(
-        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n  artifacts      Files of the run to keep, the same as `--artifact`. To change this list, edit the file\n  max_usd        The most that one command can cost, in US dollars (default: none)\n  baseline       What `verdict bench` compares with: a `name` and its `env`. To change it, edit the file\n  candidates     What `verdict bench` tests: a name and its `env` for each one. To change them, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
+        after_help = "Keys:\n  build          Command that prepares your code\n  bench          Command to time\n  cores          Physical cores for each run (default: 1)\n  rounds         Rounds for each run (default: 10)\n  timeout        Time limit for each run, in seconds (default: none)\n  log_retention  How long to keep logs, for example `24h`, `7d`, `never` or `0` (default: set by your plan)\n  build_cache    Keep build files between runs, `true` or `false` (default: true)\n  exclude        Files that are not uploaded. To change this list, edit the file\n  mount          Local files to copy into each version, the same as `--mount`. To change this list, edit the file\n  artifacts      Files of the run to keep, the same as `--artifact`. To change this list, edit the file\n  max_usd        The most that one command can cost, in US dollars (default: none)\n  baseline       What `verdict bench` compares with: a `name` and its `env`. To change it, edit the file\n  candidates     What `verdict bench` tests: a name and its `env` for each one. To change them, edit the file\n  totals         Cases to add up, the same as `--total`: a name and its cases for each one. To change them, edit the file\n\nExamples:\n  verdict config\n  verdict config set build \"go test -c -o ./verdict_bench.bin .\"\n  verdict config set rounds 10\n  verdict config get bench"
     )]
     Config {
         #[command(subcommand)]
@@ -1346,6 +1350,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     if !cfg.candidates.is_empty() {
                         outln!("{:<15}{}", "candidates", cfg.get_key("candidates")?);
                     }
+                    if !cfg.totals.is_empty() {
+                        outln!("{:<15}{}", "totals", cfg.get_key("totals")?);
+                    }
                     Ok(())
                 }
                 ConfigCmd::Get { key } => {
@@ -2398,6 +2405,7 @@ fn run(cli: Cli) -> Result<(), String> {
             bench_file,
             mounts,
             artifacts,
+            totals,
             env,
             repo,
             label,
@@ -2547,6 +2555,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     cfg.artifacts.push(path.clone());
                 }
             }
+            verdict_cli::totals::merge(&mut cfg.totals, totals)?;
             cfg.bench = verdict_cli::with_env(env, &cfg.bench)?;
             if !cfg.build.trim().is_empty() {
                 cfg.build = verdict_cli::with_env(env, &cfg.build)?;
@@ -2861,6 +2870,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("✓ Files       keeps {}", cfg.artifacts.join(", "))
                     };
                     errln!("{}", line);
+                }
+                if *local && !cfg.totals.is_empty() {
+                    errln!(
+                        "⚠ Note        A local run does not calculate your totals. Check that the output has the names of their cases."
+                    );
                 }
                 if let Some(tip) = detect_bench_command_tip(&cfg.bench) {
                     let tip_line = format!("⚠ Tip         {tip}");
@@ -3178,15 +3192,28 @@ fn run(cli: Cli) -> Result<(), String> {
                     errp!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
                     let _ = io::stderr().flush();
                 }
+                let dirs: Vec<&std::path::Path> = std::iter::once(&base_target)
+                    .chain(&candidate_targets)
+                    .map(|side| match &side.target {
+                        DiffTarget::Worktree { dir, .. } => dir.as_path(),
+                        DiffTarget::GitRef(_) => repo_root.as_path(),
+                    })
+                    .collect();
+                let repositories = verdict_cli::versions::repositories(&dirs);
+                // The user chose the names of the versions of `verdict.toml`.
+                let named = from_file.is_some();
                 let candidates: Vec<Value> = candidate_targets
                     .iter()
                     .zip(&art.candidates)
-                    .map(|(side, packed)| {
+                    .zip(&repositories[1..])
+                    .map(|((side, packed), repository)| {
                         json!({
                             "ref": packed.ref_in_bundle,
                             "label": side.label(),
                             "commit_sha": packed.commit_sha,
                             "dirty": packed.dirty,
+                            "named": named,
+                            "repository": repository,
                         })
                     })
                     .collect();
@@ -3207,6 +3234,8 @@ fn run(cli: Cli) -> Result<(), String> {
                             "bench_cmd": cfg.bench,
                             "locked_paths": [],
                             "artifacts": cfg.artifacts,
+                            "case_totals": verdict_cli::totals::request(&cfg.totals),
+                            "base_named": named,
                             // Internal test switch: sends the run to machines of one type.
                             // Customers do not set it; `default` matches each machine.
                             "hardware_profile": std::env::var("VERDICT_HARDWARE_PROFILE")
@@ -3830,7 +3859,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 if several {
                     outln!("\n=== {} ===", verdict_cli::candidate_name(view));
                 }
-                print_cases(&rows, *cases);
+                let names = receipt.as_ref().and_then(verdict_cli::winner::names);
+                let than = verdict_cli::winner::than(names.as_ref());
+                print_cases(&rows, *cases, &than);
             }
             if hidden_cases {
                 outln!("\nTo see each benchmark case, run `verdict results {run_id} --cases`.");
@@ -5144,6 +5175,7 @@ fn build_enriched_result_json(
             clean["stopped_early"] = json!(true);
             if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
                 comp.insert("verdict".into(), Value::Null);
+                comp.remove("summary");
             }
         }
         add_profile_missing_check(&mut clean, raw_receipt, &job["profile_level"]);
@@ -5274,6 +5306,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         verdict_cli::details::add_cases(&mut out, rows, total, false);
     }
+    verdict_cli::details::add_summary_and_totals(&mut out, r);
     verdict_cli::details::show_one_version(&mut out, r);
     verdict_cli::details::set_next_step(&mut out, r);
     out
@@ -5474,14 +5507,17 @@ fn run_result(job: &Value) -> String {
             counts["faster"], counts["slower"]
         );
     }
+    let names = verdict_cli::winner::names(r);
     // Only a clear change has a number.
     let short = r["completed_rounds"].as_u64().is_some_and(|n| n < 8);
     if short || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
         return "no clear difference".into();
     }
-    format!("{}{doubt}", fmt_delta_word(delta))
+    let than = verdict_cli::winner::than(names.as_ref());
+    format!("{}{than}{doubt}", fmt_delta_word(delta))
 }
 
+/// `than` is the end of "12.0% faster", see `verdict_cli::winner`.
 fn fmt_result_summary(
     label: &str,
     ratio: f64,
@@ -5489,6 +5525,7 @@ fn fmt_result_summary(
     ci_lo: f64,
     ci_hi: f64,
     completed_rounds: u64,
+    than: &str,
 ) -> String {
     if completed_rounds < 8 {
         return "No clear difference".into();
@@ -5497,11 +5534,11 @@ fn fmt_result_summary(
     let ci_hi = ci_hi.max(-99.99);
     match label {
         "Faster" => format!(
-            "{:.1}% faster ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% faster)",
+            "{:.1}% faster{than} ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% faster)",
             -delta_pct, -ci_hi, -ci_lo
         ),
         "Slower" => format!(
-            "{:.1}% slower ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% slower)",
+            "{:.1}% slower{than} ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% slower)",
             delta_pct, ci_lo, ci_hi
         ),
         _ if verdict_cli::verdict_word(label, ci_lo, ci_hi) == "No difference" => format!(
@@ -6273,14 +6310,38 @@ fn print_human_run_summary(
             if one {
                 one_version_summary(v)
             } else {
-                let total = fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r);
-                verdict_cli::suite::result_text(&r["case_counts"], &total)
+                use verdict_cli::winner;
+                let names = winner::names(r);
+                let than = winner::than(names.as_ref());
+                let subject = winner::subject(names.as_ref());
+                let total =
+                    fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r, &than);
+                let clear = matches!(label, "Faster" | "Slower") && completed_r >= 8;
+                let mixed = verdict_cli::suite::is_mixed(&r["case_counts"]);
+                let total = match clear && !mixed {
+                    true => format!("{subject}{total}"),
+                    false => total,
+                };
+                verdict_cli::suite::result_text(&r["case_counts"], &total, names.as_ref(), &subject)
             }
         );
         if !verdict_cli::suite::is_mixed(&r["case_counts"])
-            && let Some(cases) = verdict_cli::suite::counts_text(&r["case_counts"])
+            && let Some(cases) = verdict_cli::suite::counts_text(
+                &r["case_counts"],
+                verdict_cli::winner::names(r).as_ref(),
+            )
         {
             outln!("{:<col_w$}{cases}", "Cases");
+        }
+        for (i, total) in verdict_cli::details::receipt_totals(r).iter().enumerate() {
+            let title = if i == 0 { "Totals" } else { "" };
+            outln!("{title:<col_w$}{}", total_title(total));
+            for line in total_lines(
+                total,
+                &verdict_cli::winner::than(verdict_cli::winner::names(r).as_ref()),
+            ) {
+                outln!("{:<col_w$}  {line}", "");
+            }
         }
         if let Some(reason) = partial_reason {
             let done_r = v["completed_rounds"].as_u64().unwrap_or(0);
@@ -6400,8 +6461,47 @@ fn print_human_run_summary(
     }
 }
 
-/// Prints the cases of a run. Without `all`, a long list shows only the first cases.
-fn print_cases(rows: &[Value], all: bool) {
+/// `restart (2 cases)`
+fn total_title(total: &Value) -> String {
+    let count = total["cases"].as_u64().unwrap_or(0);
+    let s = if count == 1 { "" } else { "s" };
+    let name = strip_terminal_escapes(total["name"].as_str().unwrap_or_default());
+    format!("{name} ({count} case{s})")
+}
+
+/// The times and the change of a total, then its note.
+fn total_lines(total: &Value, than: &str) -> Vec<String> {
+    let ms = |key: &str| total[key].as_f64().map(fmt_ns);
+    let mut lines = Vec::new();
+    match (ms("baseline_ns"), ms("candidate_ns")) {
+        (Some(b), Some(h)) => lines.push(format!("{b} -> {h}  {}", row_change(total, than))),
+        (Some(time), None) => lines.push(time),
+        _ => {}
+    }
+    lines.extend(total["note"].as_str().map(strip_terminal_escapes));
+    lines
+}
+
+/// The change of a case or of a total in words.
+fn row_change(row: &Value, than: &str) -> String {
+    fmt_result_summary(
+        // Cases carry the customer verdict: map it back to the label of the summary.
+        match row["verdict"].as_str() {
+            Some(v @ ("Faster" | "Slower")) => v,
+            _ => "Inconclusive",
+        },
+        row["speedup_ratio"].as_f64().unwrap_or(1.0),
+        row["delta_pct"].as_f64().unwrap_or(0.0),
+        row["confidence_99"]["low_pct"].as_f64().unwrap_or(0.0),
+        row["confidence_99"]["high_pct"].as_f64().unwrap_or(0.0),
+        row["rounds"].as_u64().unwrap_or(0),
+        than,
+    )
+}
+
+/// Prints the cases of a run. Without `all`, a long list shows only the first cases. `than` is the
+/// end of "12.0% faster", see `verdict_cli::winner`.
+fn print_cases(rows: &[Value], all: bool, than: &str) {
     outln!();
     if rows.is_empty() {
         outln!(
@@ -6449,18 +6549,7 @@ fn print_cases(rows: &[Value], all: bool) {
         } else if let Some(side) = row["only_in"].as_str() {
             format!("only in the {side}")
         } else {
-            fmt_result_summary(
-                // Cases carry the customer verdict: map it back to the label of the summary.
-                match row["verdict"].as_str() {
-                    Some(v @ ("Faster" | "Slower")) => v,
-                    _ => "Inconclusive",
-                },
-                row["speedup_ratio"].as_f64().unwrap_or(1.0),
-                row["delta_pct"].as_f64().unwrap_or(0.0),
-                row["confidence_99"]["low_pct"].as_f64().unwrap_or(0.0),
-                row["confidence_99"]["high_pct"].as_f64().unwrap_or(0.0),
-                row["rounds"].as_u64().unwrap_or(0),
-            )
+            row_change(row, than)
         };
         outln!(
             "  {}\n    {times}  {result}",
@@ -6670,6 +6759,36 @@ fn print_names(job: &Value, col_w: usize) {
     }
 }
 
+/// The totals of the customer, with one line for each candidate.
+fn print_several_totals(results: &[RunResult], col_w: usize) {
+    let mut titles: Vec<String> = Vec::new();
+    let mut lines: Vec<Vec<String>> = Vec::new();
+    for (view, receipt) in results {
+        let Some(receipt) = receipt else { continue };
+        let names = verdict_cli::winner::names(receipt);
+        let than = verdict_cli::winner::than(names.as_ref());
+        let version = short_label(verdict_cli::candidate_name(view), 40);
+        for total in verdict_cli::details::receipt_totals(receipt) {
+            let title = total_title(&total);
+            let place = titles.iter().position(|t| *t == title).unwrap_or_else(|| {
+                titles.push(title);
+                lines.push(Vec::new());
+                titles.len() - 1
+            });
+            for (i, line) in total_lines(&total, &than).iter().enumerate() {
+                let version = if i == 0 { version.as_str() } else { "" };
+                lines[place].push(format!("{version:<col_w$}{line}"));
+            }
+        }
+    }
+    for (title, lines) in titles.iter().zip(lines) {
+        outln!("\nTotal: {title}");
+        for line in lines {
+            outln!("{line}");
+        }
+    }
+}
+
 /// Prints the result of a run: the full summary of one result, or one line for each candidate.
 fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_logs_hint: bool) {
     if let [(view, receipt)] = results {
@@ -6737,6 +6856,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             if let Some(reason) = v["partial_reason"].as_str() {
                 partial = Some((rounds, v["total_rounds"].as_u64().unwrap_or(0), reason));
             }
+            let names = verdict_cli::winner::names(r);
             let summary = fmt_result_summary(
                 label,
                 num("speedup_ratio"),
@@ -6744,8 +6864,10 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
                 low,
                 high,
                 rounds,
+                &verdict_cli::winner::than(names.as_ref()),
             );
-            let summary = verdict_cli::suite::result_text(&r["case_counts"], &summary);
+            let summary =
+                verdict_cli::suite::result_text(&r["case_counts"], &summary, names.as_ref(), "");
             let times = format!(
                 "{} → {}",
                 fmt_duration_ms(num("base_median_ms")),
@@ -6768,6 +6890,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
         };
         outln!("{:<col_w$}{line}", name(view));
     }
+    print_several_totals(results, col_w);
     outln!();
     if let Some((done, total, reason)) = partial {
         outln!(
@@ -6897,6 +7020,15 @@ fn print_csv(results: &[RunResult]) -> Result<(), String> {
     let (base, _) = resolve_summary_labels(&results[0].0, &Value::Null);
     outln!("{}", verdict_cli::suite::csv(&base, &versions));
     for (name, r) in &versions {
+        for total in verdict_cli::details::receipt_totals(r) {
+            if let Some(note) = total["note"].as_str() {
+                let title = strip_terminal_escapes(total["name"].as_str().unwrap_or_default());
+                errln!(
+                    "Total `{title}` of `{name}`: {}",
+                    strip_terminal_escapes(note)
+                );
+            }
+        }
         let total = r["cases_total"].as_u64().unwrap_or(0);
         if total > rows(r) {
             errln!(
@@ -6976,8 +7108,39 @@ const SILENT_JSON_FAIL: &str = "__VERDICT_SILENT_JSON_FAIL__";
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let as_json = cli.json;
+    // `update` and `skill sync` run before the user can use the new version, and the text of the
+    // others goes to a program.
+    let shows_news = !cli.quiet
+        && !verdict_cli::api::started_by_mcp()
+        && !matches!(
+            cli.cmd,
+            Cmd::Update { .. }
+                | Cmd::Skill {
+                    action: SkillCmd::Sync { .. }
+                }
+                | Cmd::Mcp { .. }
+                | Cmd::Completions { .. }
+                | Cmd::Man { .. }
+        );
+    let show_news = || {
+        let dir = std::env::current_dir().unwrap_or_default();
+        if shows_news && let Some(text) = whats_new::take_message(&resolve_repo_root(&dir)) {
+            errln!("{text}\n");
+        }
+    };
+    whats_new::remember_first_version();
+    // With `--json`, an error is one JSON object on stderr, so the message waits for a command
+    // that has no error.
+    if !as_json {
+        show_news();
+    }
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if as_json {
+                show_news();
+            }
+            ExitCode::SUCCESS
+        }
         Err(e) if e == SILENT_JSON_FAIL => ExitCode::from(1),
         Err(e) => {
             let (code, kind) = classify_cli_error(&e);

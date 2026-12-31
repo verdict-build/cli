@@ -9,9 +9,27 @@ permissions:
   contents: write
 
 jobs:
+  # The release has the text of CHANGELOG.md. No text, or a tag with another version, stops the release.
+  notes:
+    runs-on: blacksmith-2vcpu-ubuntu-2604
+    outputs:
+      text: ${{ steps.notes.outputs.text }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          grep -qxF "version = \"$version\"" Cargo.toml || { echo "::error::Cargo.toml does not have the version $version"; exit 1; }
+          text=$(awk -v title="## $version" '$0 == title { on = 1; next } /^## / { on = 0 } on && NF' CHANGELOG.md)
+          [ "$(printf '%s' "$text" | grep -c .)" = 1 ] || { echo "::error::CHANGELOG.md needs one line for $version"; exit 1; }
+          printf 'text=%s\n' "$text" >> "$GITHUB_OUTPUT"
+
   # One macOS job builds the two macOS targets: the Apple Silicon runner cross-compiles x86_64.
   # Releases build from scratch: no build cache.
   build:
+    needs: notes
     strategy:
       fail-fast: false
       matrix:
@@ -69,7 +87,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
+    needs: [notes, build]
     runs-on: blacksmith-2vcpu-ubuntu-2604
     steps:
       - uses: actions/download-artifact@v4
@@ -109,6 +127,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body: ${{ needs.notes.outputs.text }}
           generate_release_notes: true
 
   homebrew:

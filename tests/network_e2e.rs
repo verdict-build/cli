@@ -126,6 +126,12 @@ fn repo(name: &str) -> PathBuf {
 
 fn verdict(addr: SocketAddr, dir: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_verdict"));
+    // The program keeps its last version next to this file. The tests must not change the real one.
+    let state = std::env::temp_dir().join(format!("verdict-network-state-{}", std::process::id()));
+    command.env(
+        "VERDICT_SKILLS_MANIFEST",
+        state.join("skills-manifest.json"),
+    );
     command
         .current_dir(dir)
         .env("VERDICT_API_URL", format!("http://{addr}"))

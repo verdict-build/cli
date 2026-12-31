@@ -3,18 +3,21 @@
 
 use serde_json::{Value, json};
 
-use crate::details::receipt_cases;
+use crate::details::{receipt_cases, receipt_totals};
+use crate::winner::Names;
 
 /// The counts of a suite in words: "faster in 125 of 228 cases, slower in 79". `counts` is the
-/// `case_counts` of a report or of a result in the run list. `None` without a suite.
-pub fn counts_text(counts: &Value) -> Option<String> {
+/// `case_counts` of a report or of a result in the run list. `names`: the baseline comes after the
+/// word, see `winner`. `None` without a suite.
+pub fn counts_text(counts: &Value, names: Option<&Names>) -> Option<String> {
+    let than = crate::winner::than(names);
     let number = |key: &str| counts[key].as_u64();
     let (total, faster, slower) = (number("total")?, number("faster")?, number("slower")?);
     Some(match (faster, slower) {
         (0, 0) => format!("no clear difference in {total} cases"),
-        (_, 0) => format!("faster in {faster} of {total} cases"),
-        (0, _) => format!("slower in {slower} of {total} cases"),
-        _ => format!("faster in {faster} of {total} cases, slower in {slower}"),
+        (_, 0) => format!("faster{than} in {faster} of {total} cases"),
+        (0, _) => format!("slower{than} in {slower} of {total} cases"),
+        _ => format!("faster{than} in {faster} of {total} cases, slower in {slower}"),
     })
 }
 
@@ -24,19 +27,21 @@ pub fn is_mixed(counts: &Value) -> bool {
 }
 
 /// The result of a report in one line. For a suite with mixed cases, the counts come first and
-/// `total` is the result of the total time.
-pub fn result_text(counts: &Value, total: &str) -> String {
-    match counts_text(counts).filter(|_| is_mixed(counts)) {
+/// `total` is the result of the total time. `subject` is the start of the line, see `winner`.
+pub fn result_text(counts: &Value, total: &str, names: Option<&Names>, subject: &str) -> String {
+    match counts_text(counts, names).filter(|_| is_mixed(counts)) {
         Some(text) => {
-            let mut text = text;
-            text[..1].make_ascii_uppercase();
+            let mut text = format!("{subject}{text}");
+            if subject.is_empty() {
+                text[..1].make_ascii_uppercase();
+            }
             format!("{text} · total time: {total}")
         }
         None => total.to_string(),
     }
 }
 
-/// A table with a row for each case and each metric, and columns for each version. `versions` has
+/// A table with a row for each total of the customer, each case and each metric, and columns for each version. `versions` has
 /// the name and the report of each candidate.
 pub fn csv(baseline: &str, versions: &[(&str, &Value)]) -> String {
     let one = matches!(versions, [(_, r)] if crate::is_one_version(r));
@@ -56,7 +61,12 @@ pub fn csv(baseline: &str, versions: &[(&str, &Value)]) -> String {
     let mut places = std::collections::HashMap::new();
     let mut table: Vec<Vec<String>> = Vec::new();
     for (i, (_, receipt)) in versions.iter().enumerate() {
-        for case in receipt_cases(receipt).unwrap_or_default() {
+        let mut cases = receipt_totals(receipt);
+        for total in &mut cases {
+            total["name"] = json!(crate::compare::total_name(total));
+        }
+        cases.extend(receipt_cases(receipt).unwrap_or_default());
+        for case in cases {
             for row in rows_of(&case) {
                 let key = (cell(&row["case"]), cell(&row["metric"]));
                 let place = *places.entry(key).or_insert_with(|| {
@@ -143,20 +153,36 @@ mod tests {
     fn a_mixed_suite_shows_its_counts_before_the_total() {
         let counts = |faster: u64, slower: u64, mixed: bool| json!({"total": 228, "faster": faster, "slower": slower, "mixed": mixed});
         assert_eq!(
-            result_text(&counts(125, 79, true), "No clear difference"),
+            result_text(&counts(125, 79, true), "No clear difference", None, ""),
             "Faster in 125 of 228 cases, slower in 79 · total time: No clear difference"
         );
         assert_eq!(
-            result_text(&counts(228, 0, false), "9.0% faster"),
+            result_text(&counts(228, 0, false), "9.0% faster", None, ""),
             "9.0% faster"
         );
-        assert_eq!(result_text(&Value::Null, "9.0% faster"), "9.0% faster");
         assert_eq!(
-            counts_text(&counts(0, 3, true)).unwrap(),
+            result_text(&Value::Null, "9.0% faster", None, ""),
+            "9.0% faster"
+        );
+        let names = Names {
+            baseline: "kvlite".into(),
+            candidate: "bbolt".into(),
+        };
+        assert_eq!(
+            result_text(
+                &counts(125, 79, true),
+                "9.0% faster",
+                Some(&names),
+                "bbolt is "
+            ),
+            "bbolt is faster than kvlite in 125 of 228 cases, slower in 79 · total time: 9.0% faster"
+        );
+        assert_eq!(
+            counts_text(&counts(0, 3, true), None).unwrap(),
             "slower in 3 of 228 cases"
         );
         assert_eq!(
-            counts_text(&counts(0, 0, false)).unwrap(),
+            counts_text(&counts(0, 0, false), None).unwrap(),
             "no clear difference in 228 cases"
         );
     }

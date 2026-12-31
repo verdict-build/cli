@@ -78,6 +78,21 @@ pub fn columns(view: &Value) -> (Vec<&Value>, Vec<&Value>) {
     all.into_iter().partition(|c| c["result"].is_object())
 }
 
+/// The name of a total of the customer in a table that also has the cases.
+pub fn total_name(total: &Value) -> String {
+    format!("(total) {}", total["name"].as_str().unwrap_or_default())
+}
+
+/// The rows of a comparison: the totals of the customer, then the cases.
+pub fn totals_and_cases(view: &Value) -> Vec<Value> {
+    let mut rows = list(view, "case_totals").to_vec();
+    for total in &mut rows {
+        total["name"] = json!(total_name(total));
+    }
+    rows.extend_from_slice(list(view, "cases"));
+    rows
+}
+
 /// The values of a case for one candidate. `Null` when the candidate has no such case.
 pub fn value_of<'a>(case: &'a Value, column: &Value) -> &'a Value {
     let mut values = list(case, "candidates").iter();
@@ -150,7 +165,7 @@ pub fn column_names(view: &Value, columns: &[&Value]) -> Vec<String> {
 }
 
 /// The comparison as a table for a spreadsheet: the total time in the first row, then one row for
-/// each case. Times are in nanoseconds. Each column of the comparison has 6 columns here.
+/// each total of the customer and each case. Times are in nanoseconds. Each column of the comparison has 6 columns here.
 pub fn csv(view: &Value) -> String {
     let (columns, _) = columns(view);
     let mut head = vec!["case".to_string(), "unit".to_string()];
@@ -186,7 +201,7 @@ pub fn csv(view: &Value) -> String {
         total.extend(change(r));
     }
     let mut table = vec![head, total];
-    for case in list(view, "cases") {
+    for case in &totals_and_cases(view) {
         let name = case["name"].as_str().unwrap_or_default();
         let mut row = vec![name.to_string(), "ns".to_string()];
         for column in &columns {

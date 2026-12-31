@@ -10,6 +10,8 @@ Verdict times one command on a baseline and on a candidate, in alternating round
 
 When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
+After an update, the first command prints `New in verdict` on stderr one time. Do what the message says: run `verdict skill sync` if it asks for it, and read this skill again.
+
 ## Set up
 
 1. Run `verdict doctor --json` to check the sign-in, the config and the credits.
@@ -57,6 +59,15 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
 - `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
 - To add a control, name the baseline two times: `verdict bench main main feat --rounds 10`. The second `main` is an equal copy (`main (control)`), and its change shows the noise of this run. Trust a change of `feat`, also in one case, only if it is clearly larger than the change of the control. The control counts as a candidate and costs credits. `verdict bench main main` alone shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
+- To get one number for some cases, for example the time of a restart that has the cases `close` and `open`, define a total before the run. `verdict bench main . --total "restart=close,open"` defines it for one run. To have it in each run, use `verdict.toml`:
+
+  ```toml
+  [totals]
+  restart = ["close", "open"]
+  reads = ["read/*"]
+  ```
+
+  `*` in a case name is any text. With MCP, use `totals`. A total is the sum of the times of its cases in each round, with its own 99% range. Do not add the medians of the cases yourself: this gives no range. A run that is complete cannot get a new total. `--local` does not calculate totals.
 
 ### Suites with long rounds
 
@@ -123,13 +134,14 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 | `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
 | `Inconclusive` | Contains 0%, wider, or no range | Use more rounds (10, then 20), or do more work in each round |
 
-A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If the benchmark is weak, say so before you give a number.
+A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite". If the benchmark is weak, say so before you give a number.
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
   - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own 99% range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
   - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, use the result of each case and not the total.
+  - `totals` has the totals that the run defined, each with its change, range and `verdict`. If an entry has a `note`, read it first: it says which case is missing. A total of a few cases does not change the verdict of the run.
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.

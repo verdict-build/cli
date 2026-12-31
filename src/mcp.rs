@@ -295,6 +295,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         crate::details::add_cases(&mut out, rows, total, false);
     }
+    crate::details::add_summary_and_totals(&mut out, r);
     crate::details::show_one_version(&mut out, r);
     crate::details::set_next_step(&mut out, r);
     out
@@ -337,6 +338,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["stopped_early"] = json!(true);
         if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
             comp.insert("verdict".into(), Value::Null);
+            comp.remove("summary");
         }
     }
     if all_cases {
@@ -567,6 +569,7 @@ fn mcp_words(msg: &str) -> String {
         out.push_str(&match &flag[..end] {
             "mount" => "mounts".to_string(),
             "artifact" => "artifacts".to_string(),
+            "total" => "totals".to_string(),
             "output" => "output_dir".to_string(),
             name => name.replace('-', "_"),
         });
@@ -578,6 +581,22 @@ fn mcp_words(msg: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// The values of `--total` for the `totals` of a call.
+fn total_args(totals: &Value) -> Result<Vec<String>, String> {
+    let wrong = "`totals` must be an object with a list of case names for each total, for example `{\"restart\": [\"close\", \"open\"]}`.";
+    let mut out = Vec::new();
+    for (name, cases) in totals.as_object().ok_or(wrong)? {
+        let cases = cases.as_array().ok_or(wrong)?;
+        let cases: Option<Vec<&str>> = cases.iter().map(Value::as_str).collect();
+        let cases = cases.filter(|c| !c.is_empty()).ok_or(wrong)?;
+        if name.contains('=') {
+            return Err(format!("The name of the total `{name}` cannot have a `=`."));
+        }
+        out.push(crate::totals::write_option(name, &cases));
+    }
+    Ok(out)
 }
 
 /// Check the arguments of a call against the schema of the tool: an unknown name or a wrong
@@ -1047,6 +1066,11 @@ fn tool_definitions() -> Vec<Tool> {
                         "items": {"type": "string"},
                         "description": "Files or folders that the build or the benchmark writes and that the run keeps, for example `work/results`. Get them with `verdict_artifacts`. Default: from `verdict.toml`."
                     },
+                    "totals": {
+                        "type": "object",
+                        "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                        "description": "Add up the times of some cases, for example `{\"restart\": [\"close\", \"open\"]}`. Each total has a name and the names of its cases, and a `*` in a case name is any text. The result has the change of each total with its 99% range. Use it when work can move from one case to another. A total here replaces the one of `verdict.toml` with the same name. Default: from `verdict.toml`."
+                    },
                     "env": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
@@ -1508,6 +1532,11 @@ fn dispatch_tool(
                 };
                 for path in paths {
                     cmd.arg(format!("--artifact={path}"));
+                }
+            }
+            if let Some(v) = args.get("totals") {
+                for total in total_args(v).map_err(ToolDispatchErr::ToolError)? {
+                    cmd.arg(format!("--total={total}"));
                 }
             }
             if let Some(v) = args.get("env") {
