@@ -15,20 +15,22 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    DiffTarget, MountSpec, VersionSource, create_clean_bundle, parse_config_mount,
-    parse_diff_target, parse_mount_spec,
+    DiffTarget, MountSpec, PackedVersion, VersionSource, check_mounts, create_clean_bundle,
+    parse_config_mount, parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
 use verdict_cli::local_run::{
     TempWorkspace, detect_local_cpu_model, local_host_warning, run_local,
 };
+use verdict_cli::log_hint::empty_log_reason;
 use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::retry::{self, Retry};
 use verdict_cli::update::{self, UpdateOptions};
+use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
 use verdict_cli::{
-    PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
-    run_url,
+    MIN_ROUNDS, PROFILE_MISSING, errln, errp, few_rounds_warning, is_about_benchmark, is_advice,
+    is_final, outln, outp, run_status, run_url,
 };
 
 const CLI_VERSION: &str = concat!(
@@ -90,7 +92,7 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main main feat                       Also a control: the second main shows the noise\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
         /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree. Without it, Verdict runs the baseline and the candidates of `verdict.toml`.
@@ -130,7 +132,7 @@ enum Cmd {
             conflicts_with = "bench"
         )]
         bench_file: Option<PathBuf>,
-        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once.
+        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once, with another target each time. It replaces the mount of `verdict.toml` with the same target.
         #[arg(
             help_heading = "Build and benchmark",
             long = "mount",
@@ -151,7 +153,7 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. More rounds can show a smaller change, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
         /// How many physical cores each run gets. Use the smallest number that your program uses, because you pay for each core during the whole run. Default: `cores` in `verdict.toml`, or 1.
@@ -1132,10 +1134,12 @@ fn sanitize_run_json(j: &Value) -> Value {
         "rounds": j["rounds"],
         "cost_usd": cost_usd,
         "created_at": j["created_at"],
-        "created_at_iso": j["created_at"].as_i64().map(verdict_cli::iso_utc),
     });
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
+    }
+    if let Some(pos) = j["queue_position"].as_u64() {
+        obj["queue_position"] = json!(pos);
     }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
@@ -1540,6 +1544,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let id = j["id"].as_str().unwrap_or("-");
                 let views = verdict_cli::result_views(j);
                 let result = match views.as_slice() {
+                    _ if j["queue_position"].is_u64() => {
+                        format!("queued (#{})", j["queue_position"])
+                    }
                     [view] => run_result(view),
                     _ if run_status(j) == "succeeded" => format!("{} candidates", views.len()),
                     _ => run_status(j).to_string(),
@@ -1550,7 +1557,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 outln!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
                 if views.len() > 1 && j["status"] == "succeeded" {
                     for view in &views {
-                        let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
+                        let name = short_label(verdict_cli::candidate_name(view), 26);
                         outln!("  {name:<26} {}", run_result(view));
                     }
                 }
@@ -1674,9 +1681,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             };
 
+            // How busy the service is. An answer without it is not an error.
+            let mut queue = Value::Null;
             let (auth_ok, auth_detail) = match resolve_client(&cli) {
                 Ok((api, _)) => match api.with_retry(Retry::never()).get_json::<Value>("/v1/me") {
                     Ok(me) => {
+                        queue = api.get_json("/v1/queue").unwrap_or_default();
                         let login = me["user"]["login"].as_str().unwrap_or("unknown");
                         let plan = title_plan(me["balance"]["plan"].as_str().unwrap_or("free"));
                         let rate = me["balance"]["rate_microusd_per_core_min"]
@@ -1769,27 +1779,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
             };
 
+            let load = queue["free_cores"]
+                .as_u64()
+                .zip(queue["waiting_runs"].as_u64());
             if cli.json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": !any_failed,
-                        "version": CLI_VERSION,
-                        "binary": exe_str,
-                        "checks": {
-                            "api": {"ok": api_ok, "detail": api_detail},
-                            "auth": {"ok": auth_ok, "detail": auth_detail},
-                            "git_repo": {
-                                "ok": is_git,
-                                "root": if is_git { Some(repo_root.display().to_string()) } else { None },
-                                "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
-                            },
-                            "config": {"ok": cfg_ok, "detail": cfg_detail},
-                            "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
-                        }
-                    }))
-                    .unwrap()
-                );
+                let mut out = json!({
+                    "ok": !any_failed,
+                    "version": CLI_VERSION,
+                    "binary": exe_str,
+                    "checks": {
+                        "api": {"ok": api_ok, "detail": api_detail},
+                        "auth": {"ok": auth_ok, "detail": auth_detail},
+                        "git_repo": {
+                            "ok": is_git,
+                            "root": if is_git { Some(repo_root.display().to_string()) } else { None },
+                            "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
+                        },
+                        "config": {"ok": cfg_ok, "detail": cfg_detail},
+                        "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
+                    }
+                });
+                if let Some((free, waiting)) = load {
+                    out["queue"] = json!({"free_cores": free, "waiting_runs": waiting});
+                }
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 outln!("Verdict CLI   {CLI_VERSION}");
                 if !exe_str.is_empty() {
@@ -1811,6 +1824,15 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("FAIL ({auth_detail})")
                     }
                 );
+                if let Some((free, waiting)) = load {
+                    let cores = if free == 1 { "core" } else { "cores" };
+                    let runs = if waiting == 1 {
+                        "run waits"
+                    } else {
+                        "runs wait"
+                    };
+                    outln!("Queue         {free} {cores} free, {waiting} {runs}");
+                }
                 if is_git {
                     outln!("Git repo      ok ({})", repo_root.display());
                     outln!(
@@ -2334,14 +2356,21 @@ fn run(cli: Cli) -> Result<(), String> {
                         .into(),
                 );
             }
-            // A file of `--mount` wins over the same file of `mount` in `verdict.toml`.
-            let mut all_mounts: Vec<MountSpec> = cfg
-                .mount
-                .iter()
-                .map(|m| parse_config_mount(&repo_root, m))
-                .collect::<Result<_, _>>()?;
-            all_mounts.extend(flag_mounts);
+            // `--mount` replaces the complete mount of `verdict.toml` that has the same target.
             let mut cfg = cfg;
+            let mut all_mounts: Vec<MountSpec> = Vec::new();
+            for raw in std::mem::take(&mut cfg.mount) {
+                let mount = parse_config_mount(&repo_root, &raw)?;
+                if flag_mounts
+                    .iter()
+                    .all(|f| f.dest_subdir != mount.dest_subdir)
+                {
+                    all_mounts.push(mount);
+                    cfg.mount.push(raw);
+                }
+            }
+            all_mounts.extend(flag_mounts);
+            check_mounts(&all_mounts)?;
             for path in artifacts {
                 if !cfg.artifacts.contains(path) {
                     cfg.artifacts.push(path.clone());
@@ -2373,9 +2402,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 (false, false) => Some("--fail-on-metric"),
                 (false, true) => None,
             };
-            if let Some(gate) = gate.filter(|_| effective_rounds < 8) {
+            if let Some(gate) = gate.filter(|_| effective_rounds < MIN_ROUNDS) {
                 return Err(format!(
-                    "`{gate}` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
+                    "`{gate}` needs at least {MIN_ROUNDS} rounds, not {effective_rounds}. Pass `--rounds 10`."
                 ));
             }
             let effective_timeout = cfg.timeout.unwrap_or(0);
@@ -2453,34 +2482,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
 
-            // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
-            let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
-            let mut duplicate_candidates: Vec<String> = Vec::new();
-            for raw in candidates {
-                let norm = raw.trim().to_string();
-                if deduped_candidates.contains(&norm) {
-                    duplicate_candidates.push(norm);
-                } else {
-                    deduped_candidates.push(norm);
-                }
-            }
             let candidate_count = match &from_file {
                 Some((_, chosen)) => chosen.len(),
-                None => deduped_candidates.len(),
+                None => candidates.len(),
             };
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
             let term_dumb = std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
             let interactive = !*as_json && !cli.quiet;
             let tty = interactive && !no_color && !term_dumb && io::stderr().is_terminal();
-
-            if interactive {
-                for dup in &duplicate_candidates {
-                    errln!(
-                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs only once."
-                    );
-                }
-            }
 
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
@@ -2578,10 +2588,10 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             // The files with the settings of each version. The folder goes away after the run.
             let settings_dir;
-            let (base_target, candidate_targets): (Side, Vec<Side>) = match &from_file {
+            let (mut base_target, mut candidate_targets): (Side, Vec<Side>) = match &from_file {
                 None => {
                     let base = base.as_deref().unwrap_or(".");
-                    let candidates = deduped_candidates.iter().map(|raw| version(raw));
+                    let candidates = candidates.iter().map(|raw| version(raw));
                     (version(base), candidates.collect())
                 }
                 Some((baseline, chosen)) => {
@@ -2642,12 +2652,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         let vars: Vec<String> =
                             named.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
                         lines.push(format!("✓ Settings    {}: {}", named.name, vars.join(" ")));
-                        if named != baseline && named.env == baseline.env {
-                            lines.push(format!(
-                                "⚠ Note        `{}` and `{}` have the same settings, so they are the same version.",
-                                baseline.name, named.name
-                            ));
-                        }
                     }
                     let names: std::collections::BTreeSet<&String> = std::iter::once(baseline)
                         .chain(chosen)
@@ -2688,6 +2692,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
+            // A local run only checks the commands, so it needs no result.
+            let few_rounds = few_rounds_warning(effective_rounds, one_version).filter(|_| !*local);
+            if let Some(warning) = &few_rounds
+                && !cli.quiet
+                // The JSON of `--detach` comes at once, and it has the warning.
+                && !(*as_json && *detach)
+            {
+                errln!("⚠ Rounds      {warning}");
+            }
+
             // Fail fast: read each version and pack the code before the run starts.
             if tty {
                 let others = match candidate_targets.as_slice() {
@@ -2714,6 +2728,20 @@ fn run(cli: Cli) -> Result<(), String> {
             })?;
             let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&art.bundle_path);
+            // The packaged files show which versions are equal, so the labels come after them.
+            let packed: Vec<&PackedVersion> =
+                std::iter::once(&art.base).chain(&art.candidates).collect();
+            let names: Vec<&str> = std::iter::once(&base_target)
+                .chain(&candidate_targets)
+                .map(Side::label)
+                .collect();
+            let labels = version_labels(&names, &packed, from_file.is_some());
+            for (side, label) in std::iter::once(&mut base_target)
+                .chain(&mut candidate_targets)
+                .zip(labels)
+            {
+                side.label = label;
+            }
             if interactive {
                 if tty {
                     errp!("\r\x1b[2K");
@@ -2750,17 +2778,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     art.included_files
                 );
                 for (side, packed) in candidate_targets.iter().zip(&art.candidates) {
-                    if !side.target.is_worktree()
-                        && !base_target.target.is_worktree()
-                        && art.base.commit_sha == packed.commit_sha
-                    {
-                        errln!(
-                            "⚠ Note        `{}` and `{}` are the same commit ({}). Use `.` to test your uncommitted changes.",
-                            base_target.label(),
-                            side.label(),
-                            &packed.commit_sha[..packed.commit_sha.len().min(7)]
-                        );
+                    if !is_control(&art.base, packed) {
+                        continue;
                     }
+                    // `main HEAD` can be a control that the user did not want.
+                    let hint = if !side.target.is_worktree() && side.target != base_target.target {
+                        " To test uncommitted changes, use `.`."
+                    } else {
+                        ""
+                    };
+                    errln!(
+                        "✓ Control     `{}` has the same code as `{}`. The difference between them is the noise of your benchmark.{hint}",
+                        side.label(),
+                        base_target.label()
+                    );
                 }
             }
 
@@ -2873,11 +2904,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 let candidates: Vec<Value> = labels
                     .iter()
                     .zip(&outcome.results)
-                    .map(|(label, result)| {
+                    .zip(&art.candidates)
+                    .map(|((label, result), packed)| {
                         let failure = result.receipt.as_ref().err();
                         json!({
                             "id": Value::Null,
                             "label": label,
+                            "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                             "status": if failure.is_some() { "failed" } else { "succeeded" },
                             "status_reason": failure.map_or("", String::as_str),
                             "build_ms": result.build_ms,
@@ -2896,6 +2930,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "local": true,
                     "worker_cpu_model": outcome.cpu_model,
                     "base_label": base_target.label(),
+                    "base_commit_sha": art.base.commit_sha,
+                    "base_dirty": art.base.dirty,
                     "build_cmd": cfg.build,
                     "build_base_ms": outcome.build_base_ms,
                     "build_cache_hit": Value::Null,
@@ -2974,6 +3010,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "ref": packed.ref_in_bundle,
                             "label": side.label(),
                             "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                         })
                     })
                     .collect();
@@ -3085,8 +3122,13 @@ fn run(cli: Cli) -> Result<(), String> {
                             "cores": cfg.cores,
                             "rounds": effective_rounds,
                             "report_access": "private",
-                            "bundle": { "skipped_submodules": art.skipped_submodules },
                         });
+                        if !art.skipped_submodules.is_empty() {
+                            out["bundle"] = json!({"skipped_submodules": art.skipped_submodules});
+                        }
+                        if let Some(warning) = few_rounds {
+                            out["warning"] = json!(warning);
+                        }
                         match candidate_targets.as_slice() {
                             [] => {}
                             [one] => out["candidate"] = json!(one.label()),
@@ -3482,21 +3524,10 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if *as_json {
                 let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
-                // The service does not know which candidates have uncommitted changes.
-                for (i, packed) in art.candidates.iter().enumerate().filter(|(_, c)| c.dirty) {
-                    let candidate = match out["results"].as_array_mut() {
-                        Some(rows) => rows
-                            .iter_mut()
-                            .find(|row| row["position"] == i + 1)
-                            .and_then(|row| row.get_mut("candidate")),
-                        None => out.get_mut("candidate"),
-                    };
-                    if let Some(candidate) = candidate.and_then(Value::as_object_mut) {
-                        candidate.insert("commit".into(), json!(packed.commit_sha));
-                        candidate.insert("dirty".into(), json!(true));
-                    }
-                }
                 out["local"] = json!(*local);
+                if let Some(warning) = few_rounds {
+                    out["warning"] = json!(warning);
+                }
                 out["bundle"] = json!({
                     "bytes": art.bytes,
                     "included_files": art.included_files,
@@ -3747,9 +3778,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
             if cli.json {
                 let mut out = sanitize_run_json(&job);
-                if let Some(pos) = job["queue_position"].as_u64() {
-                    out["queue_position"] = json!(pos);
-                }
                 if let Some(progress) = verdict_cli::progress_json(&job) {
                     out["progress"] = progress;
                 }
@@ -3833,7 +3861,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let state_key = format!("{st}:{phase_msg}");
                     if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
-                        if phase_msg.is_empty() {
+                        if phase_msg.is_empty() || is_final(&job) {
                             errln!("▸ {rid}  {st} ({el})");
                         } else {
                             let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
@@ -3975,6 +4003,8 @@ fn run(cli: Cli) -> Result<(), String> {
             if tty
                 && !cli.json
                 && !*events
+                // The viewer shows the complete log, so a filter needs the plain output.
+                && (*follow || !filter.is_active())
                 && let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"))
             {
                 let st = initial_job["status"].as_str().unwrap_or("");
@@ -4285,7 +4315,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
 
                 // Default: stream the ENTIRE log (up to 2 GiB) without paging or 10 MiB caps!
-                if let Ok(resp) = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream")) {
+                let stream = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream"));
+                // Do not answer a filtered command with the complete list of events.
+                if has_section_or_line_filter && let Err(e) = stream {
+                    return Err(verdict_cli::run_error(run_id, e));
+                }
+                // A second request gives the reason, only when there is no output.
+                let no_output = |log: &str| -> Option<String> {
+                    let job: Value = api.get_json(&format!("/v1/jobs/{run_id}")).ok()?;
+                    Some(empty_log_reason(&job, &filter, log))
+                };
+                if let Ok(resp) = stream {
                     use std::io::Read;
                     let total_bytes = resp
                         .header("x-verdict-log-total-bytes")
@@ -4319,22 +4359,28 @@ fn run(cli: Cli) -> Result<(), String> {
                         let filtered = if has_section_or_line_filter {
                             filter.apply(&clean_full)
                         } else {
-                            clean_full
+                            clean_full.clone()
                         };
+                        let empty = filtered
+                            .is_empty()
+                            .then(|| no_output(&clean_full))
+                            .flatten();
                         if cli.json {
-                            outln!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "run_id": run_id,
-                                    "raw_log": filtered,
-                                    "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
-                                    "filtered": has_section_or_line_filter,
-                                    "truncated": log_limit_reached || lost_bytes > 0,
-                                    "log_limit_reached": log_limit_reached,
-                                    "lost_bytes": lost_bytes,
-                                }))
-                                .unwrap()
-                            );
+                            let mut out = json!({
+                                "run_id": run_id,
+                                "raw_log": filtered,
+                                "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
+                                "filtered": has_section_or_line_filter,
+                                "truncated": log_limit_reached || lost_bytes > 0,
+                                "log_limit_reached": log_limit_reached,
+                                "lost_bytes": lost_bytes,
+                            });
+                            if let Some(reason) = empty {
+                                out["no_output_reason"] = json!(reason);
+                            }
+                            outln!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        } else if let Some(reason) = empty {
+                            errln!("{reason}");
                         } else {
                             let mut out = io::stdout().lock();
                             let _ = write!(out, "{filtered}");
@@ -4398,6 +4444,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         let _ = out.flush();
                         drop(out);
                         check_size(received)?;
+                        if received == 0
+                            && let Some(reason) = no_output("")
+                        {
+                            errln!("{reason}");
+                        }
                         if tty && !*no_summary {
                             outln!();
                             print_fetched_run_summary(&api, run_id, None, false);
@@ -4850,16 +4901,11 @@ fn parse_log_retention(raw: &str) -> Result<i64, String> {
     verdict_cli::config::parse_log_retention_spec(raw)
 }
 
-/// Set `field` (`build_cmd` or `bench_cmd`) on `target`, summarizing scripts > 1,000 bytes
-/// with `*_bytes`, `*_sha256`, and `*_truncated` unless `full_commands` is true.
+/// Set `field` (`build_cmd` or `bench_cmd`) on `target`. A long command is shortened unless
+/// `full_commands` is true.
 fn apply_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = verdict_cli::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    let shown = verdict_cli::format_command_field(cmd, full_commands, "--full-commands");
+    target[field] = Value::String(shown);
 }
 
 /// Enrich a cleaned receipt JSON with job metadata (`status`, `cost_usd`, `build_cmd`,
@@ -4883,9 +4929,7 @@ fn build_enriched_result_json(
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
-        if job["base_dirty"].as_bool() == Some(true) {
-            clean["baseline"]["dirty"] = json!(true);
-        }
+        verdict_cli::add_dirty(&mut clean, job);
         if let Some(sha) = job["candidate"]["commit_sha"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -4903,7 +4947,6 @@ fn build_enriched_result_json(
         }
         if let Some(c_at) = job["created_at"].as_i64() {
             clean["created_at"] = json!(c_at);
-            clean["created_at_iso"] = json!(verdict_cli::iso_utc(c_at));
         }
         if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
             clean["status_reason"] = Value::String(friendly_stop_reason(r));
@@ -5004,7 +5047,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(verdict_cli::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -5034,7 +5076,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         },
         "profiling": profiling,
         "checks": bench_checks(r),
-        "sha256_seal": r["sha256_seal"],
     });
     verdict_cli::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -5971,22 +6012,6 @@ fn resolve_summary_labels(view: &Value, receipt: &Value) -> (String, String) {
     )
 }
 
-fn truncate_display_label(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else if s.contains('/') && max_chars > 6 {
-        // Keep trailing basename of long worktree paths (`…/my-worktree`)
-        let tail: String = chars[chars.len().saturating_sub(max_chars - 1)..]
-            .iter()
-            .collect();
-        format!("…{tail}")
-    } else {
-        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        format!("{head}…")
-    }
-}
-
 /// Print the canonical human TLDR summary table used at the end of `verdict bench`,
 /// by `verdict results <run_id>`, and at the end of `verdict logs <run_id>`.
 #[allow(clippy::too_many_arguments)]
@@ -5998,8 +6023,8 @@ fn print_human_run_summary(
     share: Option<&Value>,
     show_logs_hint: bool,
 ) {
-    let base_short = truncate_display_label(base_label, 22);
-    let head_short = truncate_display_label(head_label, 22);
+    let base_short = short_label(base_label, 22);
+    let head_short = short_label(head_label, 22);
     let one = receipt.is_some_and(verdict_cli::is_one_version);
     let base_row = if one {
         "Version".to_string()
@@ -6139,14 +6164,14 @@ fn print_human_run_summary(
                 let h = s["head_ms"].as_f64().unwrap_or(0.0);
                 let d = s["delta_pct"].as_f64().unwrap_or(0.0);
                 if one {
-                    let name = truncate_display_label(sym, 38);
+                    let name = shorten(sym, 38);
                     outln!("{:<col_w$}  {name:<38} {}", "", fmt_duration_ms(b));
                     continue;
                 }
                 outln!(
                     "{:<col_w$}  {:<38} {} -> {} ({})",
                     "",
-                    truncate_display_label(sym, 38),
+                    shorten(sym, 38),
                     fmt_duration_ms(b),
                     fmt_duration_ms(h),
                     verdict_cli::fmt_profile_change(b, h, d)
@@ -6334,7 +6359,7 @@ fn new_failures(job: &Value, seen: &mut Vec<usize>) -> Vec<String> {
             continue;
         }
         seen.push(i);
-        let name = truncate_display_label(verdict_cli::candidate_name(view), 40);
+        let name = short_label(verdict_cli::candidate_name(view), 40);
         let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
         lines.push(format!("✗ Failed      {name}: {reason}"));
     }
@@ -6490,7 +6515,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             .unwrap_or(f64::INFINITY)
     };
     sorted.sort_by(|a, b| delta(a).total_cmp(&delta(b)));
-    let name = |view| truncate_display_label(verdict_cli::candidate_name(view), 40);
+    let name = |view| short_label(verdict_cli::candidate_name(view), 40);
     let col_w = results
         .iter()
         .map(|(view, _)| name(view).chars().count())

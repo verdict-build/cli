@@ -205,13 +205,9 @@ fn microusd_to_usd(micro: i64) -> f64 {
 }
 
 fn apply_mcp_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = crate::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    // The hint of a shortened command must name the MCP argument.
+    let shown = crate::format_command_field(cmd, full_commands, "full_commands: true");
+    target[field] = Value::String(shown);
 }
 
 fn format_clean_receipt_json(r: &Value) -> Value {
@@ -256,7 +252,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(crate::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -291,7 +286,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["run_id"].as_str().map(crate::run_url),
         "report_access": "private",
-        "sha256_seal": r["sha256_seal"],
     });
     crate::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -327,13 +321,13 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
     }
+    crate::add_dirty(&mut clean, view);
     if let Some(build) = crate::build_json(view) {
         clean["build"] = build;
     }
     clean["logs_truncated"] = json!(view["logs_truncated"].as_bool().unwrap_or(false));
     if let Some(c_at) = view["created_at"].as_i64() {
         clean["created_at"] = json!(c_at);
-        clean["created_at_iso"] = json!(crate::iso_utc(c_at));
     }
     if let Some(r) = view["status_reason"].as_str().filter(|s| !s.is_empty()) {
         clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
@@ -342,17 +336,6 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["stopped_early"] = json!(true);
         if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
             comp.insert("verdict".into(), Value::Null);
-        }
-    }
-    // The hint of a shortened command must name the MCP argument.
-    for field in ["bench_cmd", "build_cmd"] {
-        if clean[format!("{field}_truncated")] == json!(true)
-            && let Some(cmd) = clean[field].as_str()
-        {
-            clean[field] = json!(cmd.replace(
-                "pass `--full-commands` for",
-                "pass `full_commands: true` for"
-            ));
         }
     }
     if all_cases {
@@ -455,7 +438,6 @@ fn strip_ansi_mcp(raw: &str) -> String {
 
 fn sanitize_job_summary(job: &Value) -> Value {
     let run_id = job["id"].as_str().unwrap_or("");
-    let status = job["status"].as_str().unwrap_or("");
     let charged = job["charged_microusd"].as_i64().unwrap_or(0);
     let base = job["base_label"]
         .as_str()
@@ -470,7 +452,6 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "rounds": job["rounds"],
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
-        "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);
@@ -485,8 +466,8 @@ fn sanitize_job_summary(job: &Value) -> Value {
         obj["cpu"] = Value::String(cpu.to_string());
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
-    if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
-        obj["progress"] = json!(crate::progress_json(job));
+    if let Some(progress) = crate::progress_json(job) {
+        obj["progress"] = progress;
     }
     crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj
@@ -1048,7 +1029,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
+                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. To see the noise of the benchmark, add the baseline here again as a control. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
                     },
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version, before the rounds. Its time is not part of the result, but it costs the same as the time of the rounds. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
@@ -1057,7 +1038,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "mounts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`."
+                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`. Each one needs its own `<subdir>`. It replaces the mount of `verdict.toml` with the same `<subdir>`."
                     },
                     "artifacts": {
                         "type": "array",
@@ -1071,7 +1052,7 @@ fn tool_definitions() -> Vec<Tool> {
                     },
                     "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. The name also selects the build cache, so use the same name for the same project. Default: the name of the folder."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. Default: no profile."},
@@ -1092,7 +1073,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent runs with their status, cost and report link. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
+            "List recent runs with their status, cost and report link. A run that waits has its place in `queue_position`. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1145,7 +1126,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
+            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. If there is no output, `no_output_reason` tells you why. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1303,8 +1284,15 @@ fn filtered_log_page(
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
         .map_err(|e| crate::retry::broken_download(&e))?;
-    let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
+    let log = strip_ansi_mcp(&String::from_utf8_lossy(&raw));
+    let text = filter.apply(&log);
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
+    if text.is_empty()
+        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+    {
+        let reason = crate::log_hint::empty_log_reason(&job, filter, &log);
+        page["no_output_reason"] = json!(mcp_words(&reason));
+    }
     page["log_limit_reached"] = json!(limit_reached);
     page["lost_bytes"] = json!(lost_bytes.unwrap_or(0));
     Ok(page)
@@ -1679,7 +1667,9 @@ fn dispatch_tool(
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() {
-                let err_json = serde_json::from_str::<Value>(stderr.trim()).ok();
+                // The error is the last line. A warning or the progress of a local run can come first.
+                let last_line = stderr.trim().lines().last().unwrap_or_default();
+                let err_json = serde_json::from_str::<Value>(last_line).ok();
                 let is_regression = err_json
                     .as_ref()
                     .is_some_and(|v| v["error_code"] == "regression");
@@ -2090,7 +2080,8 @@ fn dispatch_tool(
                 } else {
                     format!("/v1/jobs/{id}/raw-logs?offset={offset}&limit={max_bytes}")
                 };
-                let fetched = if filter.is_active() {
+                let filtered = filter.is_active();
+                let fetched = if filtered {
                     filtered_log_page(api, &id, &filter, offset, max_bytes, tail_bytes)
                 } else {
                     api.get_json::<Value>(&query)
@@ -2104,6 +2095,15 @@ fn dispatch_tool(
                 if let Ok(raw) = fetched
                     && let Some(text) = raw["raw_log"].as_str()
                 {
+                    // An empty log needs a reason, also without a filter.
+                    let mut reason = raw["no_output_reason"].clone();
+                    if !filtered
+                        && raw["total_bytes"] == 0
+                        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+                    {
+                        let text = crate::log_hint::empty_log_reason(&job, &filter, "");
+                        reason = json!(mcp_words(&text));
+                    }
                     let clean = strip_ansi_mcp(text);
                     let returned_offset = raw["offset"].as_u64().unwrap_or(offset);
                     let returned_bytes =
@@ -2156,7 +2156,7 @@ fn dispatch_tool(
                         None
                     };
 
-                    return Ok(json!({
+                    let mut out = json!({
                         "run_id": id,
                         "raw_log": clean,
                         "offset": returned_offset,
@@ -2171,7 +2171,11 @@ fn dispatch_tool(
                         "incomplete": crate::lost_log_notice(lost_bytes),
                         "how_to_read_more": how_to_read_more,
                         "expires_at": raw["expires_at"],
-                    }));
+                    });
+                    if reason.is_string() {
+                        out["no_output_reason"] = reason;
+                    }
+                    return Ok(out);
                 }
             }
             let after = after.unwrap_or(0);

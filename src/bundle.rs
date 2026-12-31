@@ -225,7 +225,10 @@ pub struct BundleArtifact {
 #[derive(Clone, Debug)]
 pub struct PackedVersion {
     pub ref_in_bundle: String,
+    /// The commit of the user.
     pub commit_sha: String,
+    /// The Git tree of the uploaded files. Two versions with the same files have the same tree.
+    pub tree: String,
     pub dirty: bool,
 }
 
@@ -507,6 +510,98 @@ fn file_git_mode(path: &Path) -> &'static str {
     "100644"
 }
 
+/// The files of a mount: the path on this computer, the path in the upload, and true for a file
+/// that git does not track. A file that the user names itself is uploaded. In a folder without
+/// git, no file is tracked.
+fn mount_files(m: &MountSpec) -> Result<Vec<(PathBuf, String, bool)>, String> {
+    let meta = fs::symlink_metadata(&m.source)
+        .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
+    if meta.file_type().is_file() || meta.file_type().is_symlink() {
+        return Ok(vec![(m.source.clone(), m.dest_subdir.clone(), false)]);
+    }
+    let in_git = m.source.join(".git").exists();
+    let untracked = if in_git {
+        Some(untracked_files(&m.source)?)
+    } else {
+        None
+    };
+    let rels: Vec<String> = if in_git {
+        git_out(
+            &m.source,
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            &[],
+        )?
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+    } else {
+        let mut v = Vec::new();
+        collect_plain_files(&m.source, &m.source, &mut v)?;
+        v.sort();
+        v
+    };
+    Ok(rels
+        .into_iter()
+        .filter_map(|rel| {
+            let abs = m.source.join(&rel);
+            let keep = fs::symlink_metadata(&abs)
+                .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
+                .unwrap_or(false);
+            let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
+            keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
+        })
+        .collect())
+}
+
+/// Refuses two mounts whose files would mix in one folder. The benchmark could then use files of
+/// the wrong source, and the result would not show it. A mount inside the folder of another mount
+/// is correct when the other one has no files there.
+pub fn check_mounts(mounts: &[MountSpec]) -> Result<(), String> {
+    let inside = |path: &str, folder: &str| {
+        path.strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
+    for (i, a) in mounts.iter().enumerate() {
+        for b in &mounts[i + 1..] {
+            if a.dest_subdir == b.dest_subdir {
+                return Err(format!(
+                    "Two mounts have the same target `{}`: `{}` and `{}`. Their files would mix. Give each mount its own target.",
+                    a.dest_subdir,
+                    a.source.display(),
+                    b.source.display()
+                ));
+            }
+            let (outer, inner) = if inside(&b.dest_subdir, &a.dest_subdir) {
+                (a, b)
+            } else if inside(&a.dest_subdir, &b.dest_subdir) {
+                (b, a)
+            } else {
+                continue;
+            };
+            let target = &inner.dest_subdir;
+            let mixes = mount_files(outer)?
+                .iter()
+                .any(|(_, path, _)| path == target || inside(path, target) || inside(target, path));
+            if mixes {
+                return Err(format!(
+                    "The files of two mounts would mix in `{target}`: `{}` (target `{}`) already has files there, and `{}` has the target `{target}`. Give one of them another target.",
+                    outer.source.display(),
+                    outer.dest_subdir,
+                    inner.source.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stage external `--mount` files directly into `repo_root`'s object store and the isolated
 /// temporary `GIT_INDEX_FILE` without mutating either repository's working tree or index.
 fn stage_mounts_into_index(
@@ -518,54 +613,7 @@ fn stage_mounts_into_index(
 ) -> Result<usize, String> {
     let mut added = 0usize;
     for m in mounts {
-        let meta = fs::symlink_metadata(&m.source)
-            .map_err(|e| format!("Could not read the mount `{}`: {e}", m.source.display()))?;
-        // The third value is true for a file that git does not track. A file that the user names
-        // itself is uploaded. In a directory without git, no file is tracked.
-        let pairs: Vec<(PathBuf, String, bool)> =
-            if meta.file_type().is_file() || meta.file_type().is_symlink() {
-                vec![(m.source.clone(), m.dest_subdir.clone(), false)]
-            } else {
-                let in_git = m.source.join(".git").exists();
-                let untracked = if in_git {
-                    Some(untracked_files(&m.source)?)
-                } else {
-                    None
-                };
-                let rels: Vec<String> = if in_git {
-                    git_out(
-                        &m.source,
-                        &[
-                            "ls-files",
-                            "--cached",
-                            "--others",
-                            "--exclude-standard",
-                            "-z",
-                        ],
-                        &[],
-                    )?
-                    .split('\0')
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .collect()
-                } else {
-                    let mut v = Vec::new();
-                    collect_plain_files(&m.source, &m.source, &mut v)?;
-                    v.sort();
-                    v
-                };
-                rels.into_iter()
-                    .filter_map(|rel| {
-                        let abs = m.source.join(&rel);
-                        let keep = fs::symlink_metadata(&abs)
-                            .map(|sm| sm.file_type().is_file() || sm.file_type().is_symlink())
-                            .unwrap_or(false);
-                        let not_tracked = untracked.as_ref().is_none_or(|set| set.contains(&rel));
-                        keep.then(|| (abs, format!("{}/{rel}", m.dest_subdir), not_tracked))
-                    })
-                    .collect()
-            };
-
+        let pairs = mount_files(m)?;
         let secret_patterns = untracked_secret_patterns(exclude_patterns);
         // One git process reads all files, because a mount can have thousands of them.
         let mut files: Vec<(PathBuf, String)> = Vec::new();
@@ -632,6 +680,7 @@ fn snapshot_worktree(
     exclude_patterns: &[String],
     mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
+    check_git_folder(wt_dir)?;
     let raw_files = git_out(
         wt_dir,
         &[
@@ -747,6 +796,78 @@ fn snapshot_worktree(
     ))
 }
 
+/// An error with a next step when git cannot read the files of `dir`.
+fn check_git_folder(dir: &Path) -> Result<(), String> {
+    match git_out(dir, &["rev-parse", "--is-inside-work-tree"], &[]) {
+        Ok(out) if out.trim() == "true" => Ok(()),
+        Ok(_) => Err(format!(
+            "`{}` has no checked-out files. Use the folder of a worktree of this repository.",
+            dir.display()
+        )),
+        Err(e) if e.contains("not a git repository") => Err(format!(
+            "`{}` is not in a Git repository. Go to the folder of your repository, or pass it with `--repo-path`. To measure a folder without Git, run `git init` in it first.",
+            dir.display()
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Why git does not know the version `name`, and what to write instead.
+fn no_version_error(repo_root: &Path, name: &str, git_error: &str) -> String {
+    let lower = git_error.to_ascii_lowercase();
+    if lower.contains("ambiguous") {
+        return format!(
+            "`{name}` matches more than one commit or branch. Use a longer commit SHA or the full branch name."
+        );
+    }
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cwd = std::env::current_dir().unwrap_or_else(|_| repo_root.to_path_buf());
+    // A folder with its own `.git` is a version, so this one has none.
+    if let Some(folder) = [cwd.join(name), repo_root.join(name)]
+        .iter()
+        .find(|path| !name.is_empty() && path.is_dir())
+    {
+        let next = if folder.join(".git").exists() {
+            format!("To test the files in it, write `{}`.", folder.display())
+        } else if real(folder).starts_with(real(repo_root)) {
+            "To test the current files of the whole repository, write `.`.".to_string()
+        } else {
+            format!("To test the files in it, run `git init` in it, then write `{name}` again.")
+        };
+        return format!("`{name}` is a folder, not a branch, a commit or a Git worktree. {next}");
+    }
+    // The name of a worktree, or of a repository next to this one, without its path.
+    let worktrees = git_out(repo_root, &["worktree", "list", "--porcelain"], &[]);
+    let worktrees = worktrees.unwrap_or_default();
+    let next_to = repo_root.parent().map(|parent| parent.join(name));
+    let elsewhere = worktrees
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree ").map(PathBuf::from))
+        .filter(|path| path.file_name().is_some_and(|n| n == name))
+        .chain(next_to)
+        .find(|path| !name.is_empty() && path.join(".git").exists());
+    if let Some(path) = elsewhere {
+        return format!(
+            "Git has no commit or branch `{name}`, but there is a folder with this name. To test the files in it, write `{}`.",
+            path.display()
+        );
+    }
+    if name.starts_with(['.', '/']) {
+        return format!("The folder `{name}` does not exist.");
+    }
+    if git_out(repo_root, &["rev-parse", "--verify", "HEAD"], &[]).is_err() {
+        return format!(
+            "Git has no commit or branch `{name}`, because this repository has no commit yet. Commit your files, or write `.` to test your current files."
+        );
+    }
+    if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
+        return format!(
+            "`{name}` is not in this shallow clone. Run `git fetch --unshallow`, or fetch the branch."
+        );
+    }
+    format!("Git has no commit or branch `{name}`. Run `git branch -a` to see the branches.")
+}
+
 /// Snapshot a committed git ref into a filtered orphan root commit (zero parent history).
 /// Each file of the commit is uploaded, except the paths that match `exclude_patterns`.
 fn snapshot_git_ref(
@@ -756,34 +877,9 @@ fn snapshot_git_ref(
     exclude_patterns: &[String],
     mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
-    if git_out(repo_root, &["rev-parse", "--is-inside-work-tree"], &[]).is_err() {
-        return Err(
-            "Not in a git repository. Run `verdict bench` in a repository, or pass its path with `--repo-path`."
-                .into(),
-        );
-    }
     let rev_arg = format!("{ref_spec}^{{commit}}");
     let real_sha = git_out(repo_root, &["rev-parse", "--verify", &rev_arg], &[])
-        .map_err(|err| {
-            let lower = err.to_ascii_lowercase();
-            if lower.contains("ambiguous") {
-                format!(
-                    "`{ref_spec}` matches more than one commit or branch. Use a longer commit SHA or the full branch name."
-                )
-            } else if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
-                format!(
-                    "`{ref_spec}` is not in this shallow clone. Run `git fetch --unshallow`, or fetch the branch."
-                )
-            } else if repo_root.join(ref_spec).is_dir() && !repo_root.join(ref_spec).join(".git").exists() {
-                format!(
-                    "`{ref_spec}` is a folder, not a git worktree. Pass a git ref, `.` or the path of a git worktree."
-                )
-            } else {
-                format!(
-                    "Git has no commit or branch `{ref_spec}`. Run `git branch -a` to see the branches."
-                )
-            }
-        })?
+        .map_err(|err| no_version_error(repo_root, ref_spec, &err))?
         .trim()
         .to_string();
 
@@ -910,6 +1006,7 @@ pub fn create_clean_bundle(
     exclude_patterns: &[String],
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
+    check_git_folder(repo_root)?;
     let nonce = unique_run_nonce();
     let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     // The submodules whose files are not in the upload (not checked out, or the commit is not
@@ -929,7 +1026,8 @@ pub fn create_clean_bundle(
             0 => format!("{nonce}-base"),
             _ => format!("{nonce}-c{i}"),
         };
-        // Candidates that differ only in their commands have the same files: pack them one time.
+        // Each version of the command runs, also when two are equal: the second one is a control.
+        // Equal files need only one place in the upload, and each version has its own ref to them.
         let same = sources[..i]
             .iter()
             .position(|s| s.target == source.target && s.mounts == source.mounts);
@@ -942,6 +1040,7 @@ pub fn create_clean_bundle(
             versions.push(PackedVersion {
                 ref_in_bundle,
                 commit_sha: first.commit_sha.clone(),
+                tree: first.tree.clone(),
                 dirty: first.dirty,
             });
             continue;
@@ -955,17 +1054,24 @@ pub fn create_clean_bundle(
         )?;
         excluded_set.extend(excluded);
         included_files = included_files.max(included);
-        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", &orphan], &[]).unwrap_or_default();
-        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
+        let files = git_out(repo_root, &["ls-tree", "-r", "-z", &orphan], &[]).unwrap_or_default();
+        skipped_submodules.extend(files.split('\0').filter_map(|line| {
             let (meta, path) = line.split_once('\t')?;
             meta.starts_with("160000 ").then(|| path.to_string())
         }));
+        let tree = git_out(
+            repo_root,
+            &["rev-parse", &format!("{orphan}^{{tree}}")],
+            &[],
+        )?;
+        let tree = tree.trim().to_string();
         let ref_in_bundle = format!("refs/verdict/snap-{name}");
         git_out(repo_root, &["update-ref", &ref_in_bundle, &orphan], &[])?;
         ref_guard.refs.push(ref_in_bundle.clone());
         versions.push(PackedVersion {
             ref_in_bundle,
             commit_sha,
+            tree,
             dirty,
         });
     }
@@ -1002,7 +1108,7 @@ pub fn create_clean_bundle(
 #[cfg(test)]
 mod tests {
     use super::git_out;
-    use super::{is_excluded_path, parse_mount_spec};
+    use super::{MountSpec, is_excluded_path, parse_mount_spec, unique_run_nonce};
     use std::fs;
     use std::path::Path;
 
@@ -1052,12 +1158,12 @@ mod tests {
             |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
 
         let (_, _, _, included, excluded) =
-            super::snapshot_git_ref(&root, "HEAD", "t1", &patterns, &[]).unwrap();
+            super::snapshot_git_ref(&root, "HEAD", &unique_run_nonce(), &patterns, &[]).unwrap();
         assert_eq!(names(&excluded), ["node_modules/pkg/index.js"]);
         assert_eq!(included, 4);
 
         let (_, _, _, included, excluded) =
-            super::snapshot_worktree(&root, "t2", &patterns, &[]).unwrap();
+            super::snapshot_worktree(&root, &unique_run_nonce(), &patterns, &[]).unwrap();
         assert_eq!(
             names(&excluded),
             [".env.local", "local.key", "node_modules/pkg/index.js"]
@@ -1068,7 +1174,7 @@ mod tests {
         let mut allow = patterns.clone();
         allow.push("!local.key".into());
         let (_, _, _, included, excluded) =
-            super::snapshot_worktree(&root, "t3", &allow, &[]).unwrap();
+            super::snapshot_worktree(&root, &unique_run_nonce(), &allow, &[]).unwrap();
         assert_eq!(
             names(&excluded),
             [".env.local", "node_modules/pkg/index.js"]
@@ -1195,6 +1301,36 @@ mod tests {
         assert!(super::parse_config_mount(&root, ".aws/config:data").is_err());
         assert!(super::parse_config_mount(&root, "kvbench:_kvbench").is_ok());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mounts_that_would_mix_are_refused() {
+        let tmp = std::env::temp_dir().join(format!("verdict-mix-{}", unique_run_nonce()));
+        for dir in ["one/data", "two"] {
+            fs::create_dir_all(tmp.join(dir)).unwrap();
+        }
+        fs::write(tmp.join("one/data/a"), "1").unwrap();
+        fs::write(tmp.join("two/b"), "2").unwrap();
+        let mounts = |list: &[&str]| -> Result<(), String> {
+            let specs: Vec<MountSpec> = list
+                .iter()
+                .map(|m| parse_mount_spec(&tmp, m).unwrap())
+                .collect();
+            super::check_mounts(&specs)
+        };
+        let same = mounts(&["one:lib", "two:lib/"]).unwrap_err();
+        assert!(same.contains("/one`") && same.contains("/two`"), "{same}");
+        for list in [
+            ["one:lib", "two:lib/data"],
+            ["two:lib/data", "one:lib"],
+            ["two/b:lib", "one:lib/x"],
+        ] {
+            let mixed = mounts(&list).unwrap_err();
+            assert!(mixed.contains("would mix"), "{mixed}");
+        }
+        assert_eq!(mounts(&["one:lib", "two:lib/other"]), Ok(()));
+        assert_eq!(mounts(&["one:lib", "two:lib2"]), Ok(()));
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
