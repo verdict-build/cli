@@ -128,6 +128,33 @@ fn mock_usage(token: &str) -> Value {
     })
 }
 
+/// The answer of `GET /v1/usage`. The period starts on 1 December 2026.
+fn mock_usage_report(token: &str) -> Value {
+    let free = token == TOKEN_FREE;
+    json!({
+        "plan": if free { "free" } else { "pro" },
+        "period_start": 1_796_083_200,
+        "period_end": NEXT_MONTH_UNIX,
+        "renews": free,
+        "plan_core_minutes": 500.0,
+        "plan_core_minutes_left": 187.5,
+        "granted_core_minutes_left": 0.0,
+        "reserved_core_minutes": 24.0,
+        "rate_microusd_per_core_min": 2500,
+        "additional_usage": mock_usage(token),
+        "time_zone": "UTC",
+        "days": [
+            {"date": "2026-11-30", "runs": 9, "core_minutes": 90.0},
+            {"date": "2026-12-01", "runs": 1, "core_minutes": 12.5},
+            {"date": "2026-12-31", "runs": 41, "core_minutes": 1300.0}
+        ],
+        "repositories": [
+            {"repo": "acme/store", "runs": 41, "core_minutes": 1300.0},
+            {"repo": "acme/\u{1b}[31mweb", "runs": 1, "core_minutes": 12.5}
+        ]
+    })
+}
+
 /// The balance object of the mock account.
 fn mock_balance(token: &str) -> Value {
     let free_plan = matches!(token, TOKEN_FREE | TOKEN_FREE_EMPTY);
@@ -335,6 +362,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 }),
             )
         }
+        ("GET", "/v1/usage") => (200, mock_usage_report(&token)),
         ("GET", "/v1/billing/additional-usage") => (200, mock_usage(&token)),
         (
             "POST",
@@ -1248,7 +1276,7 @@ fn a_run_with_several_candidates_shows_all_of_them() {
     assert!(place("\nsmall ") < place("\nbig "));
     assert!(place("\nbig ") < place("\nbroken "));
     place("`verdict logs run_many --side \"candidate 3\"`");
-    place("https://verdict.build/compare/run_many\n");
+    place("https://verdict.build/r/run_many\n");
     place("$1.25");
     // All candidates have the same problem of the benchmark: the text has it once.
     assert_eq!(text.matches("The rounds are short.").count(), 1, "{text}");
@@ -1508,7 +1536,7 @@ fn balance_and_bench_limits_follow_the_plan() {
     let queued: Value = serde_json::from_slice(&usage.stdout).unwrap();
     assert_eq!(queued["run_id"], "job_mock_01");
     assert_eq!(queued["candidates"], json!(["opt", "opt2"]));
-    let compare = "https://verdict.build/compare/job_mock_01";
+    let compare = "https://verdict.build/r/job_mock_01";
     assert_eq!(queued["comparison_url"], compare);
 
     // Pro plan, credits used, additional usage off: the error points to the billing page.
@@ -1526,6 +1554,63 @@ fn balance_and_bench_limits_follow_the_plan() {
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn usage_shows_the_credits_and_the_days_and_repositories_of_the_period() {
+    let (api, _, _) = spawn_mock_api();
+    let dir = std::env::temp_dir();
+    let free = run_verdict(api, TOKEN_FREE, &dir, &["usage"]);
+    let text = String::from_utf8_lossy(&free.stdout).into_owned();
+    assert!(free.status.success(), "{}", stderr_of(&free));
+    for line in [
+        "Plan               Free",
+        "Credits            187.5 of 500.0 core-min left (37%)",
+        "In active runs     24.0 core-min of these credits",
+        "Used               1,312.5 core-min in 42 runs since 2026-12-01",
+        "2026-12-01               12.5       1",
+        "acme/store            1,300.0      41",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    assert!(text.contains("New credits on"));
+    assert!(
+        !text.contains("2026-11-30"),
+        "a day before the period\n{text}"
+    );
+    assert!(!text.contains("Additional usage"));
+    assert!(!text.contains('\u{1b}'));
+
+    // A paid plan that is set to cancel.
+    let pro = run_verdict(api, TOKEN_PRO, &dir, &["usage"]);
+    let text = String::from_utf8_lossy(&pro.stdout).into_owned();
+    assert!(text.contains("Plan ends"), "{text}");
+    assert!(
+        text.contains("$3.25 of $20 used in the open block"),
+        "{text}"
+    );
+
+    let all = run_verdict(api, TOKEN_FREE, &dir, &["usage", "--json"]);
+    let all: Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(all["days"].as_array().unwrap().len(), 3);
+
+    let call = |arguments: Value| json!({"name": "verdict_usage", "arguments": arguments});
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            (2, "tools/call", call(json!({}))),
+            (3, "tools/call", call(json!({"all_days": true}))),
+        ],
+    );
+    let period = tool_json(&replies[&2]);
+    assert_eq!(period["days"].as_array().unwrap().len(), 2);
+    assert_eq!(period["rate_usd_per_core_min"].as_f64(), Some(0.0025));
+    assert_eq!(
+        period["additional_usage"]["open_block_usd"].as_f64(),
+        Some(3.25)
+    );
+    assert_eq!(tool_json(&replies[&3])["days"].as_array().unwrap().len(), 3);
 }
 
 #[test]
@@ -1559,7 +1644,7 @@ fn mcp_reads_additional_usage_and_never_changes_it() {
     let tools = replies[&2]["result"]["tools"].as_array().unwrap();
     assert!(!tools.iter().any(|t| {
         let name = t["name"].as_str().unwrap();
-        name.contains("usage") || name.starts_with("verdict_subscription_")
+        name.contains("additional") || name.starts_with("verdict_subscription_")
     }));
     let checkout = tools
         .iter()
@@ -1740,7 +1825,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 14 tools, with their titles, hints and input schemas.
+    // tools/list: the 15 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
@@ -1761,6 +1846,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
             "verdict_share_revoke",
             "verdict_status",
             "verdict_subscription",
+            "verdict_usage",
         ]
     );
     let bench = tools.iter().find(|t| t["name"] == "verdict_bench").unwrap();

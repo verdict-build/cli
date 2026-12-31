@@ -185,9 +185,19 @@ pub fn is_one_version(receipt: &Value) -> bool {
     receipt["head_ref"].as_str() == Some("")
 }
 
-/// The page that compares all candidates of a run.
-pub fn comparison_url(run_id: &str) -> String {
-    format!("https://verdict.build/compare/{run_id}")
+/// The page of a run, or of one of its candidates.
+pub fn run_url(id: &str) -> String {
+    format!("https://verdict.build/r/{id}")
+}
+
+/// The days of `GET /v1/usage` from the first day of the credit period.
+pub fn period_days(usage: &Value) -> Vec<&Value> {
+    let start = iso_utc(usage["period_start"].as_i64().unwrap_or(0));
+    let days = usage["days"].as_array().map_or(&[][..], Vec::as_slice);
+    // Dates such as 2026-12-31 have the order of their text.
+    days.iter()
+        .filter(|day| day["date"].as_str().unwrap_or("") >= &start[..10])
+        .collect()
 }
 
 /// One value for each result that a run can have. For a run with candidates, each value has the
@@ -293,7 +303,7 @@ pub fn candidate_name(view: &Value) -> &str {
 pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> String) {
     let report = |view: &Value| {
         let slug = view["receipt_slug"].as_str().filter(|s| !s.is_empty())?;
-        Some(format!("https://verdict.build/r/{slug}"))
+        Some(run_url(slug))
     };
     let views = result_views(job);
     if let [view] = views.as_slice() {
@@ -323,7 +333,7 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
     };
     out["candidates"] = views.iter().map(row).collect();
     if views.iter().any(|view| report(view).is_some()) {
-        out["comparison_url"] = json!(comparison_url(job["id"].as_str().unwrap_or("")));
+        out["comparison_url"] = json!(run_url(job["id"].as_str().unwrap_or("")));
         out["report_access"] = json!("private");
     }
 }
@@ -363,7 +373,7 @@ pub fn several_results(
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
     });
     if let Some(id) = job["id"].as_str() {
-        out["comparison_url"] = json!(comparison_url(id));
+        out["comparison_url"] = json!(run_url(id));
     }
     let mut results = Vec::with_capacity(rows.len());
     for (view, row) in rows {
@@ -1154,7 +1164,7 @@ BenchA 11 ns/op
             (&json!("run_1"), &json!(2.5))
         );
         assert_eq!(out["bench_cmd"], "b");
-        assert_eq!(out["comparison_url"], "https://verdict.build/compare/run_1");
+        assert_eq!(out["comparison_url"], "https://verdict.build/r/run_1");
         let list = out["results"].as_array().unwrap();
         let order: Vec<_> = list
             .iter()

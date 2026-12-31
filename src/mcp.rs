@@ -289,7 +289,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         "checks": r["checks"]
             .as_array()
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
-        "report_url": r["slug"].as_str().map(|s| format!("https://verdict.build/r/{s}")),
+        "report_url": r["slug"].as_str().map(crate::run_url),
         "report_access": "private",
         "sha256_seal": r["sha256_seal"],
     });
@@ -509,6 +509,17 @@ fn sanitize_additional_usage(usage: &Value) -> Value {
         "headroom_usd": usd("headroom_microusd"),
         "note": "Read-only. Only the human can change additional usage: https://verdict.build/dashboard/billing",
     })
+}
+
+/// The use of the credits. The days of the last year are long, so an agent asks for them.
+fn sanitize_usage(mut usage: Value, all_days: bool) -> Value {
+    if !all_days {
+        usage["days"] = crate::period_days(&usage).into_iter().cloned().collect();
+    }
+    let additional = sanitize_additional_usage(&usage["additional_usage"]);
+    let mut out = amounts_in_usd(usage);
+    out["additional_usage"] = additional;
+    out
 }
 
 fn sanitize_balance(bal: &Value) -> Value {
@@ -1196,6 +1207,18 @@ fn tool_definitions() -> Vec<Tool> {
             no_args(),
         ),
         tool_def(
+            "verdict_usage",
+            "Show Credit Usage",
+            "Show the credits that are left, when they renew, and the core-minutes and runs of each day (UTC) and repository in this credit period.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "all_days": {"type": "boolean", "default": false, "description": "Give the days of the last year, not only of this credit period."}
+                }
+            }),
+        ),
+        tool_def(
             "verdict_image",
             "List Installed Tools",
             "List the operating system and the tools with their versions on the benchmark machines. Read this before you write a `build` command.",
@@ -1818,6 +1841,15 @@ fn dispatch_tool(
                 .get_json("/v1/billing/balance")
                 .map_err(ToolDispatchErr::ToolError)?;
             Ok(sanitize_balance(&raw))
+        }
+        "verdict_usage" => {
+            let all_days = args
+                .get("all_days")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            api.get_json("/v1/usage")
+                .map(|usage| sanitize_usage(usage, all_days))
+                .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_image" => {
             let version = args.get("version").and_then(Value::as_str);
