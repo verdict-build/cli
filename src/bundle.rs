@@ -1158,12 +1158,12 @@ mod tests {
             |set: &std::collections::BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>();
 
         let (_, _, _, included, excluded) =
-            super::snapshot_git_ref(&root, "HEAD", "t1", &patterns, &[]).unwrap();
+            super::snapshot_git_ref(&root, "HEAD", &unique_run_nonce(), &patterns, &[]).unwrap();
         assert_eq!(names(&excluded), ["node_modules/pkg/index.js"]);
         assert_eq!(included, 4);
 
         let (_, _, _, included, excluded) =
-            super::snapshot_worktree(&root, "t2", &patterns, &[]).unwrap();
+            super::snapshot_worktree(&root, &unique_run_nonce(), &patterns, &[]).unwrap();
         assert_eq!(
             names(&excluded),
             [".env.local", "local.key", "node_modules/pkg/index.js"]
@@ -1174,7 +1174,7 @@ mod tests {
         let mut allow = patterns.clone();
         allow.push("!local.key".into());
         let (_, _, _, included, excluded) =
-            super::snapshot_worktree(&root, "t3", &allow, &[]).unwrap();
+            super::snapshot_worktree(&root, &unique_run_nonce(), &allow, &[]).unwrap();
         assert_eq!(
             names(&excluded),
             [".env.local", "node_modules/pkg/index.js"]
