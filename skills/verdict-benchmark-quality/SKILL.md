@@ -21,18 +21,18 @@ A run has two commands, `build` and `bench`.
 1. **`build` prepares the code.** It runs once for each version. Its time is not part of the result, but it costs the same per minute as the rounds. Compile, install packages and create input files here. If there is nothing to prepare, leave it empty. It must also work without a cache.
 2. **`bench` runs the benchmark.** It runs once for each version in every round. Verdict times the whole command, from the start of the process to its end. The version that goes first changes from round to round.
 
-The default of 10 rounds is a good number. A 99% range needs at least 8. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
+The default of 10 rounds is a good number. Each number of rounds gives an answer, and from 8 rounds its range has 99% confidence. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
 
 You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time. This extra run also costs the same per minute. A program that marks its measured parts gets a profile without its setup, and one for each case: see "Find the cause" in the skill `verdict-benchmark`.
 
 ## Read the run data
 
-- `verdict results <run_id> --json` lists what Verdict found in the run data in `checks`. Each entry has a `level` (`problem`: the result can be wrong; `advice`: the measured times stay valid), a `criterion` (a row of the criteria table), a `detail` and a `fix`. An empty list does not prove that the benchmark is good: Verdict cannot check every criterion. Find the cause in the benchmark code before you change it.
+- `verdict results <run_id> --json` lists what Verdict found in the run data in `checks`. Each entry is advice and does not change the result. It has a `criterion` (a row of the criteria table), a `detail` and a `fix`. An empty list does not prove that the benchmark is good: Verdict cannot check every criterion. Find the cause in the benchmark code before you change it.
 - Limits, hardware and tool versions can change, so look them up. `verdict plans --json` has the limits and `verdict results <run_id> --json` has the hardware. `verdict image --json` has the installed tools and their versions.
 
 ## Criteria
 
-A good benchmark meets the first 7 criteria. If it misses one of them, the result can be wrong, and we call the benchmark weak. The last 3 make it easier to use.
+A good benchmark meets the first 7 criteria. If it misses one of them, we call the benchmark weak: its times can say little about the real program. The last 3 make it easier to use.
 
 | # | Criterion | How to check it | How to fix it |
 |---|---|---|---|
@@ -100,7 +100,7 @@ verdict config set rounds 10
 
 ## Add Verdict to CI
 
-1. Run `verdict init-ci`. It writes `.github/workflows/verdict.yml`, which compares each pull request with its base in 10 rounds and fails when the pull request is slower with 99% confidence. It sets no spending limit. Tell the user that `--max-usd <USD>` limits the cost of each run, and add it if they want one.
+1. Run `verdict init-ci`. It writes `.github/workflows/verdict.yml`, which compares each pull request with its base in 10 rounds and fails when the pull request is clearly slower. It sets no spending limit. Tell the user that `--max-usd <USD>` limits the cost of each run, and add it if they want one.
 2. Ask the user to create a token with `verdict tokens create --name ci` and to save it as the `VERDICT_TOKEN` secret of the repository. Never put a token in a file, a command or the chat.
 
 ## Report

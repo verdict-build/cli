@@ -6,7 +6,7 @@ license: MIT
 
 # Benchmark with Verdict
 
-Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). It can also measure one version on its own. A performance claim needs a remote run of at least 8 rounds. Local timings prove nothing.
+Verdict times one command on a baseline and on a candidate, in alternating rounds, on dedicated physical cores (Linux `x86_64`). It can also measure one version on its own. A performance claim needs a remote run. Local timings prove nothing.
 
 When the MCP tools are connected, prefer them to the shell. The names map: `verdict results` is `verdict_results`, `--max-usd` is `max_usd`. `verdict help <command>` lists the flags.
 
@@ -67,7 +67,7 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
   reads = ["read/*"]
   ```
 
-  `*` in a case name is any text. With MCP, use `totals`. A total is the sum of the times of its cases in each round, with its own 99% range. Do not add the medians of the cases yourself: this gives no range. A run that is complete cannot get a new total. `--local` does not calculate totals.
+  `*` in a case name is any text. With MCP, use `totals`. A total is the sum of the times of its cases in each round, with its own range. Do not add the medians of the cases yourself: this gives no range. A run that is complete cannot get a new total. `--local` does not calculate totals.
 
 ### Suites with long rounds
 
@@ -77,7 +77,7 @@ A round can take many minutes, for example when a suite compares several product
 - After the first round, `verdict status <run_id> --json` has `progress.estimate` with `seconds_left` and `total_cost_usd`.
 - Do not repeat a case inside a round only to make it longer. More rounds give a better range than a longer round.
 - Split a suite when its parts answer different questions, or when a short part must not wait for a long one. Compare versions only inside one run, so put all versions in each part.
-- Read the result of each case. The slowest cases decide the total time. If `next_step.reason` gives the numbers of faster and slower cases, report these first.
+- Read the result of each case. The slowest cases decide the total time. If `next_step.reason` gives the numbers of faster and slower cases, report them next to the total time.
 - `verdict results <run_id> --csv > results.csv` writes all cases and metrics, with columns for each candidate.
 - `verdict wait <run_id> --timeout 90m` ends with exit code 5 when the run is still active. Use it when your shell stops long commands, then start it again.
 
@@ -118,30 +118,28 @@ With MCP, use `label` and `group` of `verdict_bench`, then `verdict_compare`, `v
 
 Read the JSON in this order. With several candidates, the fields of the run (`run_id`, `status`, `cost_usd`, `comparison_url`) are at the top, and each entry in `results` has the fields below for one candidate, the fastest first. `position` is the place of the candidate in the command.
 
-`next_step` is the short answer: `action` is `fix_benchmark`, `run_more_rounds` or `report_result`, and `reason` says why. When `next_step.ask_user` is present, put that question to the user in your reply. Do not leave it out, even when the verdict is clear.
+`next_step` is the short answer: `action` is `report_result`, and `reason` says what to report. When `next_step.ask_user` is present, put that question to the user in your reply. Do not leave it out, even when the verdict is clear.
 
 1. `status` must be `succeeded` or `partial`. If not, go to "Handle a failure". `partial` means that one or more candidates failed and the others have a result: `status` and `status_reason` of each candidate say which. A failed candidate shows as `failed` in `verdict status` at once, while the others continue.
-2. Read every entry of `checks`. Each one has a `level`, a `detail` and a `fix`. Always tell the user about them. If `about` is `benchmark`, ask if you should fix the benchmark. If `about` is `result`, the benchmark is good and the entry tells you something about the result: report it, and do not ask.
-   - `problem`: the result can be wrong. Do not trust the verdict. Fix the benchmark, then run it again.
-   - `advice`: the measured times stay valid, so you can use the verdict. The benchmark can still be better.
-   - No `level`: treat it as a `problem`, except `profile_missing`, which is advice.
-3. `comparison.verdict` gives the action:
+2. Report the result. Each number of rounds gives an answer, and `comparison.range.confidence_pct` is its real confidence. With one round, `comparison.range` is `null`: report the change without a range.
+3. Then read `checks`. Each entry is advice, with a `detail` and a `fix`. Advice never changes the result, so do not hold the result back and do not call it wrong. Tell the user about each entry after the result, in a few words. If `about` is `benchmark`, ask if you should improve the benchmark. If `about` is `result`, the entry tells you something about the result: report it, and do not ask.
+4. `comparison.verdict` gives the action:
 
-| Verdict | 99% range | Action |
+| Verdict | Range | Action |
 | --- | --- | --- |
 | `Faster` | All below 0% | Keep the change |
 | `Slower` | All above 0% | Revert it, or find the cause with a profile |
 | `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
-| `Inconclusive` | Contains 0%, wider, or no range | Use more rounds (10, then 20), or do more work in each round |
+| `Inconclusive` | Contains 0%, wider | Report that there is no clear difference. To see a smaller change, use more rounds or do more work in each round |
 
-A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.confidence_99` and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite". If the benchmark is weak, say so before you give a number.
+A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.range` with its confidence, and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite".
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
-  - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own 99% range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
+  - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
   - Verdict also reads the allocations that Go (`-benchmem`), JMH (`-prof gc`), BenchmarkDotNet (`MemoryDiagnoser`) and Divan (`AllocProfiler`) print for each case. They are the metrics `allocated` and `allocations`.
-  - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, use the result of each case and not the total.
+  - If a version cannot run a case, let it print a reason in place of the time: `{"verdict_case": "parse/streaming", "skipped": "the baseline has no streaming API"}`. If only one version skips a case, the total includes a case that only one version ran. Say this next to the total.
   - `totals` has the totals that the run defined, each with its change, range and `verdict`. If an entry has a `note`, read it first: it says which case is missing. A total of a few cases does not change the verdict of the run.
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.

@@ -53,7 +53,7 @@ fn total(column: &Value) -> String {
 
 fn range_text(column: &Value) -> String {
     match range(&column["result"]) {
-        Some((low, high)) => format!("{low:+.1}% to {high:+.1}%"),
+        Some((low, high, sure)) => format!("{low:+.1}% to {high:+.1}% ({sure}%)"),
         None => "-".into(),
     }
 }
@@ -155,7 +155,7 @@ fn wide(view: &Value, columns: &[&Value], names: &[String]) -> Vec<Vec<String>> 
     };
     let mut rows = vec![
         row("Total", &total),
-        row("99% range", &range_text),
+        row("Range (confidence)", &range_text),
         row("Time", &times),
         row("Baseline", &text("base_ref")),
         row("Candidate", &text("head_ref")),
@@ -204,7 +204,7 @@ fn wide(view: &Value, columns: &[&Value], names: &[String]) -> Vec<Vec<String>> 
 /// cases come in several tables when the numbers do not fit side by side.
 fn tall(view: &Value, columns: &[&Value], names: &[String], max: usize) -> String {
     let mut rows = vec![
-        ["", "TOTAL", "99% RANGE", "TIME"]
+        ["", "TOTAL", "RANGE (CONFIDENCE)", "TIME"]
             .map(String::from)
             .to_vec(),
     ];
@@ -402,7 +402,7 @@ mod tests {
                     "head_ref": format!("feat/{i}"), "position": i, "status": "succeeded", "comparable": i != 2,
                     "reason": if i == 2 { json!("The baselines are different commits.") } else { Value::Null },
                     "result": {"verdict_label": "Faster", "completed_rounds": 10,
-                    "delta_pct": -(i as f64), "ci99_low_pct": -(i as f64) - 0.5, "ci99_high_pct": -(i as f64) + 0.5,
+                    "delta_pct": -(i as f64), "ci99_low_pct": -(i as f64) - 0.5, "ci99_high_pct": -(i as f64) + 0.5, "confidence_pct": 99,
                     "base_median_ms": 2650.0, "head_median_ms": 2310.0}})
             })
             .collect();
@@ -416,7 +416,7 @@ mod tests {
             })
             .collect();
         json!({"candidates": candidates, "cases": [{"name": "BenchmarkGet/large", "candidates": values}], "fastest": "run_2",
-            "notes": [{"id": "few_rounds", "title": "Fewer than 8 rounds", "detail": "Text.", "run_ids": ["run_1"]}]})
+            "notes": [{"id": "bench_cmd", "title": "The commands are different", "detail": "Text.", "run_ids": ["run_1"]}]})
     }
 
     #[test]
@@ -441,7 +441,7 @@ mod tests {
             ["BenchmarkGet/large", "-", "2.0%", "slower"]
         );
         assert!(
-            text.contains("- Fewer than 8 rounds. Text.\n  Columns: run_1\n"),
+            text.contains("- The commands are different. Text.\n  Columns: run_1\n"),
             "{text}"
         );
         assert!(
@@ -478,9 +478,9 @@ mod tests {
     #[test]
     fn cells_say_what_they_do_not_know() {
         let case = |v: Value| (change(&v, false), change(&v, true));
-        let range = |label: &str, low: f64, high: f64| json!({"verdict_label": label, "delta_pct": 0.4, "ci99_low_pct": low, "ci99_high_pct": high, "rounds": 10});
+        let range = |label: &str, low: f64, high: f64| json!({"verdict_label": label, "delta_pct": 0.4, "ci99_low_pct": low, "ci99_high_pct": high, "confidence_pct": 99, "rounds": 10});
         assert_eq!(
-            case(range("Inconclusive", -0.5, 1.0)),
+            case(range("No difference", -0.5, 1.0)),
             ("no difference".into(), "=".into())
         );
         assert_eq!(
@@ -503,15 +503,16 @@ mod tests {
             case(json!({"base_ns": 2.0, "head_skipped": "no"})).0,
             "skipped"
         );
-        let few = json!({"base_ns": 1.0, "head_ns": 1.0, "delta_pct": 0.0, "ci99_low_pct": 0.0, "ci99_high_pct": 0.0,
-            "verdict_label": "Inconclusive", "rounds": 3});
-        assert_eq!(case(few).0, "no clear difference");
         let mut column = view(1)["candidates"][0].clone();
-        column["result"]["completed_rounds"] = json!(3);
+        let cells = |c: &Value| (total(c), range_text(c));
+        column["result"]["confidence_pct"] = json!(75);
         assert_eq!(
-            (total(&column), range_text(&column)),
-            ("no clear difference".into(), "-".into())
+            cells(&column),
+            ("1.0% faster".into(), "-1.5% to -0.5% (75%)".into())
         );
+        // One round has a change and no range.
+        column["result"]["confidence_pct"] = json!(0);
+        assert_eq!(cells(&column), ("1.0% faster".into(), "-".into()));
     }
 
     #[test]
