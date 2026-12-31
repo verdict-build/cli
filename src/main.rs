@@ -107,7 +107,7 @@ enum Cmd {
             conflicts_with = "base"
         )]
         named: Vec<String>,
-        /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
+        /// Command that prepares your code. It runs once for each version, before the rounds. Its time is not part of the result, but you pay for it as for the rounds. Default: `build` in `verdict.toml`.
         #[arg(help_heading = "Build and benchmark", long)]
         build: Option<String>,
         /// Read the build command from this file.
@@ -150,13 +150,13 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. More rounds can show a smaller change, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
-        /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
+        /// How many physical cores each run gets. Use the smallest number that your program uses, because you pay for each core during the whole run. Default: `cores` in `verdict.toml`, or 1.
         #[arg(help_heading = "Measurement", long)]
         cores: Option<u32>,
-        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
+        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function. `symbols` runs the benchmark one more time for each version, and you pay for this time as for the rounds.
         #[arg(help_heading = "Measurement", long)]
         profile: Option<String>,
         /// Build everything again, without the build cache.
@@ -177,7 +177,7 @@ enum Cmd {
         /// Show the output of your build and benchmark while they run.
         #[arg(help_heading = "How to run", long, short)]
         follow: bool,
-        /// Name of the repository in your list of runs. Default: the name of the folder.
+        /// Name of the repository in your list of runs. The name also selects the build cache, so use the same name for the same project. Default: the name of the folder.
         #[arg(help_heading = "Result", long)]
         repo: Option<String>,
         /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
