@@ -24,6 +24,7 @@ use verdict_cli::local_run::{
 };
 use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
+use verdict_cli::retry::{self, Retry};
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{
     PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
@@ -1089,7 +1090,9 @@ fn friendly_stop_reason(raw: &str) -> String {
         "spend_cap_reached" => "Spending limit (`--max-usd`) reached".into(),
         "out_of_credits" => "Out of credits (see `verdict balance`)".into(),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
-        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
+        "upload_failed" => {
+            "The files did not arrive, so the run did not start (not charged)".into()
+        }
         "free_timeout" => "Time limit of your plan reached (see `verdict plans`)".into(),
         "worker_lost" => {
             "Interrupted by an infrastructure issue (not charged, run it again)".into()
@@ -1152,6 +1155,8 @@ fn run(cli: Cli) -> Result<(), String> {
         std::env::set_current_dir(dir)
             .map_err(|e| format!("Could not open the directory `{}`: {e}", dir.display()))?;
     }
+    let is_mcp = matches!(cli.cmd, Cmd::Mcp { .. }) || verdict_cli::api::started_by_mcp();
+    retry::show_waits(!cli.quiet && !is_mcp);
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let repo_root = resolve_repo_root(&cwd);
     match &cli.cmd {
@@ -1655,7 +1660,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 .clone()
                 .or_else(|| Credentials::load().ok().flatten().map(|c| c.api_url))
                 .unwrap_or_else(|| DEFAULT_API_URL.into());
-            let anon = ApiClient::new(&api_base, None);
+            // The check shows the state now, so it does not wait for a better one.
+            let anon = ApiClient::new(&api_base, None).with_retry(Retry::never());
             let (api_ok, api_detail) = match anon.get_json::<Value>("/health") {
                 Ok(v) if v["ok"].as_bool() == Some(true) => (true, format!("ok ({api_base})")),
                 Ok(_) => {
@@ -1669,7 +1675,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             let (auth_ok, auth_detail) = match resolve_client(&cli) {
-                Ok((api, _)) => match api.get_json::<Value>("/v1/me") {
+                Ok((api, _)) => match api.with_retry(Retry::never()).get_json::<Value>("/v1/me") {
                     Ok(me) => {
                         let login = me["user"]["login"].as_str().unwrap_or("unknown");
                         let plan = title_plan(me["balance"]["plan"].as_str().unwrap_or("free"));
@@ -2949,8 +2955,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 };
                 if interrupted() {
-                    return Err("Benchmark cancelled (Ctrl-C).".into());
+                    return Err(retry::STOPPED.into());
                 }
+                // The signals also end a wait for the network. The cancel request itself goes on.
+                let cancel_api = api.clone();
+                let stop_after = if require_double_ctrlc { 2 } else { 1 };
+                let api_retry = Retry::default().stopped_by(sig_count.clone(), stop_after);
+                let api = api.with_retry(api_retry.clone());
                 if tty {
                     errp!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
                     let _ = io::stderr().flush();
@@ -3003,16 +3014,15 @@ fn run(cli: Cli) -> Result<(), String> {
                     .as_str()
                     .ok_or("Verdict returned no run ID. Try again.")?
                     .to_string();
-                let cancel = || {
-                    let _ =
-                        api.post_json::<_, Value>(&format!("/v1/jobs/{job_id}/cancel"), &json!({}));
-                };
+                let cancel_path = format!("/v1/jobs/{job_id}/cancel");
                 if tty {
                     errp!("\r\x1b[2K▸ Uploading   code for {job_id}...");
                     let _ = io::stderr().flush();
                 }
                 let uploaded = if let Some(ref u) = upload_url {
-                    ApiClient::new(u, None).put_bytes(&format!("/upload/{job_id}"), &bundle_bytes)
+                    ApiClient::new(u, None)
+                        .with_retry(api_retry)
+                        .put_bytes(&format!("/upload/{job_id}"), &bundle_bytes)
                 } else {
                     let progress = |done: usize, total: usize| {
                         if tty {
@@ -3029,11 +3039,35 @@ fn run(cli: Cli) -> Result<(), String> {
                 };
                 clear_line();
                 if let Err(e) = uploaded {
-                    // A run without its code must not stay in the queue.
-                    cancel();
-                    return Err(format!(
-                        "The code upload failed, so run {job_id} is cancelled. {e}"
-                    ));
+                    // A run without its code must not stay in the queue. One try is enough: the
+                    // service ends a run that does not get its files.
+                    let stopped = e == retry::STOPPED;
+                    let reason = if stopped {
+                        "user_cancelled"
+                    } else {
+                        "upload_failed"
+                    };
+                    let ended = cancel_api
+                        .clone()
+                        .with_retry(Retry::never())
+                        .post_json::<_, Value>(&cancel_path, &json!({ "reason": reason }));
+                    if stopped {
+                        return Err(e);
+                    }
+                    match ended.as_ref().map(|run| run["status"].as_str()) {
+                        // All files arrived, and only the answer was lost. The run continues.
+                        Ok(Some("queued" | "running")) => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "The files of run {job_id} did not arrive, so it did not start and costs nothing. {e}"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "The upload for run {job_id} failed. If the files did not arrive, the run ends by itself and costs nothing. Check it with `verdict status {job_id}`. {e}"
+                            ));
+                        }
+                    }
                 }
                 if interactive {
                     errln!("✓ Accepted    {job_id}");
@@ -3121,8 +3155,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     dirty: false,
                 }));
                 let stop_poller = Arc::new(AtomicBool::new(false));
+                let held_line = retry::HeldLine::default();
                 let poller_handle = {
-                    let api_bg = api.clone();
+                    let api_bg = api.clone().with_retry(
+                        Retry::default()
+                            .stopped_by(sig_count.clone(), stop_after)
+                            .hold_line(held_line.clone()),
+                    );
                     let job_id = job_id.clone();
                     let follow_bg = Arc::clone(&follow_active);
                     let state_bg = Arc::clone(&poll_state);
@@ -3132,8 +3171,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut last_event_id = 0i64;
                         let mut stream_supported = true;
                         while !stop_bg.load(Ordering::Relaxed) {
-                            let cur = match api_bg
-                                .get_json_with_retry::<Value>(&format!("/v1/jobs/{job_id}"), 15)
+                            let cur = match api_bg.poll_json::<Value>(&format!("/v1/jobs/{job_id}"))
                             {
                                 Ok(cur) => cur,
                                 Err(e) => {
@@ -3270,7 +3308,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         if interactive {
                             errln!("▸ Cancelling  stopping the run...");
                         }
-                        cancel();
+                        cancel_api
+                            .post_json::<_, Value>(&cancel_path, &json!({}))
+                            .map_err(|e| {
+                                format!("{e} Run {job_id} can still continue and use credits. Cancel it with `verdict cancel {job_id}`.")
+                            })?;
                         if interactive {
                             errln!("✗ Cancelled   {job_id}");
                         }
@@ -3288,6 +3330,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         fatal_err = s.fatal_err.take();
                         drained_chunks = std::mem::take(&mut s.log_chunks);
                         latest = s.job.clone();
+                    }
+                    if let Some(line) = held_line.lock().ok().and_then(|mut line| line.take()) {
+                        log_view.print_notice(&line);
                     }
                     if let Some(err) = fatal_err {
                         stop_poller.store(true, Ordering::Relaxed);
@@ -3781,7 +3826,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         continue;
                     }
                     let job: Value = api
-                        .get_json_with_retry(&format!("/v1/jobs/{rid}"), 10)
+                        .poll_json(&format!("/v1/jobs/{rid}"))
                         .map_err(|e| verdict_cli::run_error(rid, e))?;
                     let st = job["status"].as_str().unwrap_or("unknown").to_string();
                     let phase_msg = job["progress"]["message"].as_str().unwrap_or("");
@@ -3961,8 +4006,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         dirty: true,
                     }));
                     let stop_bg = Arc::new(AtomicBool::new(false));
+                    let held_line = retry::HeldLine::default();
                     let poller = {
-                        let api_bg = api.clone();
+                        let api_bg = api
+                            .clone()
+                            .with_retry(Retry::default().hold_line(held_line.clone()));
                         let rid = run_id.clone();
                         let shared_bg = Arc::clone(&shared);
                         let stop_flag = Arc::clone(&stop_bg);
@@ -4025,9 +4073,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             while !stop_flag.load(Ordering::Relaxed) {
                                 let mut new_chunks =
                                     drain_logs(&mut log_offset, &mut after, &mut stream_supported);
-                                match api_bg
-                                    .get_json_with_retry::<Value>(&format!("/v1/jobs/{rid}"), 10)
-                                {
+                                match api_bg.poll_json::<Value>(&format!("/v1/jobs/{rid}")) {
                                     Ok(cur) => {
                                         let st = cur["status"].as_str().unwrap_or("").to_string();
                                         let is_done = matches!(
@@ -4107,6 +4153,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             fatal_err = s.fatal_err.take();
                             drained = std::mem::take(&mut s.chunks);
                             cur_job = s.job.clone();
+                        }
+                        if let Some(line) = held_line.lock().ok().and_then(|mut line| line.take()) {
+                            log_view.print_notice(&line);
                         }
                         if let Some(err) = fatal_err {
                             stop_bg.store(true, Ordering::Relaxed);
@@ -4263,7 +4312,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut raw_bytes = Vec::new();
                         resp.into_reader()
                             .read_to_end(&mut raw_bytes)
-                            .map_err(|e| format!("Could not read the full log: {e}"))?;
+                            .map_err(|e| retry::broken_download(&e))?;
                         check_size(raw_bytes.len() as u64)?;
                         let clean_full =
                             strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
@@ -4304,7 +4353,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         loop {
                             let n = reader
                                 .read(&mut buf)
-                                .map_err(|e| format!("Could not read the full log: {e}"))?;
+                                .map_err(|e| retry::broken_download(&e))?;
                             if n == 0 {
                                 break;
                             }
@@ -4455,7 +4504,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if !follow {
                     break;
                 }
-                let job: Value = api.get_json_with_retry(&format!("/v1/jobs/{run_id}"), 5)?;
+                let job: Value = api.poll_json(&format!("/v1/jobs/{run_id}"))?;
                 let st = job["status"].as_str().unwrap_or("");
                 if matches!(st, "succeeded" | "failed" | "cancelled") {
                     // Drain any final bytes/events written right as the job finished.
@@ -6311,7 +6360,7 @@ fn run_outcome(
 fn fetch_results(api: &ApiClient, job: &Value, id: &str) -> Result<Vec<RunResult>, String> {
     let with_report = |view: Value| {
         let receipt = match verdict_cli::report_id(&view) {
-            Some(id) => Some(api.get_json_with_retry(&format!("/v1/receipts/{id}"), 5)?),
+            Some(id) => Some(api.poll_json(&format!("/v1/receipts/{id}"))?),
             None => None,
         };
         Ok((view, receipt))
@@ -6527,7 +6576,12 @@ fn run_failure(run: &Value) -> String {
     let friendly = friendly_stop_reason(raw_reason);
     if matches!(
         raw_reason,
-        "spend_cap_reached" | "out_of_credits" | "user_cancelled" | "cancelled" | "free_timeout"
+        "spend_cap_reached"
+            | "out_of_credits"
+            | "user_cancelled"
+            | "cancelled"
+            | "upload_failed"
+            | "free_timeout"
     ) {
         return format!("Run stopped early: {friendly}");
     }
@@ -6641,7 +6695,9 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 /// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
 /// - `2` (`usage`): a flag has a value that is not valid
 /// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
-/// - `4` (`stopped_early` / `infra_error` / `connection_lost`): run stopped early or infra/monitoring issue
+/// - `4` (`stopped_early` / `infra_error` / `connection_lost` / `network`): the code of the customer
+///   did not fail, but there is no result: the run stopped early, or Verdict could not be reached.
+///   `connection_lost` means that a run is active and continues
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
 /// - `1` (`run_failed` / `auth_error` / `error`): build/bench failure, auth, or config error
 /// - `1` (`waitlisted`): the sign-in ended on the waitlist
@@ -6666,6 +6722,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "auth_error")
     } else if e.starts_with("Run failed:") || e.starts_with("One or more candidates failed") {
         (1, "run_failed")
+    } else if retry::is_network_error(e) {
+        (4, "network")
     } else {
         (1, "error")
     }

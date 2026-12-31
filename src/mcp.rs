@@ -393,7 +393,9 @@ fn friendly_mcp_stop_reason(raw: &str) -> String {
             "Out of credits, and additional usage is off or at its limit. {ADDITIONAL_USAGE_AGENT_NOTE}"
         ),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
-        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
+        "upload_failed" => {
+            "The files did not arrive, so the run did not start (not charged)".into()
+        }
         "free_timeout" => {
             "Time limit of the plan reached. `verdict_plans` shows the limits.".into()
         }
@@ -642,8 +644,14 @@ fn tool_ok(payload: Value) -> CallToolResult {
     result
 }
 
+/// A failed result. A network error also has the code that `--json` gives in the CLI, so that a
+/// client can see that a later call can pass.
 fn tool_err(message: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(message.into())])
+    let message = message.into();
+    let code = crate::retry::is_network_error(&message).then(|| json!({ "error_code": "network" }));
+    let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+    result.structured_content = code;
+    result
 }
 
 type ActiveChildren = Arc<Mutex<HashMap<String, u32>>>;
@@ -1294,7 +1302,7 @@ fn filtered_log_page(
         .and_then(|n| n.parse::<u64>().ok());
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
-        .map_err(|e| format!("Could not read the full log: {e}"))?;
+        .map_err(|e| crate::retry::broken_download(&e))?;
     let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
     page["log_limit_reached"] = json!(limit_reached);

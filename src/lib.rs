@@ -10,6 +10,7 @@ pub mod local_run;
 pub mod mcp;
 pub mod mcp_install;
 pub mod output;
+pub mod retry;
 pub mod skills;
 pub mod suite;
 pub mod update;
