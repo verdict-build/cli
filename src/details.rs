@@ -257,8 +257,21 @@ pub fn regressions(
             }
         }
         if !known {
+            let names: std::collections::BTreeSet<&str> = cases
+                .iter()
+                .filter_map(|case| case["metrics"].as_array())
+                .flatten()
+                .filter_map(|metric| metric["name"].as_str())
+                .collect();
+            let exist = match names.is_empty() {
+                true => "The report has no metrics.".to_string(),
+                false => {
+                    let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+                    format!("The metrics of the report are: {}.", names.join(", "))
+                }
+            };
             return Err(format!(
-                "`--fail-on-metric {wanted}`: no case of `{label}` has this metric. Print it in the `metrics` of a `verdict_case` line."
+                "`--fail-on-metric {wanted}`: no case of `{label}` has this metric. {exist} Print it in the `metrics` of a `verdict_case` line."
             ));
         }
     }
@@ -304,7 +317,7 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         let count = |word: &str| metrics.iter().filter(|m| m["verdict"] == word).count();
         summary["metrics"] = json!({"better": count("Better"), "worse": count("Worse")});
     }
-    if shown < total {
+    if shown < rows.len() {
         let order = match one_version {
             true => "",
             false => {
@@ -338,6 +351,16 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     }
     out["cases_summary"] = summary;
     out["cases"] = Value::Array(rows);
+}
+
+/// Adds the sentence about the cases, metrics and lines that the report does not keep.
+pub fn add_cases_note(out: &mut Value, receipt: &Value) {
+    if receipt["cases_note"].is_string() {
+        if !out["cases_summary"].is_object() {
+            out["cases_summary"] = json!({"total": 0, "shown": 0});
+        }
+        out["cases_summary"]["note"] = receipt["cases_note"].clone();
+    }
 }
 
 /// How many samples the profile of each version has. Empty when the server does not know it.

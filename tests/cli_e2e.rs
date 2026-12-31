@@ -333,7 +333,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "status": "queued",
                 "charged_microusd": 0,
                 "label": req_json["label"],
-                "group": req_json["group"]
+                "group": req_json["group"],
+                // The token of this mock can spend $1 for each run.
+                "max_microusd": req_json["max_microusd"].as_i64().map(|cap| cap.min(1_000_000))
             }),
         ),
         ("PUT", "/v1/jobs/job_mock_01/bundle") => {
@@ -404,7 +406,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/plans") => (
             200,
             json!({"plans": [
-                {"id": "free", "max_candidates": 1},
+                {"id": "free", "max_candidates": 1, "max_run_duration_sec": 300},
                 {"id": "pro", "max_candidates": 5},
                 {"id": "max", "max_candidates": 25}
             ]}),
@@ -493,6 +495,16 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 {"id": "run_active_2", "ref": "broken", "label": "broken", "status": "failed", "status_reason": "build failed"},
             ]}),
         ),
+        ("GET", "/v1/jobs/run_stopped") => (
+            200,
+            json!({"id": "run_stopped", "status": "failed", "status_reason": "spend_cap_reached", "charged_microusd": 1250, "created_at": 0,
+                "candidates": [{"id": "run_stopped", "ref": "opt", "label": "opt", "status": "failed", "status_reason": "spend_cap_reached", "has_report": true}]}),
+        ),
+        ("GET", "/v1/receipts/run_stopped") => {
+            let mut receipt = engine_receipt("run_stopped", "opt", -20.0);
+            receipt["cases_note"] = json!("The report has 5,000 of 7,000 cases.");
+            (200, receipt)
+        }
         ("GET", "/v1/jobs/run_cases") => (
             200,
             json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
@@ -1745,6 +1757,93 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     assert_eq!(get("baseline"), "simdjson");
     assert_eq!(get("candidates"), "yyjson, rapidjson");
     assert_eq!(get("max_usd"), "2");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_stopped_run_with_a_report_keeps_its_answer() {
+    let (api, _, _) = spawn_mock_api();
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, Path::new("/"), args);
+    let out = run(&["results", "run_stopped", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let from_cli: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
+    let call = json!({"name": "verdict_results", "arguments": {"run_id": "run_stopped"}});
+    let from_mcp = tool_json(&mcp_exchange(api, TOKEN_PRO, &[(1, "tools/call", call)])[&1]);
+    for json in [from_cli, from_mcp] {
+        assert_eq!(json["comparison"]["verdict"], "Faster", "{json}");
+        assert!(json["comparison"]["summary"].is_string(), "{json}");
+        assert_eq!(json["stopped_early"], true);
+        let reason = json["status_reason"].as_str().unwrap();
+        assert!(reason.starts_with("Spending limit"), "{reason}");
+        let note = "The report has 5,000 of 7,000 cases.";
+        assert_eq!(json["cases_summary"]["note"], note);
+    }
+    let text = stdout_of(&run(&["results", "run_stopped"]));
+    assert!(
+        text.contains("Cases: The report has 5,000 of 7,000 cases."),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_command_says_its_limits_before_the_start() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-limits-{}", std::process::id()));
+    let repo = tmp.join("limits");
+    init_bench_repo(&repo);
+    let (api, uploaded, posts) = spawn_mock_api();
+    let bench = |token: &str, args: &[&str]| {
+        run_verdict(
+            api,
+            token,
+            &repo,
+            &[&["bench", "main", "opt"], args].concat(),
+        )
+    };
+
+    let long = bench(TOKEN_FREE, &["--timeout", "301"]);
+    assert!(!long.status.success());
+    let error = stderr_of(&long);
+    assert!(
+        error.contains("The Free plan stops a run after 5 minutes. Use a `timeout` of 300 seconds or less, or no `timeout`."),
+        "{error}"
+    );
+    let share = bench(TOKEN_FREE, &["--local", "--share", "none"]);
+    assert!(stderr_of(&share).contains("`--share` does not work with `--local`"));
+    assert_eq!(uploaded.load(Ordering::SeqCst), 0);
+    assert!(sent_jobs(&posts).is_empty());
+
+    // Without a `timeout`, the limit of the plan is a note. The run starts.
+    let plain = bench(TOKEN_FREE, &["--detach"]);
+    assert!(plain.status.success(), "{}", stderr_of(&plain));
+    let note = "A run on the Free plan can take 5 minutes at most.";
+    assert_eq!(stderr_of(&plain).matches(note).count(), 1);
+    assert_eq!(sent_jobs(&posts)[0]["timeout_sec"], 0);
+    assert!(
+        bench(TOKEN_FREE, &["--detach", "--timeout", "300"])
+            .status
+            .success()
+    );
+
+    let args = [
+        "--detach",
+        "--no-logs",
+        "--max-usd",
+        "5",
+        "--timeout",
+        "900",
+    ];
+    let pro = bench(TOKEN_PRO, &args);
+    assert!(pro.status.success(), "{}", stderr_of(&pro));
+    let text = stderr_of(&pro);
+    assert!(
+        text.contains("The limit of your token is $1.00, so this run can cost $1.00 at most."),
+        "{text}"
+    );
+    assert!(
+        text.contains("Without a log, the report has the total time and no cases."),
+        "{text}"
+    );
+    assert!(!text.contains("can take"), "{text}");
     let _ = fs::remove_dir_all(&tmp);
 }
 

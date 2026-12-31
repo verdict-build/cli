@@ -295,6 +295,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         crate::details::add_cases(&mut out, rows, total, false);
     }
+    crate::details::add_cases_note(&mut out, r);
     crate::details::add_summary_and_totals(&mut out, r);
     crate::details::show_one_version(&mut out, r);
     crate::details::set_next_step(&mut out, r);
@@ -336,10 +337,6 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     }
     if view["status"].as_str() != Some("succeeded") {
         clean["stopped_early"] = json!(true);
-        if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
-            comp.insert("verdict".into(), Value::Null);
-            comp.remove("summary");
-        }
     }
     if all_cases {
         let rows = crate::details::receipt_cases(receipt).unwrap_or_default();
@@ -348,6 +345,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
             .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
         clean["cases"] = json!([]);
         crate::details::add_cases(&mut clean, rows, total, true);
+        crate::details::add_cases_note(&mut clean, receipt);
     }
     clean
 }

@@ -216,6 +216,8 @@ pub struct BundleArtifact {
     pub skipped_denied: usize,
     pub excluded_samples: Vec<String>,
     pub skipped_submodules: Vec<String>,
+    /// The files that are only a Git LFS pointer in the upload.
+    pub lfs_pointers: Vec<String>,
     pub base: PackedVersion,
     /// In the order of the command. Empty for a run of one version.
     pub candidates: Vec<PackedVersion>,
@@ -230,6 +232,27 @@ pub struct PackedVersion {
     /// The ID of all packed files. Two versions with the same files have the same ID.
     pub tree_sha: String,
     pub dirty: bool,
+}
+
+/// The files of `commit` that are a Git LFS pointer. The search reads all files, so it runs only
+/// when the repository uses Git LFS.
+fn lfs_pointers_of(repo: &Path, commit: &str) -> Vec<String> {
+    let grep = |args: &[&str]| {
+        let all = [&["grep", "--no-color", "-l", "-z", "-E"], args].concat();
+        // Git gives an error when no file has the text.
+        git_out(repo, &all, &[]).unwrap_or_default()
+    };
+    if grep(&["-e", "filter=lfs", commit, "--", "*.gitattributes"]).is_empty() {
+        return Vec::new();
+    }
+    let version = "^version https://git-lfs[.]github[.]com/spec/";
+    let id = "^oid sha256:[0-9a-f]{64}$";
+    let prefix = format!("{commit}:");
+    grep(&["--all-match", "-e", version, "-e", id, commit])
+        .split('\0')
+        .filter_map(|name| name.strip_prefix(&prefix))
+        .map(String::from)
+        .collect()
 }
 
 /// A version to pack, with the files that `--mount` copies into it.
@@ -602,6 +625,17 @@ pub fn check_mounts(mounts: &[MountSpec]) -> Result<(), String> {
     Ok(())
 }
 
+/// A mount gives the run the files as they are on this computer. With the filter of Git LFS, git
+/// would store a pointer in place of the file.
+const NO_LFS: [&str; 6] = [
+    "-c",
+    "filter.lfs.process=",
+    "-c",
+    "filter.lfs.clean=",
+    "-c",
+    "filter.lfs.required=false",
+];
+
 /// Stage external `--mount` files directly into `repo_root`'s object store and the isolated
 /// temporary `GIT_INDEX_FILE` without mutating either repository's working tree or index.
 fn stage_mounts_into_index(
@@ -635,7 +669,8 @@ fn stage_mounts_into_index(
                 git_with_input(repo_root, &["hash-object", "-w", "--stdin"], &[], target)?
             } else if abs.starts_with('"') || abs.contains('\n') {
                 // Git reads such a name in a list of names in another way.
-                git_out(repo_root, &["hash-object", "-w", "--", &abs], &[])?
+                let args = [&NO_LFS[..], &["hash-object", "-w", "--", &abs]].concat();
+                git_out(repo_root, &args, &[])?
             } else {
                 files.push((abs_path, dest_rel));
                 continue;
@@ -646,12 +681,8 @@ fn stage_mounts_into_index(
             .iter()
             .map(|(abs, _)| format!("{}\n", abs.to_string_lossy()))
             .collect();
-        let shas = git_with_input(
-            repo_root,
-            &["hash-object", "-w", "--stdin-paths"],
-            &[],
-            names,
-        )?;
+        let args = [&NO_LFS[..], &["hash-object", "-w", "--stdin-paths"]].concat();
+        let shas = git_with_input(repo_root, &args, &[], names)?;
         if shas.lines().count() != files.len() {
             return Err(format!(
                 "Could not read all files of the mount `{}`.",
@@ -1012,6 +1043,7 @@ pub fn create_clean_bundle(
     // The submodules whose files are not in the upload (not checked out, or the commit is not
     // there), so that the user knows.
     let mut skipped_submodules: BTreeSet<String> = BTreeSet::new();
+    let mut lfs_pointers: BTreeSet<String> = BTreeSet::new();
     // A version with many files has the most to upload, so its count describes the upload.
     let mut included_files = 0;
     let mut versions = Vec::with_capacity(candidates.len() + 1);
@@ -1059,6 +1091,7 @@ pub fn create_clean_bundle(
             let (meta, path) = line.split_once('\t')?;
             meta.starts_with("160000 ").then(|| path.to_string())
         }));
+        lfs_pointers.extend(lfs_pointers_of(repo_root, &orphan));
         let ref_in_bundle = format!("refs/verdict/snap-{name}");
         git_out(repo_root, &["update-ref", &ref_in_bundle, &orphan], &[])?;
         ref_guard.refs.push(ref_in_bundle.clone());
@@ -1099,6 +1132,7 @@ pub fn create_clean_bundle(
         skipped_denied: excluded_set.len(),
         excluded_samples: excluded_set.into_iter().collect(),
         skipped_submodules: skipped_submodules.into_iter().collect(),
+        lfs_pointers: lfs_pointers.into_iter().collect(),
         base: versions.remove(0),
         candidates,
     })
@@ -1179,6 +1213,64 @@ mod tests {
             [".env.local", "node_modules/pkg/index.js"]
         );
         assert_eq!(included, 6);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lfs_pointers_are_known_and_a_mount_gives_the_real_files() {
+        let root = std::env::temp_dir().join(format!("verdict-lfs-{}", unique_run_nonce()));
+        fs::create_dir_all(root.join("data")).unwrap();
+        git(&root, &["init", "-q"]);
+        // This filter does what the filter of Git LFS does: git stores a pointer.
+        let pointer = format!(
+            "version https://git-lfs.github.com/spec/v1\\noid sha256:{}\\nsize 9\\n",
+            "0".repeat(64)
+        );
+        let clean = format!("cat >/dev/null; printf '{pointer}'");
+        git(&root, &["config", "filter.lfs.process", ""]);
+        git(&root, &["config", "filter.lfs.required", "true"]);
+        git(&root, &["config", "filter.lfs.clean", &clean]);
+        fs::write(root.join(".gitattributes"), "*.bin filter=lfs -text\n").unwrap();
+        fs::write(root.join("data/a.bin"), "real data").unwrap();
+        fs::write(
+            root.join("README"),
+            "version https://git-lfs.github.com/spec/v1\n",
+        )
+        .unwrap();
+        // With an empty `process`, git does not use `clean`, so the pointer comes from here.
+        let stored = std::process::Command::new("sh")
+            .args(["-c", &clean])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        fs::write(root.join("data/b.txt"), &stored.stdout).unwrap();
+        git(&root, &["add", ".gitattributes", "README", "data/b.txt"]);
+        git(&root, &["commit", "-q", "-m", "one"]);
+
+        let target = super::DiffTarget::GitRef("HEAD".into());
+        let pack = |mounts: &[MountSpec]| {
+            let version = super::VersionSource {
+                target: &target,
+                mounts,
+            };
+            let out = root.join(".git/out.bundle");
+            super::create_clean_bundle(&root, version, &[], &[], &out).unwrap()
+        };
+        assert_eq!(pack(&[]).lfs_pointers, ["data/b.txt"]);
+
+        // After `git lfs pull` the folder has the real files.
+        fs::write(root.join("data/b.txt"), "real text").unwrap();
+        git(&root, &["config", "--unset", "filter.lfs.process"]);
+        let mount = parse_mount_spec(&root, "data:data").unwrap();
+        let art = pack(&[mount]);
+        assert_eq!(art.lfs_pointers, Vec::<String>::new());
+        for (name, text) in [("a.bin", "real data"), ("b.txt", "real text")] {
+            let object = format!("{}:data/{name}", art.base.tree_sha);
+            assert_eq!(
+                git_out(&root, &["cat-file", "blob", &object], &[]).unwrap(),
+                text
+            );
+        }
         let _ = fs::remove_dir_all(&root);
     }
 
