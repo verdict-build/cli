@@ -278,8 +278,6 @@ fn default_rounds() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     pub api_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_upload_url: Option<String>,
     pub api_token: String,
     #[serde(default)]
     pub user_login: String,
