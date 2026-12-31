@@ -26,8 +26,8 @@ use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::{
-    PROFILE_MISSING, comparison_url, errln, errp, is_about_benchmark, is_advice, is_final, outln,
-    outp, run_status,
+    PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
+    run_url,
 };
 
 const CLI_VERSION: &str = concat!(
@@ -384,6 +384,8 @@ enum Cmd {
     Logout,
     /// Show your plan, credits and additional usage.
     Balance,
+    /// Show the credits that are left, and the use of each day and repository in this period.
+    Usage,
     /// Show the operating system and the installed tools of the benchmark machines.
     Image {
         /// Version of the image, from the report of a run. Default: the image that runs use now.
@@ -885,6 +887,101 @@ fn print_credit_rows(bal: &Value, width: usize) {
     }
 }
 
+/// Print the use of the credits (`verdict usage`).
+fn print_usage(usage: &Value) {
+    const W: usize = 19;
+    let minutes = |key: &str| usage[key].as_f64().unwrap_or(0.0);
+    let date = |key: &str| usage[key].as_i64().map(fmt_utc_date).unwrap_or_default();
+    let rows = |key: &str| usage[key].as_array().map_or(&[][..], Vec::as_slice);
+    let plan = usage["plan"].as_str().unwrap_or("free");
+    let (left, all) = (
+        minutes("plan_core_minutes_left"),
+        minutes("plan_core_minutes"),
+    );
+
+    outln!("{:<W$}{}", "Plan", title_plan(plan));
+    outln!(
+        "{:<W$}{} of {} core-min left ({:.0}%)",
+        "Credits",
+        fmt_core_min(left),
+        fmt_core_min(all),
+        // 499.9 of 500 is not 100%.
+        if all > 0.0 {
+            (left / all * 100.0).floor()
+        } else {
+            0.0
+        }
+    );
+    if minutes("reserved_core_minutes") > 0.0 {
+        outln!(
+            "{:<W$}{} core-min of these credits",
+            "In active runs",
+            fmt_core_min(minutes("reserved_core_minutes"))
+        );
+    }
+    if minutes("granted_core_minutes_left") > 0.0 {
+        outln!(
+            "{:<W$}{} core-min left, with no end date",
+            "Granted credits",
+            fmt_core_min(minutes("granted_core_minutes_left"))
+        );
+    }
+    if usage["renews"].as_bool() == Some(false) {
+        outln!("{:<W$}{}", "Plan ends", date("period_end"));
+    } else {
+        outln!("{:<W$}{}", "New credits on", date("period_end"));
+    }
+    if is_paid_plan(plan) {
+        let additional = AdditionalUsage::from_json(&usage["additional_usage"]);
+        outln!("{:<W$}{}", "Additional usage", additional.summary());
+    }
+
+    let repositories = rows("repositories");
+    let used: f64 = repositories
+        .iter()
+        .filter_map(|r| r["core_minutes"].as_f64())
+        .sum();
+    let runs: u64 = repositories.iter().filter_map(|r| r["runs"].as_u64()).sum();
+    let count = |runs: u64| format!("{runs} run{}", if runs == 1 { "" } else { "s" });
+    outln!(
+        "{:<W$}{} core-min in {} since {}",
+        "Used",
+        fmt_core_min(used),
+        count(runs),
+        date("period_start")
+    );
+
+    let table = |title: &str, names: Vec<String>, rows: &[&Value]| {
+        if rows.is_empty() {
+            return;
+        }
+        let width = names
+            .iter()
+            .map(|n| n.chars().count())
+            .max()
+            .unwrap_or(0)
+            .max(W - 2);
+        outln!("\n{title:<width$}  {:>10}  {:>6}", "Core-min", "Runs");
+        for (name, row) in names.iter().zip(rows) {
+            outln!(
+                "{name:<width$}  {:>10}  {:>6}",
+                fmt_core_min(row["core_minutes"].as_f64().unwrap_or(0.0)),
+                row["runs"].as_u64().unwrap_or(0)
+            );
+        }
+    };
+    let names = |rows: &[&Value], key: &str| -> Vec<String> {
+        rows.iter()
+            .map(|r| strip_terminal_escapes(r[key].as_str().unwrap_or("")))
+            .collect()
+    };
+    let days = verdict_cli::period_days(usage);
+    table("Day (UTC)", names(&days, "date"), &days);
+    let repositories: Vec<&Value> = repositories.iter().collect();
+    table("Repository", names(&repositories, "repo"), &repositories);
+    outln!("\n`verdict usage --json` has the days of the last year.");
+}
+
 /// What the customer can do when the account cannot pay for a new run.
 fn no_funds_hint(bal: &Value) -> String {
     let usage = AdditionalUsage::from_json(&bal["additional_usage"]);
@@ -1014,10 +1111,7 @@ fn report_link(job: &Value) -> Option<String> {
     let slug = views
         .iter()
         .find_map(|view| view["receipt_slug"].as_str())?;
-    Some(match views.len() {
-        1 => format!("https://verdict.build/r/{slug}"),
-        _ => comparison_url(job["id"].as_str().unwrap_or(slug)),
-    })
+    Some(run_url(job["id"].as_str().unwrap_or(slug)))
 }
 
 fn sanitize_run_json(j: &Value) -> Value {
@@ -1747,7 +1841,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     {
                         return Err("Invalid run ID.".into());
                     }
-                    format!("https://verdict.build/r/{s}")
+                    run_url(s)
                 }
                 None => "https://verdict.build/dashboard".into(),
             };
@@ -1819,6 +1913,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 io::stdout()
                     .write_all(&buf)
                     .map_err(|e| format!("Could not write the output: {e}"))?;
+            }
+            Ok(())
+        }
+        Cmd::Usage => {
+            let (api, _) = resolve_client(&cli)?;
+            let usage: Value = api.get_json("/v1/usage")?;
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&usage).unwrap());
+            } else {
+                print_usage(&usage);
             }
             Ok(())
         }
@@ -2959,9 +3063,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             }
                         }
                         if several {
-                            out["comparison_url"] = json!(comparison_url(&job_id));
+                            out["comparison_url"] = json!(run_url(&job_id));
                         } else {
-                            out["report_url"] = json!(format!("https://verdict.build/r/{job_id}"));
+                            out["report_url"] = json!(run_url(&job_id));
                         }
                         outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                     } else {
@@ -2973,7 +3077,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             outln!("Files       verdict artifacts {job_id}");
                         }
                         if several {
-                            outln!("Comparison  {}", comparison_url(&job_id));
+                            outln!("Comparison  {}", run_url(&job_id));
                         }
                     }
                     return Ok(());
@@ -4747,7 +4851,7 @@ fn build_enriched_result_json(
         }
         clean["logs_truncated"] = json!(job["logs_truncated"].as_bool().unwrap_or(false));
         if let Some(slug) = job["receipt_slug"].as_str() {
-            clean["report_url"] = json!(format!("https://verdict.build/r/{slug}"));
+            clean["report_url"] = json!(run_url(slug));
             clean["report_access"] = json!("private");
         }
         if let Some(c_at) = job["created_at"].as_i64() {
@@ -6000,7 +6104,7 @@ fn print_human_run_summary(
         .and_then(|j| j["receipt_slug"].as_str())
         .or_else(|| receipt.and_then(|r| r["slug"].as_str()));
     if let Some(slug) = slug {
-        outln!("{:<col_w$}https://verdict.build/r/{slug}", "Report");
+        outln!("{:<col_w$}{}", "Report", run_url(slug));
     }
     if let Some(sh) = share
         && let Some(surl) = sh["share_url"].as_str()
@@ -6366,7 +6470,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
                 fmt_duration_ms(num("head_median_ms"))
             );
             let url = match r["slug"].as_str() {
-                Some(slug) => format!("  https://verdict.build/r/{slug}"),
+                Some(slug) => format!("  {}", run_url(slug)),
                 None => String::new(),
             };
             format!("{times}  {summary}{url}")
@@ -6394,7 +6498,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
     let cost = job["charged_microusd"].as_i64().unwrap_or(0);
     outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     if let Some(id) = run_id {
-        outln!("{:<col_w$}{}", "Comparison", comparison_url(id));
+        outln!("{:<col_w$}{}", "Comparison", run_url(id));
     }
     if let Some(url) = share.and_then(|link| link["share_url"].as_str()) {
         outln!("{:<col_w$}{url} (public)", "Public share");
