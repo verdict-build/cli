@@ -108,25 +108,20 @@ pub fn delta(v: &Value) -> Option<f64> {
     v["delta_pct"].as_f64().filter(|_| !one_side)
 }
 
-/// The 99% range of a change, when it has one.
-pub fn range(v: &Value) -> Option<(f64, f64)> {
-    delta(v).filter(|_| !few_rounds(v))?;
-    Some((v["ci99_low_pct"].as_f64()?, v["ci99_high_pct"].as_f64()?))
+/// The range of a change and its confidence in percent. `None` without a range.
+pub fn range(v: &Value) -> Option<(f64, f64, f64)> {
+    delta(v)?;
+    let end = |key: &str| v[key].as_f64();
+    Some((
+        end("ci99_low_pct")?,
+        end("ci99_high_pct")?,
+        crate::confidence_pct(v)?,
+    ))
 }
 
 /// The word for a change: `Faster`, `Slower`, `No difference` or `Inconclusive`.
 pub fn word(v: &Value) -> &str {
-    let label = v["verdict_label"].as_str().unwrap_or_default();
-    match range(v) {
-        Some((low, high)) => crate::verdict_word(label, low, high),
-        None => "Inconclusive",
-    }
-}
-
-/// A result with fewer than 8 rounds has no direction and no range.
-fn few_rounds(v: &Value) -> bool {
-    let rounds = v["completed_rounds"].as_u64().or(v["rounds"].as_u64());
-    rounds.is_some_and(|n| n < 8)
+    v["verdict_label"].as_str().unwrap_or_default()
 }
 
 /// The version that a column measured.
@@ -165,14 +160,20 @@ pub fn column_names(view: &Value, columns: &[&Value]) -> Vec<String> {
 }
 
 /// The comparison as a table for a spreadsheet: the total time in the first row, then one row for
-/// each total of the customer and each case. Times are in nanoseconds. Each column of the comparison has 6 columns here.
+/// each total of the customer and each case. Times are in nanoseconds. Each column of the comparison has 7 columns here.
 pub fn csv(view: &Value) -> String {
     let (columns, _) = columns(view);
     let mut head = vec!["case".to_string(), "unit".to_string()];
     for name in column_names(view, &columns) {
         head.push(format!("{name} baseline"));
         head.push(name.clone());
-        for field in ["change_pct", "ci99_low_pct", "ci99_high_pct", "verdict"] {
+        for field in [
+            "change_pct",
+            "low_pct",
+            "high_pct",
+            "confidence_pct",
+            "verdict",
+        ] {
             head.push(format!("{name} {field}"));
         }
     }
@@ -188,6 +189,7 @@ pub fn csv(view: &Value) -> String {
             number(delta(v)),
             number(range.map(|r| r.0)),
             number(range.map(|r| r.1)),
+            number(range.map(|r| r.2)),
             verdict.unwrap_or_default(),
         ]
     };
@@ -248,7 +250,7 @@ mod tests {
 
     fn column(id: &str, label: Value, candidate: &str) -> Value {
         json!({"run_id": id, "label": label, "head_ref": candidate, "base_ref": "main", "position": 1,
-            "result": {"completed_rounds": 10, "verdict_label": "Faster", "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0,
+            "result": {"completed_rounds": 10, "verdict_label": "Faster", "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0, "confidence_pct": 99,
                 "base_median_ms": 2.5, "head_median_ms": 2.0}})
     }
 
@@ -290,23 +292,24 @@ mod tests {
     fn the_csv_has_the_total_and_each_case() {
         let mut short = column("run_b", json!("b, short"), "y");
         short["result"]["completed_rounds"] = json!(3);
+        short["result"]["confidence_pct"] = json!(75);
         short["position"] = json!(2);
         let mut failed = column("run_x", json!("x"), "x");
         failed["result"] = Value::Null;
         // The answer has the fastest first. The table keeps the order of the request.
         let view = json!({"candidates": [short, column("run_a", json!("a"), "x"), failed], "cases": [
-            {"name": "get", "candidates": [{"run_id": "run_b", "verdict_label": "Inconclusive", "delta_pct": 0.5, "ci99_low_pct": -0.5,
-                "ci99_high_pct": 1.0, "base_ns": 10.0, "head_ns": 10.05, "rounds": 10}]},
+            {"name": "get", "candidates": [{"run_id": "run_b", "verdict_label": "No difference", "delta_pct": 0.5, "ci99_low_pct": -0.5,
+                "ci99_high_pct": 1.0, "confidence_pct": 99, "base_ns": 10.0, "head_ns": 10.05, "rounds": 10}]},
             {"name": "put", "candidates": [{"run_id": "run_a", "verdict_label": "Inconclusive", "delta_pct": 0, "ci99_low_pct": 0,
                 "ci99_high_pct": 0, "base_ns": 10.0, "head_ns": null, "rounds": 10, "head_skipped": "no put"}]},
         ]});
         assert_eq!(
             csv(&view).lines().collect::<Vec<_>>(),
             [
-                "case,unit,a baseline,a,a change_pct,a ci99_low_pct,a ci99_high_pct,a verdict,\"b, short baseline\",\"b, short\",\"b, short change_pct\",\"b, short ci99_low_pct\",\"b, short ci99_high_pct\",\"b, short verdict\"",
-                "(total),ns,2500000,2000000,-20,-21,-19,Faster,2500000,2000000,-20,,,Inconclusive",
-                "get,ns,,,,,,,10,10.05,0.5,-0.5,1,No difference",
-                "put,ns,10,,,,,Skipped by the candidate: no put,,,,,,",
+                "case,unit,a baseline,a,a change_pct,a low_pct,a high_pct,a confidence_pct,a verdict,\"b, short baseline\",\"b, short\",\"b, short change_pct\",\"b, short low_pct\",\"b, short high_pct\",\"b, short confidence_pct\",\"b, short verdict\"",
+                "(total),ns,2500000,2000000,-20,-21,-19,99,Faster,2500000,2000000,-20,-21,-19,75,Faster",
+                "get,ns,,,,,,,,10,10.05,0.5,-0.5,1,99,No difference",
+                "put,ns,10,,,,,,Skipped by the candidate: no put,,,,,,,",
             ]
         );
     }

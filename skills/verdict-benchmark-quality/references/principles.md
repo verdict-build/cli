@@ -41,11 +41,11 @@ Verdict times the whole command. This includes start-up, imports, reading the in
 
 ## Get a clear result
 
-Verdict compares the two times of each round and calculates a 99% confidence interval from all rounds. For a verdict, almost all rounds must point the same way:
+Verdict compares the two times of each round and calculates a confidence interval from all rounds. For a clear direction, almost all rounds must point the same way:
 
 | Rounds | Rounds that must agree |
 |---|---|
-| 8 | 8 |
+| 1 to 8 | All |
 | 10 | 10 |
 | 12 | 11 |
 | 20 | 17 |

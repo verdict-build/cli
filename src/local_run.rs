@@ -455,20 +455,32 @@ fn sign_test_two_sided_p(n: usize, k: usize) -> f64 {
     (2.0 * sum).clamp(0.0, 1.0)
 }
 
-/// The paired comparison of two sides, with a 99% interval from 8 rounds.
+/// The paired comparison of two sides. The range has 99% confidence from 8 rounds, and less with
+/// fewer rounds.
 pub struct PairedStats {
     pub speedup_ratio: f64,
     pub delta_pct: f64,
     pub ci99_low_pct: f64,
     pub ci99_high_pct: f64,
+    pub confidence_pct: f64,
     pub p_value: f64,
     pub label: &'static str,
 }
 
-/// The order-statistic index of the 99% interval. `None` below 8 pairs.
-fn binomial_ci99_index(n: usize) -> Option<usize> {
+/// The confidence of the range of this number of rounds, in percent. One round has no range.
+fn confidence_pct(rounds: usize) -> f64 {
+    match rounds {
+        0 | 1 => 0.0,
+        2..=7 => (1000.0 * (1.0 - 2.0 * 0.5_f64.powi(rounds as i32))).round() / 10.0,
+        _ => 99.0,
+    }
+}
+
+/// The order-statistic index of the 99% range. With fewer than 8 rounds, the range is the lowest to
+/// the highest value.
+fn range_index(n: usize) -> Option<usize> {
     if n < 8 {
-        return None;
+        return (n > 0).then_some(0);
     }
     let ln2 = std::f64::consts::LN_2;
     let mut log_term = -(n as f64) * ln2;
@@ -517,7 +529,7 @@ pub fn compare_paired(base: &[f64], cand: &[f64]) -> PairedStats {
     } else {
         1.0
     };
-    let (low, high) = if let Some(k) = binomial_ci99_index(pair_deltas.len()) {
+    let (low, high) = if let Some(k) = range_index(pair_deltas.len()) {
         pair_deltas.sort_by(|a, b| a.total_cmp(b));
         (
             norm0(pair_deltas[k]),
@@ -526,12 +538,13 @@ pub fn compare_paired(base: &[f64], cand: &[f64]) -> PairedStats {
     } else {
         (0.0, 0.0)
     };
-    let label = if pairs < 8 {
-        "Inconclusive"
-    } else if high < 0.0 && delta_pct < 0.0 {
+    let label = if high < 0.0 && delta_pct < 0.0 {
         "Faster"
     } else if low > 0.0 && delta_pct > 0.0 {
         "Slower"
+    } else if high - low <= 2.0 && (pairs > 1 || delta_pct == 0.0) {
+        // A narrow range that contains zero is a finding, and not a lack of data.
+        "No difference"
     } else {
         "Inconclusive"
     };
@@ -540,15 +553,19 @@ pub fn compare_paired(base: &[f64], cand: &[f64]) -> PairedStats {
         delta_pct,
         ci99_low_pct: low,
         ci99_high_pct: high,
+        confidence_pct: confidence_pct(pairs),
         p_value: sign_test_two_sided_p(faster + slower, faster),
         label,
     }
 }
 
-/// The 99% range of the median of one version, from the same order statistics as a change.
-/// `None` below 8 rounds.
+/// The range of the median of one version, from the same order statistics as a change. `None` with
+/// one round.
 fn median_range(samples: &[f64]) -> Option<(f64, f64)> {
-    let k = binomial_ci99_index(samples.len())?;
+    if samples.len() < 2 {
+        return None;
+    }
+    let k = range_index(samples.len())?;
     let mut sorted = samples.to_vec();
     sorted.sort_by(f64::total_cmp);
     Some((sorted[k], sorted[sorted.len() - 1 - k]))
@@ -729,6 +746,7 @@ where
             "base_median_ms": median(base_ms),
             "median_ci99_low_ms": range.map(|r| r.0),
             "median_ci99_high_ms": range.map(|r| r.1),
+            "confidence_pct": confidence_pct(base_ms.len()),
             "base_rsd_pct": rsd_pct(base_ms),
             "base_samples_ms": base_ms,
             "verdict_label": "Measured",
@@ -757,6 +775,7 @@ where
                 "delta_pct": stats.delta_pct,
                 "ci99_low_pct": stats.ci99_low_pct,
                 "ci99_high_pct": stats.ci99_high_pct,
+                "confidence_pct": stats.confidence_pct,
                 "p_value": stats.p_value,
                 "base_median_ms": median(base_ms),
                 "head_median_ms": median(head_ms),
@@ -790,7 +809,36 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::round_order;
+    use super::{compare_paired, median_range, round_order};
+
+    #[test]
+    fn each_number_of_rounds_gives_an_answer() {
+        let of = |changes: &[f64]| {
+            let base = vec![100.0; changes.len()];
+            let head: Vec<f64> = changes.iter().map(|c| 100.0 + c).collect();
+            let s = compare_paired(&base, &head);
+            (s.label, s.confidence_pct, s.ci99_low_pct, s.ci99_high_pct)
+        };
+        let near = |(label, pct, low, high): (&'static str, f64, f64, f64)| {
+            (label, pct, low.round(), high.round())
+        };
+        for (rounds, pct) in [
+            (1, 0.0),
+            (2, 50.0),
+            (6, 96.9),
+            (7, 98.4),
+            (8, 99.0),
+            (12, 99.0),
+        ] {
+            assert_eq!(near(of(&vec![-5.0; rounds])), ("Faster", pct, -5.0, -5.0));
+            assert_eq!(near(of(&vec![5.0; rounds])), ("Slower", pct, 5.0, 5.0));
+            assert_eq!(of(&vec![0.0; rounds]).0, "No difference");
+        }
+        assert_eq!(near(of(&[-5.0, 5.0])), ("Inconclusive", 50.0, -5.0, 5.0));
+        assert_eq!(of(&[-0.5, 0.5]).0, "No difference");
+        assert_eq!(median_range(&[3.0]), None);
+        assert_eq!(median_range(&[3.0, 1.0, 2.0]), Some((1.0, 3.0)));
+    }
 
     #[test]
     fn each_version_has_each_place_equally_often() {

@@ -197,8 +197,8 @@ fn mock_receipt(id: &str, head: &str, delta: f64) -> Value {
         "hardware": {"cpu_model": "Test CPU", "physical_cores": 1},
         "verdict": {"verdict_label": if delta < 0.0 { "Faster" } else { "Slower" }, "completed_rounds": 10,
             "total_rounds": 10, "base_median_ms": 100.0, "head_median_ms": 100.0 + delta, "delta_pct": delta,
-            "speedup_ratio": 100.0 / (100.0 + delta), "ci99_low_pct": delta - 0.5, "ci99_high_pct": delta + 0.5},
-        "checks": [{"id": "short_rounds", "level": "problem", "title": "The rounds are short.", "detail": "50 ms.", "fix": "Do more work."}]
+            "speedup_ratio": 100.0 / (100.0 + delta), "ci99_low_pct": delta - 0.5, "ci99_high_pct": delta + 0.5, "confidence_pct": 99},
+        "checks": [{"id": "short_rounds", "title": "The rounds are short.", "detail": "50 ms.", "fix": "Do more work."}]
     })
 }
 
@@ -208,7 +208,7 @@ fn engine_receipt(id: &str, head: &str, delta: f64) -> Value {
     receipt["checks"] = json!([]);
     receipt["base_ref"] = json!("kvlite");
     receipt["result_names"] = json!({"base": "kvlite", "head": head});
-    let change = json!({"rounds": 10, "p_value": 0.002, "delta_pct": delta, "ci99_low_pct": delta - 1.0, "ci99_high_pct": delta + 1.0,
+    let change = json!({"rounds": 10, "p_value": 0.002, "delta_pct": delta, "ci99_low_pct": delta - 1.0, "ci99_high_pct": delta + 1.0, "confidence_pct": 99,
         "verdict_label": receipt["verdict"]["verdict_label"], "base_ns": 100.0, "head_ns": 100.0 + delta});
     let with = |more: Value| {
         let mut row = change.clone();
@@ -235,7 +235,7 @@ fn mock_compare() -> Value {
     let cases: Vec<Value> = (1..=25)
         .map(|i| {
             json!({"name": format!("case{i}"), "candidates": [
-                {"run_id": "run_a", "verdict_label": "Slower", "delta_pct": i, "ci99_low_pct": i, "ci99_high_pct": i, "base_ns": 10.0, "head_ns": 11.0, "rounds": 10},
+                {"run_id": "run_a", "verdict_label": "Slower", "delta_pct": i, "ci99_low_pct": i, "ci99_high_pct": i, "confidence_pct": 99, "base_ns": 10.0, "head_ns": 11.0, "rounds": 10},
                 {"run_id": "run_b_2", "base_ns": 12.0, "head_ns": null, "rounds": 10}
             ]})
         })
@@ -248,7 +248,7 @@ fn mock_compare() -> Value {
                 "result": {"verdict_label": "Measured", "completed_rounds": 10, "base_median_ms": 900.0, "head_median_ms": 0}},
             {"run_id": "run_a", "label": "arena", "group": "fast scan", "base_ref": "main", "head_ref": "feat/a", "position": 1, "status": "succeeded",
                 "comparable": true, "reason": null,
-                "result": {"verdict_label": "Faster", "completed_rounds": 10, "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0, "base_median_ms": 1000.0, "head_median_ms": 800.0}},
+                "result": {"verdict_label": "Faster", "completed_rounds": 10, "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0, "confidence_pct": 99, "base_median_ms": 1000.0, "head_median_ms": 800.0}},
             {"run_id": "run_x", "label": null, "group": "fast scan", "base_ref": "main", "head_ref": "x", "position": 3, "status": "failed",
                 "comparable": false, "reason": "The candidate has no result.", "result": null}
         ],
@@ -515,12 +515,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({
                 "run_id": "run_cases", "base_ref": "a", "head_ref": "b", "bench_cmd": "./kv.test", "hardware": {},
-                "verdict": {"verdict_label": "Inconclusive", "completed_rounds": 10, "total_rounds": 10,
-                    "ci99_low_pct": -1.0, "ci99_high_pct": 0.7, "delta_pct": 0.1, "speedup_ratio": 1.0},
+                "verdict": {"verdict_label": "No difference", "completed_rounds": 10, "total_rounds": 10,
+                    "ci99_low_pct": -1.0, "ci99_high_pct": 0.7, "confidence_pct": 99, "delta_pct": 0.1, "speedup_ratio": 1.0},
                 "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}],
                 "cases": [
-                    {"name": "BenchmarkRead", "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": -50.0, "ci99_low_pct": -50.0, "ci99_high_pct": -50.0, "p_value": 0.001, "verdict_label": "Faster"},
-                    {"name": "BenchmarkWrite", "base_ns": 50.0, "head_ns": 50.0, "rounds": 10, "delta_pct": 0.0, "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "p_value": 1.0, "verdict_label": "Inconclusive"}
+                    {"name": "BenchmarkRead", "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": -50.0, "ci99_low_pct": -50.0, "ci99_high_pct": -50.0, "confidence_pct": 99, "p_value": 0.001, "verdict_label": "Faster"},
+                    {"name": "BenchmarkWrite", "base_ns": 50.0, "head_ns": 50.0, "rounds": 10, "delta_pct": 0.0, "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "confidence_pct": 99, "p_value": 1.0, "verdict_label": "No difference"}
                 ],
                 "cases_total": 2, "case_counts": {"total": 2, "faster": 1, "slower": 0, "mixed": true}
             }),
@@ -535,7 +535,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             json!({
                 "run_id": "run_one", "base_ref": "main", "head_ref": "", "bench_cmd": "./kv.test", "hardware": {},
                 "verdict": {"verdict_label": "Measured", "completed_rounds": 10, "total_rounds": 10, "base_median_ms": 1234.5,
-                    "median_ci99_low_ms": 1230.0, "median_ci99_high_ms": 1240.0, "base_samples_ms": [1234.5], "base_instructions": [2000000]},
+                    "median_ci99_low_ms": 1230.0, "median_ci99_high_ms": 1240.0, "confidence_pct": 99, "base_samples_ms": [1234.5], "base_instructions": [2000000]},
                 "categories": [{"category": "user_compute", "base_ms": 1200.0}, {"category": "wait_idle", "base_ms": 0.0}],
                 "symbols": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
                 "project_functions": [{"symbol": "kv.Get", "base_ms": 900.0, "origin": "project"}],
@@ -1308,7 +1308,7 @@ fn repo_config_defaults_mounts_and_image() {
     fs::write(tmp.join("data/input.json"), "{}").unwrap();
     let config = repo.join(".verdict/verdict.toml");
     let saved = fs::read_to_string(&config).unwrap();
-    // `verdict init` writes enough rounds for a 99% range.
+    // `verdict init` writes enough rounds for a range with 99% confidence.
     assert!(saved.contains("rounds = 10\n"), "{saved}");
     fs::write(&config, format!("{saved}mount = [\"../data:testdata\"]\n")).unwrap();
     let (api, _, posts) = spawn_mock_api();
@@ -1387,27 +1387,17 @@ fn one_version_runs_without_a_comparison() {
     assert_eq!(job["base_label"], "main");
     assert_eq!(job["candidates"], json!([]));
 
-    // Too few rounds for a result: the warning comes before the run starts.
-    let args = ["bench", "main", "--rounds", "3", "--detach"];
+    // Each number of rounds gives an answer, so no text questions the number.
+    let args = ["bench", "main", "--rounds", "1", "--detach"];
     let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
-    let place = |part: &str| err.find(part).unwrap_or_else(|| panic!("{part}: {err}"));
-    assert!(place("Use 8 rounds or more") < place("Accepted"));
+    assert!(
+        err.contains("Accepted") && !err.contains("rounds or more"),
+        "{err}"
+    );
     let args = [&args[..], &["--json"]].concat();
     let out = run_verdict(api, TOKEN_PRO, &repo, &args);
     let queued: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
-    assert!(queued["warning"].as_str().unwrap().contains("3 rounds"));
-    assert_eq!(stderr_of(&out), "");
-    let args = json!({"repo_path": repo, "baseline": "main", "candidates": ["opt"], "rounds": 1});
-    let args = json!({"name": "verdict_bench", "arguments": args});
-    let queued = tool_json(&mcp_exchange(api, TOKEN_PRO, &[(1, "tools/call", args)])[&1]);
-    let warning = queued["warning"].as_str().unwrap();
-    assert!(
-        warning.contains("1 round,") && warning.contains("which version"),
-        "{warning}"
-    );
-    let args = ["bench", "main", "--rounds", "8", "--detach"];
-    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
-    assert!(!err.contains("rounds or more"), "{err}");
+    assert!(queued.get("warning").is_none(), "{queued}");
 
     let gate = ["bench", "main", "--fail-on-regression"];
     let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
@@ -1428,7 +1418,8 @@ fn one_version_runs_without_a_comparison() {
     let args = ["results", "run_one", "--json"];
     let json: Value =
         serde_json::from_str(&stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &args))).unwrap();
-    assert_eq!(json["baseline"]["confidence_99"]["low_ms"], 1230.0);
+    assert_eq!(json["baseline"]["range"]["low_ms"], 1230.0);
+    assert_eq!(json["baseline"]["range"]["confidence_pct"], 99);
     assert_eq!(
         json["cases_summary"],
         serde_json::json!({"total": 1, "shown": 1})
@@ -2589,7 +2580,7 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         "{text}"
     );
     assert!(
-        text.contains("Faster in 1 of 2 cases · total time: No difference"),
+        text.contains("faster to 0.7% slower) · faster in 1 of 2 cases"),
         "{text}"
     );
     let out = run_verdict(
@@ -2899,7 +2890,7 @@ fn compare_shows_runs_side_by_side() {
         line.unwrap_or_else(|| panic!("{start}: {text}"))
     };
     assert!(row("Total").contains("20.0% faster") && row("Total").ends_with("900.00 ms"));
-    assert!(row("99% range").contains("-21.0% to -19.0%"));
+    assert!(row("Range (confidence)").contains("-21.0% to -19.0% (99%)"));
     assert!(row("case25 ").contains("25.0% slower") && row("case25 ").ends_with("12.0 ns"));
     row("- These candidates come from different runs.");
     row("- run_x (failed): ");
@@ -2918,7 +2909,7 @@ fn compare_shows_runs_side_by_side() {
     let csv = run(&["compare", "--group", "fast scan", "--csv"]);
     assert!(stdout_of(&csv).starts_with("case,unit,arena baseline,arena,arena change_pct,"));
     assert_eq!(stdout_of(&csv).lines().count(), 27);
-    let total = "(total),ns,1000000000,800000000,-20,-21,-19,Faster,900000000,,,,,\n";
+    let total = "(total),ns,1000000000,800000000,-20,-21,-19,99,Faster,900000000,,,,,,\n";
     assert!(stdout_of(&csv).contains(total), "{}", stdout_of(&csv));
     assert!(stderr_of(&csv).contains("run_x (failed)"));
 

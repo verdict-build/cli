@@ -281,7 +281,7 @@ fn default_build_cache() -> bool {
 fn default_cores() -> u32 {
     1
 }
-/// Fewer than 8 rounds give no 99% range, so the default is a number that can show a change.
+/// From 8 rounds, a range has 99% confidence. The default is a number that can show a small change.
 pub const DEFAULT_ROUNDS: u32 = 10;
 fn default_rounds() -> u32 {
     DEFAULT_ROUNDS

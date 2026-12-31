@@ -219,29 +219,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
     let total = v["total_rounds"].as_u64().unwrap_or(completed.max(1));
-    let has_ci = completed >= 8;
-    let confidence_99 = if has_ci {
-        let low = v["ci99_low_pct"].as_f64().map(|x| x.max(-99.99));
-        let high = v["ci99_high_pct"].as_f64().map(|x| x.max(-99.99));
-        json!({
-            "low_pct": low,
-            "high_pct": high,
-            "p_value": v["p_value"],
-        })
-    } else {
-        Value::Null
-    };
-    let verdict_field = if !has_ci {
-        json!("Inconclusive")
-    } else if v["verdict_label"].is_string() {
-        json!(crate::verdict_word(
-            v["verdict_label"].as_str().unwrap_or_default(),
-            v["ci99_low_pct"].as_f64().unwrap_or(f64::MIN),
-            v["ci99_high_pct"].as_f64().unwrap_or(f64::MAX),
-        ))
-    } else {
-        Value::Null
-    };
     let mut profiling = crate::format_profiling_json(
         &r["categories"],
         &r["symbols"],
@@ -276,11 +253,11 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         "comparison": {
             "speedup_ratio": v["speedup_ratio"],
             "delta_pct": v["delta_pct"],
-            "confidence_99": confidence_99,
-            "verdict": verdict_field,
+            "range": crate::details::range_json(v),
+            "verdict": v["verdict_label"],
         },
         "profiling": profiling,
-        // Problems and advice about the benchmark (`level`). Empty when the server found none.
+        // Advice about the benchmark and its result. Empty when the server found none.
         "checks": r["checks"]
             .as_array()
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
@@ -1067,7 +1044,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "totals": {
                         "type": "object",
                         "additionalProperties": {"type": "array", "items": {"type": "string"}},
-                        "description": "Add up the times of some cases, for example `{\"restart\": [\"close\", \"open\"]}`. Each total has a name and the names of its cases, and a `*` in a case name is any text. The result has the change of each total with its 99% range. Use it when work can move from one case to another. A total here replaces the one of `verdict.toml` with the same name. Default: from `verdict.toml`."
+                        "description": "Add up the times of some cases, for example `{\"restart\": [\"close\", \"open\"]}`. Each total has a name and the names of its cases, and a `*` in a case name is any text. The result has the change of each total with its range. Use it when work can move from one case to another. A total here replaces the one of `verdict.toml` with the same name. Default: from `verdict.toml`."
                     },
                     "env": {
                         "type": "object",
@@ -1078,7 +1055,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "label": {"type": "string", "description": "A short text for this run, for example what you try."},
                     "group": {"type": "string", "description": "A name that puts runs together, for example one group for each task. `verdict_compare` compares the runs of a group."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. Each number of rounds gives a result. More rounds give a more exact one, and they cost more. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. To leave out the setup and to get the functions of each case, let the program print `{\"verdict_case\": \"name\", \"start_ns\": ..., \"end_ns\": ...}` for each measured part, in nanoseconds since 1970. Default: no profile."},
@@ -1086,8 +1063,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 604800, "description": "Stop each run after this many seconds, from 10 to 604800. 0 means no limit."},
-                    "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower with 99% confidence. This needs a candidate, `wait: true` and at least 8 rounds."},
-                    "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse with 99% confidence, for example `peak_memory`. This needs a candidate, `wait: true` and at least 8 rounds."},
+                    "fail_on_regression": {"type": "boolean", "description": "Return an error if a candidate is slower. This needs a candidate and `wait: true`. More rounds give fewer wrong alarms."},
+                    "fail_on_metric": {"type": "array", "items": {"type": "string"}, "description": "Return an error if one of these metrics of a case is worse, for example `peak_memory`. This needs a candidate and `wait: true`. More rounds give fewer wrong alarms."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "With `wait: true`, include every function and every marked case of the profile. By default, you get the most important ones."},
                     "share": {"type": "string", "enum": ["none", "runtime", "symbols", "runtime,symbols"], "description": "Create a public link that shows this profile. This needs `wait: true` and the same `profile`. For a link that shows only the times, use `verdict_share`."},
                     "build_cache": {"type": "boolean", "default": true, "description": "Reuse build files from earlier runs of this repository."},
@@ -1171,7 +1148,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_results",
             "Read Benchmark Result",
-            "Read the result of a finished run. You get the verdict, the change with its 99% confidence interval, the times and the profile. With several candidates, `results` has one entry for each of them, the fastest first. If `checks` is not empty, the benchmark is weak. Fix it before you trust the result.",
+            "Read the result of a finished run. You get the verdict, the change with its confidence interval, the times and the profile. With several candidates, `results` has one entry for each of them, the fastest first. `checks` has advice about the benchmark. It does not change the result.",
             READ_ONLY,
             json!({
                 "type": "object",

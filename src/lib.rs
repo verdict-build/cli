@@ -31,23 +31,6 @@ pub const BILLING_PAGE_URL: &str = "https://verdict.build/dashboard/billing";
 /// The same text that the API gives for a billing change while paid plans are closed.
 pub const PAID_PLANS_CLOSED: &str = "Paid plans are not available yet.";
 
-/// Fewer rounds than this give no 99% range, so the result has no direction.
-pub const MIN_ROUNDS: u32 = 8;
-
-/// The warning for a run with too few rounds. The CLI and MCP show it before the run costs money.
-pub fn few_rounds_warning(rounds: u32, one_version: bool) -> Option<String> {
-    let missing = match one_version {
-        true => "show the 99% range of the time",
-        false => "say which version is faster",
-    };
-    let s = if rounds == 1 { "" } else { "s" };
-    (rounds < MIN_ROUNDS).then(|| {
-        format!(
-            "This run has {rounds} round{s}, so Verdict cannot {missing}. Use {MIN_ROUNDS} rounds or more for a result."
-        )
-    })
-}
-
 /// Commands longer than this byte length are summarized in `--json` outputs unless
 /// `--full-commands` is passed. Every result repeats its commands, so a long script would
 /// fill the context of an agent.
@@ -582,33 +565,14 @@ impl LogFilter {
     }
 }
 
-/// The verdict that customers see. An interval that contains zero and is 2 points wide or less
-/// is a finding ("No difference"), not a lack of data ("Inconclusive").
-pub fn verdict_word(label: &str, ci_low_pct: f64, ci_high_pct: f64) -> &str {
-    if label == "Inconclusive"
-        && ci_low_pct <= 0.0
-        && ci_high_pct >= 0.0
-        && ci_high_pct - ci_low_pct <= 2.0
-    {
-        "No difference"
-    } else {
-        label
-    }
+/// The confidence of the range of a change or of a time, in percent. `None`: there is no range,
+/// because the run has one round or nothing was compared.
+pub fn confidence_pct(v: &Value) -> Option<f64> {
+    v["confidence_pct"].as_f64().filter(|pct| *pct > 0.0)
 }
 
-/// A percentage has no meaning when the baseline is zero. Set `delta_pct` to null and
-/// `change` to `new` there, and `change` to `gone` when the candidate is zero.
 /// The check for a requested profile that the result does not have.
 pub const PROFILE_MISSING: &str = "profile_missing";
-
-/// True when a check does not question the measured times. An API without levels sends only
-/// problems, except for the missing profile.
-pub fn is_advice(check: &Value) -> bool {
-    match check["level"].as_str() {
-        Some(level) => level == "advice",
-        None => check["id"] == PROFILE_MISSING,
-    }
-}
 
 /// Reads a time limit in seconds: `90`, `90s`, `20m`, `2h` or `1d`.
 pub fn parse_seconds(raw: &str) -> Result<u64, String> {
@@ -631,6 +595,8 @@ pub fn parse_seconds(raw: &str) -> Result<u64, String> {
     })
 }
 
+/// A percentage has no meaning when the baseline is zero. Set `delta_pct` to null and
+/// `change` to `new` there, and `change` to `gone` when the candidate is zero.
 fn mark_zero_sides(entries: &Value) -> Value {
     let Some(list) = entries.as_array() else {
         return entries.clone();
@@ -1269,7 +1235,7 @@ BenchA 11 ns/op
     }
 
     #[test]
-    fn zero_sides_have_no_percentage_and_tight_intervals_say_no_difference() {
+    fn zero_sides_have_no_percentage() {
         let cats = json!([
             {"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0},
             {"category": "kernel_io", "base_ms": 1.31, "head_ms": 0.0, "delta_pct": -100.0},
@@ -1280,10 +1246,6 @@ BenchA 11 ns/op
         assert_eq!(out["runtime"][0]["change"], "new");
         assert_eq!(out["runtime"][1]["change"], "gone");
         assert!(out["runtime"][2].get("change").is_none());
-
-        assert_eq!(verdict_word("Inconclusive", -1.0, 0.7), "No difference");
-        assert_eq!(verdict_word("Inconclusive", -4.0, 0.7), "Inconclusive");
-        assert_eq!(verdict_word("Faster", -1.0, -0.7), "Faster");
     }
 
     #[test]

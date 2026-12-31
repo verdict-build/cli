@@ -21,22 +21,16 @@ pub fn counts_text(counts: &Value, names: Option<&Names>) -> Option<String> {
     })
 }
 
-/// True when the total time does not describe the cases. The counts are then the result.
+/// True when the cases do not agree with the total time. The counts then go with it.
 pub fn is_mixed(counts: &Value) -> bool {
     counts["mixed"] == true
 }
 
-/// The result of a report in one line. For a suite with mixed cases, the counts come first and
-/// `total` is the result of the total time. `subject` is the start of the line, see `winner`.
+/// The result of a report in one line. `total` is the result of the total time. For a suite with
+/// mixed cases, the counts come after it. `subject` is the start of the line, see `winner`.
 pub fn result_text(counts: &Value, total: &str, names: Option<&Names>, subject: &str) -> String {
     match counts_text(counts, names).filter(|_| is_mixed(counts)) {
-        Some(text) => {
-            let mut text = format!("{subject}{text}");
-            if subject.is_empty() {
-                text[..1].make_ascii_uppercase();
-            }
-            format!("{text} · total time: {total}")
-        }
+        Some(text) => format!("{total} · {subject}{text}"),
         None => total.to_string(),
     }
 }
@@ -150,11 +144,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_mixed_suite_shows_its_counts_before_the_total() {
+    fn a_mixed_suite_shows_its_counts_after_the_total() {
         let counts = |faster: u64, slower: u64, mixed: bool| json!({"total": 228, "faster": faster, "slower": slower, "mixed": mixed});
         assert_eq!(
             result_text(&counts(125, 79, true), "No clear difference", None, ""),
-            "Faster in 125 of 228 cases, slower in 79 · total time: No clear difference"
+            "No clear difference · faster in 125 of 228 cases, slower in 79"
         );
         assert_eq!(
             result_text(&counts(228, 0, false), "9.0% faster", None, ""),
@@ -175,7 +169,7 @@ mod tests {
                 Some(&names),
                 "bbolt is "
             ),
-            "bbolt is faster than kvlite in 125 of 228 cases, slower in 79 · total time: 9.0% faster"
+            "9.0% faster · bbolt is faster than kvlite in 125 of 228 cases, slower in 79"
         );
         assert_eq!(
             counts_text(&counts(0, 3, true), None).unwrap(),
@@ -198,7 +192,7 @@ mod tests {
         let mut first = case("get", json!(50.0), "Faster");
         first["metrics"] = json!([{"name": "size", "unit": "B", "better": "lower", "base": 9.0,
             "head": 9.0, "rounds": 10, "delta_pct": 0.0, "ci99_low_pct": 0.0, "ci99_high_pct": 0.0,
-            "p_value": 1.0, "verdict_label": "Inconclusive"}]);
+            "p_value": 1.0, "verdict_label": "No difference"}]);
         let a = json!({"head_ref": "a", "cases": [first, skipped]});
         let b = json!({"head_ref": "b", "cases": [case("get", json!(50.0), "Faster"), case("scan", json!(50.0), "Faster")]});
         let text = csv("main", &[("a", &a), ("b", &b)]);
