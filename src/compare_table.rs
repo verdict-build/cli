@@ -2,7 +2,9 @@
 
 use crate::{fmt_delta_word, fmt_duration_ms, fmt_ns, fmt_usd, fmt_utc_date};
 use serde_json::Value;
-use verdict_cli::compare::{column_names, columns, delta, list, range, value_of, word};
+use verdict_cli::compare::{
+    column_names, columns, delta, list, range, totals_and_cases, value_of, word,
+};
 use verdict_cli::output::strip_terminal_escapes;
 
 /// The space between two columns.
@@ -41,6 +43,10 @@ fn total(column: &Value) -> String {
     let r = &column["result"];
     match (delta(r), r["base_median_ms"].as_f64()) {
         (None, Some(ms)) => fmt_duration_ms(ms),
+        (Some(_), _) if matches!(word(r), "Faster" | "Slower") => {
+            let names = verdict_cli::winner::names(r);
+            change(r, false) + &verdict_cli::winner::than(names.as_ref())
+        }
         _ => change(r, false),
     }
 }
@@ -155,7 +161,7 @@ fn wide(view: &Value, columns: &[&Value], names: &[String]) -> Vec<Vec<String>> 
         row("Candidate", &text("head_ref")),
         row("Run ID", &text("run_id")),
     ];
-    let cases = list(view, "cases");
+    let cases = &totals_and_cases(view);
     if !cases.is_empty() {
         rows.push(vec![]);
         rows.push(vec!["Cases".into()]);
@@ -224,7 +230,7 @@ fn tall(view: &Value, columns: &[&Value], names: &[String], max: usize) -> Strin
             out.push_str(&format!("      {part}\n"));
         }
     }
-    let cases = list(view, "cases");
+    let cases = &totals_and_cases(view);
     if cases.is_empty() {
         return out;
     }
@@ -314,6 +320,22 @@ pub fn remarks(view: &Value) -> String {
         if !runs.is_empty() {
             out.push_str(&format!("  Columns: {}\n", runs.join(", ")));
         }
+    }
+    let mut totals = String::new();
+    for total in list(view, "case_totals") {
+        for value in list(total, "candidates") {
+            if let Some(note) = value["note"].as_str() {
+                let id = value["run_id"].as_str().unwrap_or_default();
+                let name = case_name(total);
+                totals.push_str(&format!(
+                    "- {name} ({id}): {}\n",
+                    strip_terminal_escapes(note)
+                ));
+            }
+        }
+    }
+    if !totals.is_empty() {
+        out.push_str(&format!("\nYour totals\n{totals}"));
     }
     let (shown, missing) = columns(view);
     let odd: Vec<&Value> = shown

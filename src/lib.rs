@@ -4,6 +4,7 @@
 pub mod api;
 pub mod artifacts;
 pub mod bundle;
+pub mod changelog;
 pub mod compare;
 pub mod config;
 pub mod details;
@@ -16,8 +17,11 @@ pub mod output;
 pub mod retry;
 pub mod skills;
 pub mod suite;
+pub mod totals;
 pub mod update;
 pub mod versions;
+pub mod whats_new;
+pub mod winner;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};

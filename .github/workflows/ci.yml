@@ -2,7 +2,7 @@ name: CI
 
 # CI runs once for each commit: on pull requests, and on pushes to main.
 # A change to documentation only does not start CI. The skill files are Markdown, but the binary
-# embeds them (src/mcp.rs), so a change in skills/ starts CI.
+# embeds them (src/mcp.rs), so a change in skills/ starts CI. The same is true for CHANGELOG.md.
 on:
   push:
     branches: [main]
@@ -12,6 +12,7 @@ on:
       - "!docs/**"
       - "!LICENSE"
       - "skills/**"
+      - "CHANGELOG.md"
   pull_request:
     paths:
       - "**"
@@ -19,6 +20,7 @@ on:
       - "!docs/**"
       - "!LICENSE"
       - "skills/**"
+      - "CHANGELOG.md"
 
 # On a pull request, a new push cancels the old run. On main, each commit has its own group.
 concurrency:

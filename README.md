@@ -46,6 +46,8 @@ To compare several versions with `main`, name them all: `verdict bench main feat
 
 To compare settings of the same code, for example two libraries, name them in `verdict.toml` and run `verdict bench`. See [Compare settings](https://verdict.build/docs/targets#compare-settings-of-the-same-code).
 
+To get one number for some cases of your benchmark, add them up: `verdict bench main . --total "restart=close,open"`. See [Add up some cases](https://verdict.build/docs/results#add-up-some-cases).
+
 To keep the runs of one task together, give them a group and a label: `verdict bench main . --group faster-scan --label "arena allocator"`. Then `verdict compare --group faster-scan` shows all results in one table.
 
 Some things that are good to know before you start:

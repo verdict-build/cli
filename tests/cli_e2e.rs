@@ -202,6 +202,34 @@ fn mock_receipt(id: &str, head: &str, delta: f64) -> Value {
     })
 }
 
+/// The report of a version of `verdict.toml` with its own name, with two totals of the customer.
+fn engine_receipt(id: &str, head: &str, delta: f64) -> Value {
+    let mut receipt = mock_receipt(id, head, delta);
+    receipt["checks"] = json!([]);
+    receipt["base_ref"] = json!("kvlite");
+    receipt["result_names"] = json!({"base": "kvlite", "head": head});
+    let change = json!({"rounds": 10, "p_value": 0.002, "delta_pct": delta, "ci99_low_pct": delta - 1.0, "ci99_high_pct": delta + 1.0,
+        "verdict_label": receipt["verdict"]["verdict_label"], "base_ns": 100.0, "head_ns": 100.0 + delta});
+    let with = |more: Value| {
+        let mut row = change.clone();
+        row.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        row
+    };
+    receipt["cases"] = json!([
+        with(json!({"name": "close"})),
+        with(json!({"name": "open"}))
+    ]);
+    receipt["cases_total"] = json!(2);
+    receipt["case_totals"] = json!([
+        with(json!({"name": "restart", "cases": 2})),
+        {"name": "reads", "cases": 0, "base_ns": null, "head_ns": null, "rounds": 0, "p_value": 1, "delta_pct": 0, "ci99_low_pct": 0,
+            "ci99_high_pct": 0, "verdict_label": "Inconclusive", "note": "No case has the name `read/*`."}
+    ]);
+    receipt
+}
+
 /// The answer of `GET /v1/compare`: a run that was compared, a run of one version, and a failed run.
 fn mock_compare() -> Value {
     let cases: Vec<Value> = (1..=25)
@@ -327,6 +355,18 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 }]
             }),
         ),
+        ("GET", "/v1/jobs/run_engines" | "/v1/jobs/run_engines_2") => {
+            let engine = |id: &str, label: &str| json!({"id": id, "ref": label, "label": label, "status": "succeeded", "status_reason": "", "has_report": true});
+            (
+                200,
+                json!({"id": "run_engines", "status": "succeeded", "status_reason": "", "charged_microusd": 1000, "base_label": "kvlite",
+                    "candidates": [engine("run_engines", "bbolt"), engine("run_engines_2", "lmdb")]}),
+            )
+        }
+        ("GET", "/v1/receipts/run_engines") => (200, engine_receipt("run_engines", "bbolt", -12.0)),
+        ("GET", "/v1/receipts/run_engines_2") => {
+            (200, engine_receipt("run_engines_2", "lmdb", 30.0))
+        }
         ("GET", "/v1/receipts/job_mock_01") => (200, mock_receipt("job_mock_01", "opt", -20.0)),
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
@@ -661,10 +701,9 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     .unwrap();
 
     let (api_addr, uploaded_bytes, _posts) = spawn_mock_api();
-    let bin = env!("CARGO_BIN_EXE_verdict");
 
     // 1. `verdict init` creates `.verdict/verdict.toml` (vanilla default), and `verdict config` works from subdirs!
-    let st = Command::new(bin)
+    let st = verdict()
         .current_dir(&repo)
         .args(["init", "--build", "true", "--bench", "sh bench.sh"])
         .status()
@@ -677,7 +716,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let cfg_repo = tmp.join("dotconfig-repo");
     fs::create_dir_all(cfg_repo.join(".config")).unwrap();
     assert!(
-        Command::new(bin)
+        verdict()
             .current_dir(&cfg_repo)
             .args(["config", "set", "cores", "2"])
             .status()
@@ -687,7 +726,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(cfg_repo.join(".config/verdict.toml").exists());
 
     assert!(
-        Command::new(bin)
+        verdict()
             .current_dir(&repo)
             .args(["config", "set", "cores", "4"])
             .status()
@@ -696,14 +735,14 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     );
     let subdir = repo.join("nested/sub");
     fs::create_dir_all(&subdir).unwrap();
-    let get_cores = Command::new(bin)
+    let get_cores = verdict()
         .current_dir(&subdir)
         .args(["config", "get", "cores"])
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&get_cores.stdout).trim(), "4");
     assert!(
-        Command::new(bin)
+        verdict()
             .current_dir(&repo)
             .args(["config", "unset", "cores"])
             .status()
@@ -712,7 +751,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     );
 
     // 2a. `verdict bench main . --json --profile runtime,symbols --share runtime` (explicit `.` working tree, blocks secrets!)
-    let out = Command::new(bin)
+    let out = verdict()
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
@@ -747,7 +786,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     run_git(&["add", "bench.sh"]);
     run_git(&["commit", "-m", "faster"]);
     run_git(&["checkout", "main"]);
-    let out2 = Command::new(bin)
+    let out2 = verdict()
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
@@ -776,7 +815,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
         "main",
     ]);
     fs::write(wt_dir.join("bench.sh"), "sleep 0.005\n").unwrap(); // uncommitted edit inside worktree!
-    let out_wt = Command::new(bin)
+    let out_wt = verdict()
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
@@ -792,7 +831,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert_eq!(parsed_wt["status"], "succeeded");
 
     // 2b-ter. `--local` / `--dry-run` runs completely offline without API token or upload!
-    let out_local = Command::new(bin)
+    let out_local = verdict()
         .current_dir(&repo)
         .args(["bench", "main", "opt", "--local", "--rounds", "2", "--json"])
         .output()
@@ -814,7 +853,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     run_git(&["add", "bench.sh"]);
     run_git(&["commit", "-m", "opt2"]);
     run_git(&["checkout", "main"]);
-    let out3 = Command::new(bin)
+    let out3 = verdict()
         .current_dir(&repo)
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
@@ -831,7 +870,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert_eq!(parsed3["candidates"], json!(["opt", "opt2"]));
 
     // 3. `verdict balance` human output
-    let bal_out = Command::new(bin)
+    let bal_out = verdict()
         .env("VERDICT_API_URL", format!("http://{api_addr}"))
         .env("VERDICT_TOKEN", "vrd_test_token")
         .arg("balance")
@@ -951,7 +990,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     );
 
     // 5. `verdict skill install --project` writes both `.agents/skills/` and `.claude/skills/`!
-    let sk_st = Command::new(bin)
+    let sk_st = verdict()
         .current_dir(&repo)
         .args(["skill", "install", "--project"])
         .status()
@@ -973,7 +1012,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     }
 
     // 6. A second install with unchanged files succeeds; a modified file is refused.
-    let again = Command::new(bin)
+    let again = verdict()
         .current_dir(&repo)
         .args(["skill", "install", "--project"])
         .status()
@@ -981,7 +1020,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert!(again.success());
     let go_ref = repo.join(".claude/skills/verdict-benchmark-quality/references/go.md");
     fs::write(&go_ref, "local edit").unwrap();
-    let refused = Command::new(bin)
+    let refused = verdict()
         .current_dir(&repo)
         .args(["skill", "install", "--project"])
         .output()
@@ -990,7 +1029,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     assert_eq!(fs::read_to_string(&go_ref).unwrap(), "local edit");
 
     // 7. `verdict skill print` prints one file of a named skill.
-    let printed = Command::new(bin)
+    let printed = verdict()
         .current_dir(&repo)
         .args([
             "skill",
@@ -1007,8 +1046,16 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
 }
 
 /// Run `verdict` against the mock API as the account that `token` selects.
+/// The program, without a change to the files of the person who runs the tests.
+fn verdict() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_verdict"));
+    let dir = std::env::temp_dir().join(format!("verdict-cli-state-{}", std::process::id()));
+    command.env("VERDICT_SKILLS_MANIFEST", dir.join("skills-manifest.json"));
+    command
+}
+
 fn run_verdict(api: SocketAddr, token: &str, dir: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_verdict"))
+    verdict()
         .current_dir(dir)
         .env("VERDICT_API_URL", format!("http://{api}"))
         .env("VERDICT_TOKEN", token)
@@ -1045,7 +1092,7 @@ fn mcp_exchange_as(
     client_info: Value,
     requests: &[(u64, &str, Value)],
 ) -> HashMap<u64, Value> {
-    let mut mcp = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let mut mcp = verdict()
         .env("VERDICT_API_URL", format!("http://{api}"))
         .env("VERDICT_TOKEN", token)
         .arg("mcp")
@@ -1141,7 +1188,7 @@ fn init_bench_repo(repo: &Path) {
         run_git(&["commit", "-am", branch]);
     }
     run_git(&["checkout", "main"]);
-    let st = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let st = verdict()
         .current_dir(repo)
         .args(["init", "--build", "true", "--bench", "sh bench.sh"])
         .stdout(Stdio::null())
@@ -1914,7 +1961,7 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
 
     // A sign-in that the server refuses: the waitlist message, and no saved credentials.
     let creds = dir.join("credentials.json");
-    let login = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let login = verdict()
         .current_dir(&dir)
         .env("VERDICT_API_URL", format!("http://{api}"))
         .env("VERDICT_CREDENTIALS", &creds)
@@ -1942,7 +1989,7 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     assert!(!creds.exists());
 
     // With --json, the same text and a machine-readable code.
-    let login_json = Command::new(env!("CARGO_BIN_EXE_verdict"))
+    let login_json = verdict()
         .current_dir(&dir)
         .env("VERDICT_API_URL", format!("http://{api}"))
         .env("VERDICT_CREDENTIALS", &creds)
@@ -2529,7 +2576,7 @@ fn no_command_fails_when_the_reader_closes_the_pipe() {
     for args in commands {
         let (reader, stdout) = std::io::pipe().unwrap();
         drop(reader);
-        let out = Command::new(env!("CARGO_BIN_EXE_verdict"))
+        let out = verdict()
             .env("VERDICT_API_URL", format!("http://{api}"))
             .env("VERDICT_TOKEN", TOKEN_PRO)
             .args(args)
@@ -2856,4 +2903,200 @@ fn mcp_labels_groups_and_compares_runs() {
             json!({"label": null, "group": "g"})
         )]
     );
+}
+
+#[test]
+fn a_run_sends_the_totals_of_the_file_and_of_the_command() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-totals-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+    let last = || sent_jobs(&posts).pop().unwrap();
+
+    let args = ["bench", "main", "opt", "--detach"];
+    assert!(run_verdict(api, TOKEN_PRO, &repo, &args).status.success());
+    assert_eq!(last()["case_totals"], json!([]));
+    assert_eq!(
+        (&last()["base_named"], &last()["candidates"][0]["named"]),
+        (&json!(false), &json!(false))
+    );
+
+    // The setup of the field note: one repository, and only a variable is different.
+    let config = repo.join(".verdict/verdict.toml");
+    let saved = fs::read_to_string(&config).unwrap();
+    let engines = "[baseline]\nname = \"kvlite\"\nenv = { ENGINE = \"kvlite\" }\n[candidates.bbolt]\nenv = { ENGINE = \"bbolt\" }\n[candidates.lmdb]\nenv = { ENGINE = \"lmdb\" }\n";
+    let totals = "[totals]\nrestart = [\"close\"]\n\"all reads\" = [\"read/*\"]\n";
+    fs::write(&config, format!("{saved}{engines}{totals}")).unwrap();
+    let args = ["bench", "--detach", "--total", "restart=close,open"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    let job = last();
+    assert_eq!(
+        job["case_totals"],
+        json!([{"name": "all reads", "cases": ["read/*"]}, {"name": "restart", "cases": ["close", "open"]}])
+    );
+    assert_eq!(job["base_named"], true);
+    for candidate in job["candidates"].as_array().unwrap() {
+        assert_eq!(
+            (&candidate["named"], &candidate["repository"]),
+            (&json!(true), &json!(0))
+        );
+    }
+
+    let get = ["config", "get", "totals"];
+    assert_eq!(
+        stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &get)).trim(),
+        "restart, all reads"
+    );
+    let out = run_verdict(api, TOKEN_PRO, &repo, &["bench", "--total", "restart"]);
+    assert!(stderr_of(&out).contains("Invalid `--total restart`"));
+
+    let call = |id, totals: Value| {
+        let args = json!({"repo_path": repo.to_str().unwrap(), "baseline": "main", "candidates": ["opt"], "totals": totals});
+        (
+            id,
+            "tools/call",
+            json!({"name": "verdict_bench", "arguments": args}),
+        )
+    };
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[call(1, json!({"restart": ["Get(1, 2)"]}))],
+    );
+    assert_eq!(tool_json(&replies[&1])["status"], "queued");
+    assert_eq!(
+        last()["case_totals"][1],
+        json!({"name": "restart", "cases": ["Get(1, 2)"]})
+    );
+    let replies = mcp_exchange(api, TOKEN_PRO, &[call(1, json!({"restart": "close"}))]);
+    assert!(
+        replies[&1]
+            .to_string()
+            .contains("`totals` must be an object")
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_result_shows_the_totals_and_the_name_of_the_winner() {
+    let (api, _, _) = spawn_mock_api();
+    let run = |args: &[&str]| stdout_of(&run_verdict(api, TOKEN_PRO, Path::new("/"), args));
+    let has = |text: &str, part: &str| assert!(text.contains(part), "{part}:\n{text}");
+
+    let text = run(&["results", "run_engines_2"]);
+    has(&text, "lmdb is 30.0% slower than kvlite (0.77x");
+    has(&text, "restart (2 cases)");
+    has(&text, "100.0 ns -> 130.0 ns  30.0% slower than kvlite");
+    has(&text, "No case has the name `read/*`.");
+    let text = run(&["results", "run_engines"]);
+    has(&text, "12.0% faster than kvlite");
+    has(&text, "Total: restart (2 cases)\nbbolt ");
+
+    let json: Value = serde_json::from_str(&run(&["results", "run_engines", "--json"])).unwrap();
+    let bbolt = &json["results"][0];
+    assert_eq!(bbolt["comparison"]["verdict"], "Faster");
+    assert_eq!(
+        bbolt["comparison"]["summary"],
+        "bbolt is 12.0% faster than kvlite"
+    );
+    let totals = &bbolt["totals"];
+    assert_eq!(totals[0]["summary"], "bbolt is 12.0% faster than kvlite");
+    assert_eq!(
+        (&totals[0]["cases"], &totals[0]["candidate_ns"]),
+        (&json!(2), &json!(88.0))
+    );
+    assert_eq!(totals[1]["note"], "No case has the name `read/*`.");
+    assert!(totals[1].get("only_in").is_none());
+
+    let csv = run(&["results", "run_engines", "--csv"]);
+    has(
+        &csv,
+        "(total) restart,time,ns,lower,100.0,88.0,-12.0,Faster,130.0,30.0,Slower",
+    );
+
+    let call = (
+        1,
+        "tools/call",
+        json!({"name": "verdict_results", "arguments": {"run_id": "run_engines"}}),
+    );
+    let reply = tool_json(&mcp_exchange(api, TOKEN_PRO, &[call])[&1]);
+    assert_eq!(reply["results"][0]["comparison"], bbolt["comparison"]);
+    assert_eq!(reply["results"][0]["totals"], *totals);
+
+    // Two versions without their own names keep the short text.
+    let text = run(&["results", "job_mock_01"]);
+    has(&text, " 20.0% faster (1.25x");
+    let json: Value = serde_json::from_str(&run(&["results", "job_mock_01", "--json"])).unwrap();
+    assert!(json["comparison"].get("summary").is_none() && json.get("totals").is_none());
+}
+
+#[test]
+fn an_update_shows_what_is_new_one_time() {
+    let (api, _, _) = spawn_mock_api();
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-news-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let home = |name: &str, last: Option<&str>| {
+        let home = tmp.join(name);
+        let state = home.join(".config/verdict");
+        fs::create_dir_all(&state).unwrap();
+        if let Some(last) = last {
+            fs::write(state.join("last-version"), last).unwrap();
+        }
+        home
+    };
+    let run = |home: &Path, args: &[&str]| {
+        let out = verdict()
+            .current_dir(home)
+            .env("HOME", home)
+            .env("VERDICT_API_URL", format!("http://{api}"))
+            .env("VERDICT_TOKEN", TOKEN_PRO)
+            .env(
+                "VERDICT_CREDENTIALS",
+                home.join(".config/verdict/credentials.toml"),
+            )
+            .env(
+                "VERDICT_SKILLS_MANIFEST",
+                home.join(".config/verdict/skills-manifest.json"),
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        (stdout_of(&out), stderr_of(&out))
+    };
+    let news = |text: &str| text.matches("New in verdict ").count();
+    let version = concat!("New in verdict ", env!("CARGO_PKG_VERSION"), ": ");
+
+    // Commands that no one reads keep the message, and an error stays one JSON object.
+    let old = home("old", Some("0.0.1"));
+    for args in [
+        &["--quiet", "skill", "print"][..],
+        &["skill", "sync"],
+        &["completions", "bash"],
+    ] {
+        assert_eq!(news(&run(&old, args).1), 0, "{args:?}");
+    }
+    let (_, err) = run(&old, &["--json", "results", "run missing"]);
+    assert!(serde_json::from_str::<Value>(&err).is_ok(), "{err}");
+    let (out, err) = run(&old, &["--json", "results", "run_engines"]);
+    assert!(serde_json::from_str::<Value>(&out).is_ok(), "{out}");
+    assert!(
+        err.contains(version) && err.contains("read the skill again"),
+        "{err}"
+    );
+    assert_eq!(news(&run(&old, &["skill", "print"]).1), 0, "only one time");
+
+    // A new installation has nothing new. A user of a version before this message has a sign-in.
+    let new = home("new", None);
+    assert_eq!(news(&run(&new, &["skill", "print"]).1), 0);
+    let before = home("before", None);
+    fs::write(before.join(".config/verdict/credentials.toml"), "").unwrap();
+    let skill = before.join(".claude/skills/verdict-benchmark");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(skill.join("SKILL.md"), "old").unwrap();
+    let (out, err) = run(&before, &["skill", "print"]);
+    assert_eq!((news(&out), news(&err)), (0, 1), "{err}");
+    assert!(err.contains("run `verdict skill sync`"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
 }

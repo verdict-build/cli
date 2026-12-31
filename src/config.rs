@@ -191,6 +191,9 @@ pub struct RepoConfig {
     pub baseline: Option<Baseline>,
     #[serde(default, skip_serializing_if = "Candidates::is_empty")]
     pub candidates: Candidates,
+    /// The same as `--total`, for each run: a name and the cases to add up.
+    #[serde(default, skip_serializing_if = "Totals::is_empty")]
+    pub totals: Totals,
 }
 
 /// Environment variables of one version.
@@ -211,11 +214,20 @@ pub struct Candidate {
     pub env: Settings,
 }
 
-/// The candidates of `verdict.toml`, in the order of the file.
-#[derive(Clone, Debug, Default)]
-pub struct Candidates(pub Vec<(String, Candidate)>);
+/// A table of `verdict.toml` whose keys are names, in the order of the file.
+#[derive(Clone, Debug)]
+pub struct Named<T>(pub Vec<(String, T)>);
 
-impl Candidates {
+pub type Candidates = Named<Candidate>;
+pub type Totals = Named<Vec<String>>;
+
+impl<T> Default for Named<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> Named<T> {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -226,32 +238,32 @@ impl Candidates {
     }
 }
 
-impl Serialize for Candidates {
+impl<T: Serialize> Serialize for Named<T> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(self.0.iter().map(|(name, candidate)| (name, candidate)))
+        s.collect_map(self.0.iter().map(|(name, value)| (name, value)))
     }
 }
 
-impl<'de> Deserialize<'de> for Candidates {
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Named<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct InOrder;
-        impl<'de> serde::de::Visitor<'de> for InOrder {
-            type Value = Candidates;
+        struct InOrder<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for InOrder<T> {
+            type Value = Named<T>;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("a table for each candidate, for example `[candidates.fast]`")
+                f.write_str("a table with a name for each entry, for example `[candidates.fast]`")
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> Result<Candidates, A::Error> {
+            ) -> Result<Named<T>, A::Error> {
                 let mut out = Vec::new();
                 while let Some(entry) = map.next_entry()? {
                     out.push(entry);
                 }
-                Ok(Candidates(out))
+                Ok(Named(out))
             }
         }
-        d.deserialize_map(InOrder)
+        d.deserialize_map(InOrder(std::marker::PhantomData))
     }
 }
 
@@ -300,6 +312,7 @@ impl RepoConfig {
             max_usd: None,
             baseline: None,
             candidates: Candidates::default(),
+            totals: Totals::default(),
         }
     }
 
@@ -431,8 +444,9 @@ impl RepoConfig {
                 .as_ref()
                 .map_or("none".into(), |b| b.name.clone())),
             "candidates" => Ok(self.candidates.names()),
+            "totals" => Ok(self.totals.names()),
             _ => Err(format!(
-                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
+                "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates, totals."
             )),
         }
     }
@@ -502,7 +516,7 @@ impl RepoConfig {
                     }
                 }
             }
-            "baseline" | "candidates" => {
+            "baseline" | "candidates" | "totals" => {
                 return Err(format!(
                     "`{key}` is a table. Edit it in `verdict.toml`, or run `verdict config unset {key}` to remove it."
                 ));
@@ -527,7 +541,7 @@ impl RepoConfig {
             }
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates, totals."
                 ));
             }
         }
@@ -550,9 +564,10 @@ impl RepoConfig {
             "max_usd" => self.max_usd = None,
             "baseline" => self.baseline = None,
             "candidates" => self.candidates = Candidates::default(),
+            "totals" => self.totals = Totals::default(),
             _ => {
                 return Err(format!(
-                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates."
+                    "Unknown key `{key}`. Use one of: build, bench, cores, rounds, timeout, log_retention, build_cache, exclude, mount, artifacts, max_usd, baseline, candidates, totals."
                 ));
             }
         }

@@ -105,7 +105,7 @@ pub fn lookup_expected_sha256(sums_text: &str, asset_name: &str) -> Option<Strin
     None
 }
 
-fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     let s = tag.trim().trim_start_matches('v');
     let core = s.split('-').next()?;
     let mut it = core.split('.');
