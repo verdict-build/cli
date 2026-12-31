@@ -278,8 +278,6 @@ fn default_rounds() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     pub api_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worker_upload_url: Option<String>,
     pub api_token: String,
     #[serde(default)]
     pub user_login: String,
@@ -703,7 +701,9 @@ impl RepoConfig {
         let build = if let Some(b) = cli_build {
             b.to_string()
         } else {
-            let build_in = read_prompt(&format!("Build command, not timed [{def_build}]: "))?;
+            let build_in = read_prompt(&format!(
+                "Build command, runs before the rounds [{def_build}]: "
+            ))?;
             if build_in.is_empty() {
                 def_build
             } else {

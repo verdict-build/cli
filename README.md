@@ -46,11 +46,13 @@ To compare several versions with `main`, name them all: `verdict bench main feat
 
 To compare settings of the same code, for example two libraries, name them in `verdict.toml` and run `verdict bench`. See [Compare settings](https://verdict.build/docs/targets#compare-settings-of-the-same-code).
 
+To keep the runs of one task together, give them a group and a label: `verdict bench main . --group faster-scan --label "arena allocator"`. Then `verdict compare --group faster-scan` shows all results in one table.
+
 Some things that are good to know before you start:
 
 - **Rounds.** Verdict runs each version again in every round. The default is 10. More rounds can show a smaller change.
 - **Your code.** Verdict uploads the versions to run them. It uploads the files that are in Git, and leaves out the files that Git ignores. [See what it uploads](https://verdict.build/docs/privacy).
-- **Cost.** Runs use the credits of your plan, and the Free plan gives you new credits every month. To limit what a command can cost, add for example `--max-usd 0.20`.
+- **Cost.** You pay for every minute that your run uses its cores, always at the same rate. The build, the rounds and the profile all count the same. Runs use the credits of your plan, and the Free plan gives you new credits every month. To limit what a command can cost, add for example `--max-usd 0.20`.
 - **Trying it out.** Add `--local` to test your commands on your own computer first. This uploads nothing and costs nothing.
 
 ## Use it with a coding agent

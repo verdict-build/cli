@@ -288,8 +288,21 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     out["cases"] = Value::Array(rows);
 }
 
-/// Adds the functions of the project and the share of each origin to `profiling`.
+/// How many samples the profile of each version has. Empty when the server does not know it.
+pub fn profile_samples(receipt: &Value) -> Vec<(&'static str, u64)> {
+    let samples = &receipt["profile_samples"];
+    [("baseline", "base"), ("candidate", "head")]
+        .into_iter()
+        .filter_map(|(side, key)| Some((side, samples[key].as_u64()?)))
+        .collect()
+}
+
+/// Adds the number of samples, the functions of the project and the share of each origin to
+/// `profiling`.
 pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
+    for (side, count) in profile_samples(receipt) {
+        profiling["samples"][side] = json!(count);
+    }
     let symbols = receipt["symbols"]
         .as_array()
         .map(Vec::as_slice)
@@ -365,6 +378,12 @@ pub fn set_next_step(out: &mut Value, receipt: &Value) {
         json!({
             "action": "run_more_rounds",
             "reason": "This run has no 99% range, because it is short. More rounds can show a smaller change. Run the same command with `rounds` set to 10.",
+        })
+    } else if let Some(check) = checks.iter().find(|c| c["id"] == "more_rounds") {
+        // The check has the number of rounds for the noise of this run.
+        json!({
+            "action": "run_more_rounds",
+            "reason": format!("This result has no clear direction. {}", check["detail"].as_str().unwrap_or_default()),
         })
     } else if !advice.is_empty() {
         json!({
@@ -556,6 +575,16 @@ mod tests {
                 .contains("Round 1 is a cold start. Do you want")
         );
         assert_eq!(step(json!([advice]), 1)["action"], "run_more_rounds");
+        let more = json!({"id": "more_rounds", "about": "result", "level": "advice", "detail": "A change of 1% needs about 40 rounds."});
+        let rounds = step(json!([advice, more]), 10);
+        assert_eq!(rounds["action"], "run_more_rounds");
+        assert!(
+            rounds["reason"]
+                .as_str()
+                .unwrap()
+                .contains("about 40 rounds")
+        );
+        assert_eq!(step(json!([problem, more]), 10)["action"], "fix_benchmark");
         assert!(
             step(json!([advice]), 10)["ask_user"]
                 .as_str()
@@ -613,5 +642,12 @@ mod tests {
             false,
         );
         assert_eq!(old, json!({}), "a run of an old runner has no origins");
+
+        let mut counted = json!({});
+        let samples = |head: Value| json!({"profile_samples": {"base": 37, "head": head}});
+        add_origins(&mut counted, &samples(json!(41)), false);
+        assert_eq!(counted["samples"], json!({"baseline": 37, "candidate": 41}));
+        let one = samples(Value::Null);
+        assert_eq!(profile_samples(&one), [("baseline", 37)]);
     }
 }

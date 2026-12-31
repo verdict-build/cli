@@ -205,13 +205,9 @@ fn microusd_to_usd(micro: i64) -> f64 {
 }
 
 fn apply_mcp_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = crate::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    // The hint of a shortened command must name the MCP argument.
+    let shown = crate::format_command_field(cmd, full_commands, "full_commands: true");
+    target[field] = Value::String(shown);
 }
 
 fn format_clean_receipt_json(r: &Value) -> Value {
@@ -256,7 +252,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(crate::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -291,7 +286,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["run_id"].as_str().map(crate::run_url),
         "report_access": "private",
-        "sha256_seal": r["sha256_seal"],
     });
     crate::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -311,6 +305,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     let [all_symbols, full_commands, all_cases] = all;
     let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
     clean["status"] = view["status"].clone();
+    crate::compare::add_names(&mut clean, view);
     clean["cost_usd"] = json!(microusd_to_usd(
         view["charged_microusd"].as_i64().unwrap_or(0)
     ));
@@ -327,13 +322,13 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
     }
+    crate::add_dirty(&mut clean, view);
     if let Some(build) = crate::build_json(view) {
         clean["build"] = build;
     }
     clean["logs_truncated"] = json!(view["logs_truncated"].as_bool().unwrap_or(false));
     if let Some(c_at) = view["created_at"].as_i64() {
         clean["created_at"] = json!(c_at);
-        clean["created_at_iso"] = json!(crate::iso_utc(c_at));
     }
     if let Some(r) = view["status_reason"].as_str().filter(|s| !s.is_empty()) {
         clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
@@ -342,17 +337,6 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["stopped_early"] = json!(true);
         if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
             comp.insert("verdict".into(), Value::Null);
-        }
-    }
-    // The hint of a shortened command must name the MCP argument.
-    for field in ["bench_cmd", "build_cmd"] {
-        if clean[format!("{field}_truncated")] == json!(true)
-            && let Some(cmd) = clean[field].as_str()
-        {
-            clean[field] = json!(cmd.replace(
-                "pass `--full-commands` for",
-                "pass `full_commands: true` for"
-            ));
         }
     }
     if all_cases {
@@ -393,7 +377,9 @@ fn friendly_mcp_stop_reason(raw: &str) -> String {
             "Out of credits, and additional usage is off or at its limit. {ADDITIONAL_USAGE_AGENT_NOTE}"
         ),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
-        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
+        "upload_failed" => {
+            "The files did not arrive, so the run did not start (not charged)".into()
+        }
         "free_timeout" => {
             "Time limit of the plan reached. `verdict_plans` shows the limits.".into()
         }
@@ -453,7 +439,6 @@ fn strip_ansi_mcp(raw: &str) -> String {
 
 fn sanitize_job_summary(job: &Value) -> Value {
     let run_id = job["id"].as_str().unwrap_or("");
-    let status = job["status"].as_str().unwrap_or("");
     let charged = job["charged_microusd"].as_i64().unwrap_or(0);
     let base = job["base_label"]
         .as_str()
@@ -468,7 +453,6 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "rounds": job["rounds"],
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
-        "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);
@@ -483,9 +467,10 @@ fn sanitize_job_summary(job: &Value) -> Value {
         obj["cpu"] = Value::String(cpu.to_string());
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
     }
-    if !matches!(status, "succeeded" | "failed" | "cancelled") && !job["progress"].is_null() {
-        obj["progress"] = json!(crate::progress_json(job));
+    if let Some(progress) = crate::progress_json(job) {
+        obj["progress"] = progress;
     }
+    crate::compare::add_names(&mut obj, job);
     crate::add_candidates(&mut obj, job, friendly_mcp_stop_reason);
     obj
 }
@@ -642,8 +627,14 @@ fn tool_ok(payload: Value) -> CallToolResult {
     result
 }
 
+/// A failed result. A network error also has the code that `--json` gives in the CLI, so that a
+/// client can see that a later call can pass.
 fn tool_err(message: impl Into<String>) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(message.into())])
+    let message = message.into();
+    let code = crate::retry::is_network_error(&message).then(|| json!({ "error_code": "network" }));
+    let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
+    result.structured_content = code;
+    result
 }
 
 type ActiveChildren = Arc<Mutex<HashMap<String, u32>>>;
@@ -1040,16 +1031,16 @@ fn tool_definitions() -> Vec<Tool> {
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
+                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. To see the noise of the benchmark, add the baseline here again as a control. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
                     },
-                    "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
+                    "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version, before the rounds. Its time is not part of the result, but it costs the same as the time of the rounds. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},
                     "bench": {"type": "string", "description": "Command to time. It must do the same amount of work every time. Default: from `verdict.toml`."},
                     "bench_file": {"type": "string", "description": "Path of a file with the benchmark command. Use this or `bench`, but not both."},
                     "mounts": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`."
+                        "description": "Local files or folders to copy into each version, as `<path>:<subdir>`. For example, `../data:testdata`. Each one needs its own `<subdir>`. It replaces the mount of `verdict.toml` with the same `<subdir>`."
                     },
                     "artifacts": {
                         "type": "array",
@@ -1061,12 +1052,14 @@ fn tool_definitions() -> Vec<Tool> {
                         "additionalProperties": {"type": "string"},
                         "description": "Environment variables for the build and the benchmark. All versions get the same values. Example: `{\"COUNT\": \"20\"}`. Do not use this for secrets, because the report shows the values."
                     },
-                    "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. Default: the name of the folder."},
+                    "repo": {"type": "string", "description": "Name of the repository in the list of runs. `verdict_runs` can filter by it. The name also selects the build cache, so use the same name for the same project. Default: the name of the folder."},
+                    "label": {"type": "string", "description": "A short text for this run, for example what you try."},
+                    "group": {"type": "string", "description": "A name that puts runs together, for example one group for each task. `verdict_compare` compares the runs of a group."},
                     "full_commands": {"type": "boolean", "default": false, "description": "With `wait: true`, do not shorten long build and benchmark commands."},
-                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. More rounds can show a smaller change. Default: from `verdict.toml`, or 10."},
-                    "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Default: from `verdict.toml`, or 1."},
+                    "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: from `verdict.toml`, or 10."},
+                    "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
-                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. Default: no profile."},
+                    "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. Default: no profile."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
@@ -1084,7 +1077,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent runs with their status, cost and report link. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
+            "List recent runs with their status, cost and report link. A run that waits has its place in `queue_position`. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1092,8 +1085,65 @@ fn tool_definitions() -> Vec<Tool> {
                     "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many runs to return. Default: 20."},
                     "cursor": {"type": "integer", "minimum": 1, "description": "To get older runs, pass the `next_cursor` of the previous answer."},
                     "repo": {"type": "string", "description": "Return only the runs of the repository with this name."},
-                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only the runs with this status."}
+                    "status": {"type": "string", "enum": ["queued", "running", "succeeded", "failed", "cancelled"], "description": "Return only the runs with this status."},
+                    "group": {"type": "string", "description": "Return only the runs of this group."}
                 }
+            }),
+        ),
+        tool_def(
+            "verdict_compare",
+            "Compare Several Runs",
+            "Compare the results of several runs, or of all runs in a group. `candidates` has one entry for each version, and `cases` has the change of each case by `run_id`. Without `baseline`, each change is against the baseline of its own run: different runs do not share rounds, so never say that one candidate is faster than another one. With `baseline`, all changes are against that version, and `verdict_label` says if there is a clear difference. For the best answer, put the versions in one run with `verdict_bench`. Read `notes` first. When `comparable` is false, `reason` says why.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_ids": {"type": "array", "items": {"type": "string"}, "description": "The IDs of the runs. The ID of a candidate, for example `run_9f0d39a5c5_2`, selects only that candidate. Use this or `group`."},
+                    "group": {"type": "string", "description": "Compare all runs of this group, the oldest first."},
+                    "baseline": {"type": "string", "description": "Show all results against this version: the ID of a run, or of a candidate in the comparison. Verdict connects two runs through the baseline that both measured."},
+                    "cases": {"type": "boolean", "default": false, "description": "Return every case. By default, a long list has only the cases with the largest clear changes."}
+                }
+            }),
+        ),
+        tool_def(
+            "verdict_label",
+            "Label a Run",
+            "Change the label or the group of a run. A field that you leave out stays the same.",
+            [false, true, true, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
+                    "label": {"type": "string", "description": "The new label. An empty text removes it."},
+                    "group": {"type": "string", "description": "The group of the run. A new name makes a new group. An empty text takes the run out of its group."}
+                },
+                "required": ["run_id"]
+            }),
+        ),
+        tool_def(
+            "verdict_groups",
+            "List Groups of Runs",
+            "List the groups of runs, the last used first, with the number of runs, the repositories and the cost.",
+            READ_ONLY,
+            json!({
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Return only the groups with runs of this repository, and count only these runs."}
+                }
+            }),
+        ),
+        tool_def(
+            "verdict_group_rename",
+            "Rename a Group",
+            "Give a group of runs another name. If the new name exists, the two groups become one, and you cannot undo that.",
+            [false, true, false, false],
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "The name of the group now."},
+                    "new_name": {"type": "string", "description": "The new name."}
+                },
+                "required": ["name", "new_name"]
             }),
         ),
         tool_def(
@@ -1137,7 +1187,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
+            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. If there is no output, `no_output_reason` tells you why. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1294,9 +1344,16 @@ fn filtered_log_page(
         .and_then(|n| n.parse::<u64>().ok());
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
-        .map_err(|e| format!("Could not read the full log: {e}"))?;
-    let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
+        .map_err(|e| crate::retry::broken_download(&e))?;
+    let log = strip_ansi_mcp(&String::from_utf8_lossy(&raw));
+    let text = filter.apply(&log);
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
+    if text.is_empty()
+        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+    {
+        let reason = crate::log_hint::empty_log_reason(&job, filter, &log);
+        page["no_output_reason"] = json!(mcp_words(&reason));
+    }
     page["log_limit_reached"] = json!(limit_reached);
     page["lost_bytes"] = json!(lost_bytes.unwrap_or(0));
     Ok(page)
@@ -1474,6 +1531,11 @@ fn dispatch_tool(
             }
             if let Some(r) = args.get("repo").and_then(Value::as_str) {
                 cmd.arg("--repo").arg(r);
+            }
+            for key in ["label", "group"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str) {
+                    cmd.arg(format!("--{key}={text}"));
+                }
             }
             if args.get("full_commands").and_then(Value::as_bool) == Some(true) {
                 cmd.arg("--full-commands");
@@ -1671,7 +1733,9 @@ fn dispatch_tool(
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
             if !out.status.success() {
-                let err_json = serde_json::from_str::<Value>(stderr.trim()).ok();
+                // The error is the last line. A warning or the progress of a local run can come first.
+                let last_line = stderr.trim().lines().last().unwrap_or_default();
+                let err_json = serde_json::from_str::<Value>(last_line).ok();
                 let is_regression = err_json
                     .as_ref()
                     .is_some_and(|v| v["error_code"] == "regression");
@@ -1745,8 +1809,10 @@ fn dispatch_tool(
             };
             let repo = args.get("repo").and_then(Value::as_str);
             let status = args.get("status").and_then(Value::as_str);
-            let filters =
-                crate::runs_filter_query(repo, status).map_err(ToolDispatchErr::ToolError)?;
+            let group = args.get("group").and_then(Value::as_str);
+            let filters = crate::runs_filter_query(repo, status)
+                .map_err(ToolDispatchErr::ToolError)?
+                + &crate::compare::group_filter(group);
             let path = match cursor {
                 Some(c) => format!("/v1/jobs?limit={limit}&cursor={c}{filters}"),
                 None => format!("/v1/jobs?limit={limit}{filters}"),
@@ -1767,7 +1833,7 @@ fn dispatch_tool(
             });
             if has_more && let Some(c) = next_cursor {
                 let mut call = format!("limit={limit}, cursor={c}");
-                for (key, value) in [("repo", repo), ("status", status)] {
+                for (key, value) in [("repo", repo), ("status", status), ("group", group)] {
                     if let Some(v) = value {
                         call.push_str(&format!(", {key}=\"{v}\""));
                     }
@@ -1833,6 +1899,60 @@ fn dispatch_tool(
                 _ => format!("Run `{id}` has no result yet."),
             };
             Err(ToolDispatchErr::ToolError(msg))
+        }
+        "verdict_compare" => {
+            let ids = args.get("run_ids").and_then(Value::as_array);
+            let ids: Vec<String> = ids
+                .into_iter()
+                .flatten()
+                .map(|id| validate_id_token(id.as_str().unwrap_or(""), "run_ids").map(String::from))
+                .collect::<Result<_, _>>()
+                .map_err(ToolDispatchErr::ToolError)?;
+            let group = args.get("group").and_then(Value::as_str);
+            let baseline = match args.get("baseline").and_then(Value::as_str) {
+                Some(id) => {
+                    Some(validate_id_token(id, "baseline").map_err(ToolDispatchErr::ToolError)?)
+                }
+                None => None,
+            };
+            let mut view: Value = crate::compare::compare_path(&ids, group, baseline)
+                .and_then(|path| api.get_json(&path))
+                .map_err(ToolDispatchErr::ToolError)?;
+            if args.get("cases").and_then(Value::as_bool) != Some(true) {
+                crate::compare::shorten_cases(&mut view);
+            }
+            Ok(view)
+        }
+        "verdict_label" => {
+            let id = run_id_arg()?;
+            let mut change = json!({});
+            for key in ["label", "group"] {
+                if let Some(text) = args.get(key).and_then(Value::as_str) {
+                    change[key] = match text.trim() {
+                        "" => Value::Null,
+                        _ => json!(text),
+                    };
+                }
+            }
+            let job: Value = api
+                .patch_json(&format!("/v1/jobs/{id}"), &change)
+                .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
+            Ok(sanitize_job_summary(&job))
+        }
+        "verdict_groups" => {
+            let repo = args.get("repo").and_then(Value::as_str);
+            api.get_json(&crate::compare::groups_path(repo))
+                .map_err(ToolDispatchErr::ToolError)
+        }
+        "verdict_group_rename" => {
+            for key in ["name", "new_name"] {
+                if !args[key].is_string() {
+                    return Err(ToolDispatchErr::ToolError(format!("`{key}` is required.")));
+                }
+            }
+            let body = json!({"name": args["name"], "new_name": args["new_name"]});
+            api.patch_json("/v1/groups", &body)
+                .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_balance" => {
             let raw: Value = api
@@ -2082,7 +2202,8 @@ fn dispatch_tool(
                 } else {
                     format!("/v1/jobs/{id}/raw-logs?offset={offset}&limit={max_bytes}")
                 };
-                let fetched = if filter.is_active() {
+                let filtered = filter.is_active();
+                let fetched = if filtered {
                     filtered_log_page(api, &id, &filter, offset, max_bytes, tail_bytes)
                 } else {
                     api.get_json::<Value>(&query)
@@ -2096,6 +2217,15 @@ fn dispatch_tool(
                 if let Ok(raw) = fetched
                     && let Some(text) = raw["raw_log"].as_str()
                 {
+                    // An empty log needs a reason, also without a filter.
+                    let mut reason = raw["no_output_reason"].clone();
+                    if !filtered
+                        && raw["total_bytes"] == 0
+                        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+                    {
+                        let text = crate::log_hint::empty_log_reason(&job, &filter, "");
+                        reason = json!(mcp_words(&text));
+                    }
                     let clean = strip_ansi_mcp(text);
                     let returned_offset = raw["offset"].as_u64().unwrap_or(offset);
                     let returned_bytes =
@@ -2148,7 +2278,7 @@ fn dispatch_tool(
                         None
                     };
 
-                    return Ok(json!({
+                    let mut out = json!({
                         "run_id": id,
                         "raw_log": clean,
                         "offset": returned_offset,
@@ -2163,7 +2293,11 @@ fn dispatch_tool(
                         "incomplete": crate::lost_log_notice(lost_bytes),
                         "how_to_read_more": how_to_read_more,
                         "expires_at": raw["expires_at"],
-                    }));
+                    });
+                    if reason.is_string() {
+                        out["no_output_reason"] = reason;
+                    }
+                    return Ok(out);
                 }
             }
             let after = after.unwrap_or(0);

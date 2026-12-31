@@ -1,5 +1,6 @@
 //! HTTPS/HTTP API client for the Verdict CLI.
 
+use crate::retry::{Failure, Retry, io_reason, transport_reason};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -88,6 +89,11 @@ impl McpMeta {
     }
 }
 
+/// True when `verdict mcp` started this process. It reads the stderr of the process as JSON.
+pub fn started_by_mcp() -> bool {
+    McpMeta::from_env().is_some()
+}
+
 /// The answer of the server to one device poll of `verdict login`.
 #[derive(Debug, PartialEq)]
 pub enum DevicePoll {
@@ -114,9 +120,75 @@ pub struct ApiClient {
     /// The agent of the last good status poll, with its open connection, and the end time
     /// of that poll. The clock is `SystemTime` because `Instant` can stop while a laptop sleeps.
     poll_agent: Arc<Mutex<Option<(ureq::Agent, SystemTime)>>>,
+    retry: Retry,
+}
+
+/// The message for an HTTP error status, from the body of the answer.
+fn status_message(code: u16, body: &str) -> String {
+    service_text(body).unwrap_or_else(|| format!("The request failed (HTTP {code}). Try again."))
+}
+
+/// The error text that Verdict put in an answer.
+fn service_text(body: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let msg = v["error"].as_str()?;
+    Some(match v["request_id"].as_str() {
+        Some(req_id) => format!("{msg} (ref: {req_id})."),
+        None => msg.to_string(),
+    })
+}
+
+/// What an error of the HTTP library means for the retry policy.
+fn failure(method: &str, err: ureq::Error) -> Failure {
+    match err {
+        ureq::Error::Status(401, _) => Failure::Final(
+            "Not signed in, or the token is not valid. Run `verdict login`, or check `VERDICT_TOKEN` if you set it.".into(),
+        ),
+        ureq::Error::Status(code, resp) => {
+            let retry_after = resp
+                .header("retry-after")
+                .and_then(|seconds| seconds.trim().parse().ok())
+                .map(Duration::from_secs);
+            let body = resp.into_string().unwrap_or_default();
+            // A read or an upload can also pass after an internal error of the service.
+            let busy = matches!(code, 429 | 502 | 503 | 504) || (code == 500 && method != "POST");
+            if !busy {
+                return Failure::Final(status_message(code, &body));
+            }
+            Failure::Busy {
+                message: service_text(&body),
+                code,
+                retry_after,
+            }
+        }
+        ureq::Error::Transport(t) => {
+            let (reason, sent) = transport_reason(&t);
+            Failure::Network { reason, sent }
+        }
+    }
+}
+
+fn read_json<Resp: DeserializeOwned>(resp: ureq::Response) -> Result<Resp, Failure> {
+    use std::io::Read;
+    // Read via `into_reader()` rather than `into_string()` so large responses (> 10 MiB,
+    // e.g. full symbol profiles or unpaginated JSON logs) are never truncated or rejected
+    // by ureq's built-in 10 MiB `into_string()` ceiling.
+    let broken = |reason: String| Failure::Network { reason, sent: true };
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .read_to_end(&mut buf)
+        .map_err(|e| broken(io_reason(&e)))?;
+    serde_json::from_slice(&buf)
+        .map_err(|_| broken("the answer did not come from Verdict, or it was not complete".into()))
 }
 
 impl ApiClient {
+    /// The same client with other rules for repeated requests.
+    pub fn with_retry(mut self, retry: Retry) -> Self {
+        self.retry = retry;
+        self
+    }
+
     /// Send the requests of this client as part of an MCP tool call.
     pub fn with_mcp(mut self, meta: McpMeta) -> Self {
         self.mcp = Some(meta);
@@ -155,6 +227,7 @@ impl ApiClient {
             bearer_token: clean_token,
             mcp: McpMeta::from_env(),
             poll_agent: Arc::default(),
+            retry: Retry::default(),
         }
     }
 
@@ -210,180 +283,110 @@ impl ApiClient {
         req
     }
 
-    fn host_only(&self) -> &str {
-        self.base_url
-            .strip_prefix("https://")
-            .or_else(|| self.base_url.strip_prefix("http://"))
-            .and_then(|s| s.split('/').next())
-            .unwrap_or(&self.base_url)
+    /// Run a request with the retry policy of this client (see `retry.rs`).
+    fn request<T>(
+        &self,
+        method: &str,
+        path: &str,
+        once: impl FnMut() -> Result<T, Failure>,
+    ) -> Result<T, String> {
+        self.validate_token()?;
+        self.retry.run(method, path, once)
     }
 
-    fn handle_error(&self, err: ureq::Error) -> String {
-        match err {
-            ureq::Error::Status(401, _) => {
-                "Not signed in, or the token is not valid. Run `verdict login`, or check `VERDICT_TOKEN` if you set it.".into()
-            }
-            ureq::Error::Status(code, resp) => {
-                Self::status_message(code, &resp.into_string().unwrap_or_default())
-            }
-            ureq::Error::Transport(t) => {
-                let host = self.host_only();
-                let lower = t.to_string().to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
-                    format!(
-                        "Could not reach Verdict ({host}): the request timed out. Check your network and try again."
-                    )
-                } else {
-                    format!(
-                        "Could not reach Verdict ({host}). Check your network and try again."
-                    )
-                }
-            }
-        }
-    }
-
-    /// The message for an HTTP error status other than 401, from the body of the answer.
-    fn status_message(code: u16, body: &str) -> String {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(body)
-            && let Some(msg) = v.get("error").and_then(|e| e.as_str())
-        {
-            if let Some(req_id) = v.get("request_id").and_then(|r| r.as_str()) {
-                return format!("{msg} (ref: {req_id})");
-            }
-            return msg.to_string();
-        }
-        format!("The request failed (HTTP {code}). Try again.")
-    }
-
-    /// Ask the server one time if the person approved the sign-in with `device_code`.
+    /// Ask the server if the person approved the sign-in with `device_code`.
     ///
     /// A sign-in that ends on the waitlist gives [`DevicePoll::Waitlisted`], not an error.
-    /// Other HTTP errors give the same messages as [`ApiClient::post_json`].
     pub fn poll_device(&self, device_code: &str) -> Result<DevicePoll, String> {
-        self.validate_token()?;
+        let path = "/v1/auth/device/poll";
         let agent = self.agent();
         let payload = serde_json::json!({ "device_code": device_code }).to_string();
-        match self
-            .build_request(&agent, "POST", "/v1/auth/device/poll")
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_string(&payload)
-        {
-            Ok(resp) => {
-                let v: serde_json::Value = Self::parse_json_response(resp)?;
-                Ok(match waitlist_text(&v) {
-                    Some(text) => DevicePoll::Waitlisted(text),
-                    None => DevicePoll::Answer(v),
-                })
-            }
-            Err(ureq::Error::Status(code, resp)) if code != 401 => {
-                let body = resp.into_string().unwrap_or_default();
-                match serde_json::from_str(&body)
-                    .ok()
-                    .as_ref()
-                    .and_then(waitlist_text)
-                {
-                    Some(text) => Ok(DevicePoll::Waitlisted(text)),
-                    None => Err(Self::status_message(code, &body)),
+        self.request("POST", path, || {
+            let answer = self
+                .build_request(&agent, "POST", path)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_string(&payload);
+            let v: serde_json::Value = match answer {
+                Ok(resp) => read_json(resp)?,
+                Err(ureq::Error::Status(403, resp)) => {
+                    let body = resp.into_string().unwrap_or_default();
+                    let v = serde_json::from_str(&body).unwrap_or_default();
+                    if waitlist_text(&v).is_none() {
+                        return Err(Failure::Final(status_message(403, &body)));
+                    }
+                    v
                 }
-            }
-            Err(e) => Err(self.handle_error(e)),
-        }
-    }
-
-    fn is_transient_error(err: &ureq::Error) -> bool {
-        match err {
-            ureq::Error::Status(code, _) => matches!(code, 429 | 500 | 502 | 503 | 504),
-            ureq::Error::Transport(_) => true,
-        }
-    }
-
-    fn parse_json_response<Resp: DeserializeOwned>(resp: ureq::Response) -> Result<Resp, String> {
-        use std::io::Read;
-        // Read via `into_reader()` rather than `into_string()` so large responses (> 10 MiB,
-        // e.g. full symbol profiles or unpaginated JSON logs) are never truncated or rejected
-        // by ureq's built-in 10 MiB `into_string()` ceiling.
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .read_to_end(&mut buf)
-            .map_err(|_| "The answer from Verdict was not complete. Try again.".to_string())?;
-        serde_json::from_slice(&buf)
-            .map_err(|_| "Verdict sent an answer that the CLI cannot read. Try again.".to_string())
+                Err(e) => return Err(failure("POST", e)),
+            };
+            Ok(match waitlist_text(&v) {
+                Some(text) => DevicePoll::Waitlisted(text),
+                None => DevicePoll::Answer(v),
+            })
+        })
     }
 
     /// Streams a raw response body (for example `GET /v1/jobs/:id/raw-logs/stream` up to 2 GiB)
     /// without buffering the entire body in memory or hitting ureq's 10 MiB `into_string()` cap.
     pub fn get_stream(&self, path: &str) -> Result<ureq::Response, String> {
-        self.validate_token()?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(600))
             .user_agent(concat!("verdict-cli/", env!("CARGO_PKG_VERSION")))
             .build();
-        self.build_request(&agent, "GET", path)
-            .set("Accept", "text/plain")
-            .call()
-            .map_err(|e| self.handle_error(e))
+        self.request("GET", path, || {
+            self.build_request(&agent, "GET", path)
+                .set("Accept", "text/plain")
+                .call()
+                .map_err(|e| failure("GET", e))
+        })
     }
 
     pub fn get_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
-        self.validate_token()?;
         let agent = self.agent();
-        let resp = self
-            .build_request(&agent, "GET", path)
-            .set("Accept", "application/json")
-            .call()
-            .map_err(|e| self.handle_error(e))?;
-        Self::parse_json_response(resp)
+        self.request("GET", path, || self.get_on(&agent, path, None))
     }
 
-    /// GET JSON with automatic backoff retries on transient network / 429 / 500 / 502 / 503 / 504
-    /// or non-JSON gateway HTML responses.
+    fn get_on<Resp: DeserializeOwned>(
+        &self,
+        agent: &ureq::Agent,
+        path: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Resp, Failure> {
+        let mut req = self
+            .build_request(agent, "GET", path)
+            .set("Accept", "application/json");
+        if let Some(timeout) = timeout {
+            req = req.timeout(timeout);
+        }
+        req.call()
+            .map_err(|e| failure("GET", e))
+            .and_then(read_json)
+    }
+
+    /// GET JSON for a status poll: it keeps the connection open for the next poll.
     ///
-    /// The status polls use this function, so it keeps the connection open for the next call.
     /// Only a good reply keeps the connection. If a kept connection fails, the request starts
     /// again immediately on a new connection, and this does not count as a retry.
-    pub fn get_json_with_retry<Resp: DeserializeOwned>(
-        &self,
-        path: &str,
-        max_retries: usize,
-    ) -> Result<Resp, String> {
-        self.validate_token()?;
-        let mut attempt = 0usize;
-        loop {
-            let kept = self.take_poll_agent();
-            let reused = kept.is_some();
-            let agent = kept.unwrap_or_else(|| self.agent());
-            let mut req = self
-                .build_request(&agent, "GET", path)
-                .set("Accept", "application/json");
-            if reused {
-                req = req.timeout(POLL_REUSE_TIMEOUT);
-            }
-            match req.call() {
-                Err(ureq::Error::Transport(_)) if reused => {}
-                Ok(resp) => match Self::parse_json_response(resp) {
-                    Ok(v) => {
-                        *self.poll_agent.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some((agent, SystemTime::now()));
-                        return Ok(v);
-                    }
-                    Err(_) if reused => {}
-                    Err(_) if attempt < max_retries => {
-                        attempt += 1;
-                        let delay_ms = (500u64.saturating_mul(attempt as u64)).min(4_000);
-                        std::thread::sleep(Duration::from_millis(delay_ms));
-                    }
-                    Err(e) => return Err(e),
-                },
-                Err(e) if attempt < max_retries && Self::is_transient_error(&e) => {
-                    attempt += 1;
-                    let delay_ms = (500u64.saturating_mul(attempt as u64)).min(4_000);
-                    std::thread::sleep(Duration::from_millis(delay_ms));
+    pub fn poll_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
+        self.request("GET", path, || {
+            let mut answer = None;
+            if let Some(agent) = self.take_poll_agent() {
+                let reply = self.get_on(&agent, path, Some(POLL_REUSE_TIMEOUT));
+                if !matches!(reply, Err(Failure::Network { .. })) {
+                    answer = Some((agent, reply));
                 }
-                Err(e) => return Err(self.handle_error(e)),
             }
-        }
+            let (agent, reply) = answer.unwrap_or_else(|| {
+                let agent = self.agent();
+                let reply = self.get_on(&agent, path, None);
+                (agent, reply)
+            });
+            let value = reply?;
+            *self.poll_agent.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((agent, SystemTime::now()));
+            Ok(value)
+        })
     }
 
     pub fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -391,16 +394,16 @@ impl ApiClient {
         path: &str,
         body: &Req,
     ) -> Result<Resp, String> {
-        self.validate_token()?;
         let agent = self.agent();
         let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
-        let resp = self
-            .build_request(&agent, "POST", path)
-            .set("Content-Type", "application/json")
-            .set("Accept", "application/json")
-            .send_bytes(&payload)
-            .map_err(|e| self.handle_error(e))?;
-        Self::parse_json_response(resp)
+        self.request("POST", path, || {
+            self.build_request(&agent, "POST", path)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_bytes(&payload)
+                .map_err(|e| failure("POST", e))
+                .and_then(read_json)
+        })
     }
 
     pub fn put_bytes(&self, path: &str, body: &[u8]) -> Result<(), String> {
@@ -487,33 +490,41 @@ impl ApiClient {
     }
 
     fn put_bytes_on(&self, agent: &ureq::Agent, path: &str, body: &[u8]) -> Result<(), String> {
-        self.validate_token()?;
-        let mut attempt = 0usize;
-        loop {
-            match self
-                .build_request(agent, "PUT", path)
+        self.request("PUT", path, || {
+            self.build_request(agent, "PUT", path)
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(body)
-            {
-                Ok(_) => return Ok(()),
-                Err(e) if attempt < 2 && Self::is_transient_error(&e) => {
-                    attempt += 1;
-                    std::thread::sleep(Duration::from_millis(750 * (attempt as u64)));
-                }
-                Err(e) => return Err(self.handle_error(e)),
-            }
-        }
+                .map(|_| ())
+                .map_err(|e| failure("PUT", e))
+        })
+    }
+
+    pub fn patch_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+    ) -> Result<Resp, String> {
+        let agent = self.agent();
+        let payload = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+        self.request("PATCH", path, || {
+            self.build_request(&agent, "PATCH", path)
+                .set("Content-Type", "application/json")
+                .set("Accept", "application/json")
+                .send_bytes(&payload)
+                .map_err(|e| failure("PATCH", e))
+                .and_then(read_json)
+        })
     }
 
     pub fn delete_json<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, String> {
-        self.validate_token()?;
         let agent = self.agent();
-        let resp = self
-            .build_request(&agent, "DELETE", path)
-            .set("Accept", "application/json")
-            .call()
-            .map_err(|e| self.handle_error(e))?;
-        Self::parse_json_response(resp)
+        self.request("DELETE", path, || {
+            self.build_request(&agent, "DELETE", path)
+                .set("Accept", "application/json")
+                .call()
+                .map_err(|e| failure("DELETE", e))
+                .and_then(read_json)
+        })
     }
 }
 
@@ -723,7 +734,7 @@ mod tests {
     }
 
     fn poll(api: &ApiClient) {
-        let v: serde_json::Value = api.get_json_with_retry("/v1/jobs/1", 0).unwrap();
+        let v: serde_json::Value = api.poll_json("/v1/jobs/1").unwrap();
         assert_eq!(v["ok"], true);
     }
 

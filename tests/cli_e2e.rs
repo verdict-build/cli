@@ -202,6 +202,33 @@ fn mock_receipt(id: &str, head: &str, delta: f64) -> Value {
     })
 }
 
+/// The answer of `GET /v1/compare`: a run that was compared, a run of one version, and a failed run.
+fn mock_compare() -> Value {
+    let cases: Vec<Value> = (1..=25)
+        .map(|i| {
+            json!({"name": format!("case{i}"), "candidates": [
+                {"run_id": "run_a", "verdict_label": "Slower", "delta_pct": i, "ci99_low_pct": i, "ci99_high_pct": i, "base_ns": 10.0, "head_ns": 11.0, "rounds": 10},
+                {"run_id": "run_b_2", "base_ns": 12.0, "head_ns": null, "rounds": 10}
+            ]})
+        })
+        .collect();
+    json!({
+        "id": "", "fastest": null,
+        "candidates": [
+            {"run_id": "run_b_2", "label": null, "group": "fast scan", "base_ref": "v2", "head_ref": "", "position": 2, "status": "succeeded",
+                "comparable": false, "reason": "This run measured one version, so it has no change.",
+                "result": {"verdict_label": "Measured", "completed_rounds": 10, "base_median_ms": 900.0, "head_median_ms": 0}},
+            {"run_id": "run_a", "label": "arena", "group": "fast scan", "base_ref": "main", "head_ref": "feat/a", "position": 1, "status": "succeeded",
+                "comparable": true, "reason": null,
+                "result": {"verdict_label": "Faster", "completed_rounds": 10, "delta_pct": -20.0, "ci99_low_pct": -21.0, "ci99_high_pct": -19.0, "base_median_ms": 1000.0, "head_median_ms": 800.0}},
+            {"run_id": "run_x", "label": null, "group": "fast scan", "base_ref": "main", "head_ref": "x", "position": 3, "status": "failed",
+                "comparable": false, "reason": "The candidate has no result.", "result": null}
+        ],
+        "cases": cases,
+        "notes": [{"id": "separate_runs", "title": "These candidates come from different runs", "detail": "Use `verdict bench A B`.", "run_ids": []}]
+    })
+}
+
 fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>, posts: PostLog) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -263,7 +290,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
     }
 
     let req_json: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    if method == "POST" {
+    if method == "POST" || method == "PATCH" {
         posts
             .lock()
             .unwrap()
@@ -276,7 +303,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             json!({
                 "id": "job_mock_01",
                 "status": "queued",
-                "charged_microusd": 0
+                "charged_microusd": 0,
+                "label": req_json["label"],
+                "group": req_json["group"]
             }),
         ),
         ("PUT", "/v1/jobs/job_mock_01/bundle") => {
@@ -301,7 +330,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/receipts/job_mock_01") => (200, mock_receipt("job_mock_01", "opt", -20.0)),
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
-                json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "build_ms": 5.0,
+                json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "dirty": label != "small", "build_ms": 5.0,
                     "status": if ok { "succeeded" } else { "failed" },
                     "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
                     "has_report": ok})
@@ -309,7 +338,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             (
                 200,
                 json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
-                "has_report": false, "created_at": 0, "base_label": "main", "build_base_ms": 5.0, "build_cache_hit": false,
+                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": false,
                 "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
                     candidate("run_many", "small", true),
                     candidate("run_many_2", "big", true),
@@ -427,6 +456,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_cases") => (
             200,
             json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
+                "progress": {"phase": "finalize", "completed_rounds": 10, "total_rounds": 10, "percent": 100, "message": "Round 10/10", "estimate": null},
                 "candidates": [{"id": "run_cases", "ref": "b", "label": "b", "status": "succeeded", "status_reason": "", "has_report": true}]}),
         ),
         ("GET", "/v1/receipts/run_cases") => (
@@ -522,10 +552,58 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             let _ = stream.write_all(&archive[..sent]);
             return;
         }
+        ("GET", p) if p.starts_with("/v1/jobs?") && p.ends_with("&repo=waiting") => (
+            200,
+            json!({"jobs": [
+                {"id": "run_later", "status": "queued", "queue_position": 2, "queue_total": 5, "cores": 1, "created_at": 0,
+                    "candidates": [{"id": "run_later", "label": "a", "status": "queued"}, {"id": "run_later_2", "label": "b", "status": "queued"}]},
+                {"id": "run_now", "status": "running", "queue_position": null, "queue_total": 0, "cores": 1, "created_at": 0, "candidates": []},
+            ], "total": 2, "has_more": false, "next_cursor": null}),
+        ),
+        ("GET", p)
+            if p.starts_with("/v1/jobs?")
+                && p.contains("group=fast%20scan")
+                && !p.contains("cursor=") =>
+        {
+            (
+                200,
+                json!({"jobs": [
+                {"id": "run_named", "status": "queued", "created_at": 0, "cores": 1, "candidates": [], "label": "arena", "group": "fast scan"},
+                {"id": "run_plain", "status": "queued", "created_at": 0, "cores": 1, "candidates": [], "label": null, "group": null}
+            ], "total": 9, "has_more": true, "next_cursor": 5}),
+            )
+        }
+        ("PATCH", "/v1/jobs/run_named") => (
+            200,
+            json!({"id": "run_named", "status": "succeeded", "created_at": 0, "candidates": [],
+                "label": req_json["label"], "group": req_json["group"]}),
+        ),
+        ("GET", "/v1/groups" | "/v1/groups?repo=a%2Fb") => (
+            200,
+            json!({"groups": [{"name": "fast scan", "runs": 3, "repositories": ["a/b", "a/c"], "first_run_at": 0,
+                "last_run_at": NEXT_MONTH_UNIX, "charged_usd": 1.25}]}),
+        ),
+        ("PATCH", "/v1/groups") => (200, json!({"name": req_json["new_name"], "runs": 1})),
+        ("GET", "/v1/compare?run=run_a&run=run_b_2" | "/v1/compare?group=fast%20scan") => {
+            (200, mock_compare())
+        }
+        ("GET", "/v1/compare?group=fast%20scan&baseline=run_a") => {
+            let mut view = mock_compare();
+            view["baseline_run_id"] = json!("run_a");
+            (200, view)
+        }
+        ("GET", "/v1/compare?group=big") => (
+            400,
+            json!({"error": "A comparison can have 50 candidates or fewer, and this one has 51."}),
+        ),
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
         ),
+        // An API without this route answers 404.
+        ("GET", "/v1/queue") if token == TOKEN_PRO => {
+            (200, json!({"free_cores": 12, "waiting_runs": 1}))
+        }
         ("GET", p) if p.starts_with("/v1/jobs/run_missing") => {
             (404, json!({"error": "job not found"}))
         }
@@ -1197,6 +1275,24 @@ fn repo_config_defaults_mounts_and_image() {
     assert_eq!(jobs[0]["build_cmd"], "true");
     assert_eq!(jobs[0]["bench_cmd"], "sh bench.sh");
 
+    // `--mount` replaces the mount of the file with the same target. The files do not mix.
+    fs::create_dir_all(tmp.join("other")).unwrap();
+    fs::write(tmp.join("other/new.json"), "{}").unwrap();
+    let args = ["bench", "main", "--detach", "--mount", "../other:testdata"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    assert!(stderr_of(&out).contains("(2 files)"), "{}", stderr_of(&out));
+    assert!(!stderr_of(&out).contains("../data:testdata"));
+    let sent = sent_jobs(&posts).len();
+    let args = [
+        "bench",
+        "main",
+        "--mount=../other:lib",
+        "--mount=../data:lib",
+    ];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    assert!(err.contains("/other` and `"), "{err}");
+    assert_eq!(sent_jobs(&posts).len(), sent, "nothing was sent");
+
     let image = run_verdict(api, TOKEN_PRO, &repo, &["image"]);
     let text = stdout_of(&image);
     assert!(
@@ -1232,6 +1328,28 @@ fn one_version_runs_without_a_comparison() {
     assert_eq!(job["base_label"], "main");
     assert_eq!(job["candidates"], json!([]));
 
+    // Too few rounds for a result: the warning comes before the run starts.
+    let args = ["bench", "main", "--rounds", "3", "--detach"];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    let place = |part: &str| err.find(part).unwrap_or_else(|| panic!("{part}: {err}"));
+    assert!(place("Use 8 rounds or more") < place("Accepted"));
+    let args = [&args[..], &["--json"]].concat();
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    let queued: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
+    assert!(queued["warning"].as_str().unwrap().contains("3 rounds"));
+    assert_eq!(stderr_of(&out), "");
+    let args = json!({"repo_path": repo, "baseline": "main", "candidates": ["opt"], "rounds": 1});
+    let args = json!({"name": "verdict_bench", "arguments": args});
+    let queued = tool_json(&mcp_exchange(api, TOKEN_PRO, &[(1, "tools/call", args)])[&1]);
+    let warning = queued["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("1 round,") && warning.contains("which version"),
+        "{warning}"
+    );
+    let args = ["bench", "main", "--rounds", "8", "--detach"];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    assert!(!err.contains("rounds or more"), "{err}");
+
     let gate = ["bench", "main", "--fail-on-regression"];
     let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
     assert!(gate.contains("compare two versions"), "{gate}");
@@ -1260,6 +1378,103 @@ fn one_version_runs_without_a_comparison() {
     let raw = json.to_string();
     for part in ["candidate", "comparison", "delta_pct", "\"change\""] {
         assert!(!raw.contains(part), "{part}: {raw}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+/// The runs that the mock API received.
+fn sent_jobs(posts: &PostLog) -> Vec<Value> {
+    let posts = posts.lock().unwrap();
+    let jobs = posts.iter().filter(|(path, _)| path == "/v1/jobs");
+    jobs.map(|(_, body)| body.clone()).collect()
+}
+
+#[test]
+fn equal_versions_all_run_with_their_own_labels() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-control-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+
+    let args = ["bench", "main", "main", "opt", "opt", "main", "--detach"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    let jobs = sent_jobs(&posts);
+    assert_eq!(jobs[0]["base_label"], "main");
+    let sent = jobs[0]["candidates"].as_array().unwrap();
+    let labels: Vec<_> = sent.iter().map(|c| c["label"].as_str().unwrap()).collect();
+    assert_eq!(
+        labels,
+        ["main (control)", "opt", "opt (2)", "main (control 2)"]
+    );
+    assert!(sent.iter().all(|c| c["dirty"] == false));
+    let mut refs: Vec<_> = sent.iter().map(|c| c["ref"].as_str().unwrap()).collect();
+    refs.push(jobs[0]["base_ref"].as_str().unwrap());
+    refs.sort();
+    refs.dedup();
+    assert_eq!(refs.len(), 5, "each version has its own files: {refs:?}");
+    assert!(
+        err.contains("`main (control)` has the same code as `main`"),
+        "{err}"
+    );
+    assert!(!err.contains("only once"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn a_version_that_git_does_not_know_gives_the_next_step() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-git-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    for dir in ["repo/src", "plain", "empty", "parent/probe"] {
+        fs::create_dir_all(tmp.join(dir)).unwrap();
+    }
+    fs::write(tmp.join("plain/a"), "1").unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output();
+        assert!(out.unwrap().status.success());
+    };
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", "../parent/wt", "opt"],
+    );
+    git(&tmp.join("empty"), &["init", "-q"]);
+    let (api, _, posts) = spawn_mock_api();
+    let bench = |dir: &str, version: &str| {
+        let args = ["bench", version, "--bench", "true", "--detach"];
+        stderr_of(&run_verdict(api, TOKEN_PRO, &tmp.join(dir), &args))
+    };
+    for (dir, version, part) in [
+        ("plain", ".", "is not in a Git repository"),
+        ("plain", "main", "run `git init` in it first"),
+        ("repo", "src", "`src` is a folder"),
+        ("repo", "./src", "write `.`."),
+        ("repo/src", "../src", "write `.`."),
+        ("repo", "../plain", "run `git init` in it"),
+        ("repo", "../nope", "The folder `../nope` does not exist"),
+        ("repo", "wt", "/parent/wt`"),
+        ("repo", "nope", "Run `git branch -a`"),
+        ("empty", "main", "has no commit yet"),
+    ] {
+        let err = bench(dir, version);
+        assert!(err.contains(part), "{dir} {version}: {err}");
+        assert!(!err.contains("fatal"), "{err}");
+    }
+    assert!(sent_jobs(&posts).is_empty());
+
+    // Each form that a message names works.
+    git(&tmp.join("plain"), &["init", "-q"]);
+    for (dir, version) in [
+        ("repo", "../plain"),
+        ("repo", "../parent/wt"),
+        ("repo/src", "."),
+        ("empty", "."),
+    ] {
+        let err = bench(dir, version);
+        assert!(err.contains("Packaged"), "{dir} {version}: {err}");
     }
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -1342,6 +1557,14 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         tool_json(&replies[&1])["results"][1]["candidate"]["ref"],
         "big"
     );
+    // The CLI and MCP show which versions had uncommitted changes, also for a failed one.
+    for out in [all, tool_json(&replies[&1])] {
+        let dirty: Vec<_> = (0..3)
+            .map(|i| out["results"][i]["candidate"]["dirty"].clone())
+            .collect();
+        assert_eq!(dirty, [Value::Null, json!(true), json!(true)], "{out}");
+        assert_eq!(out["results"][0]["baseline"]["dirty"], true);
+    }
     let status = tool_json(&replies[&2]);
     assert_eq!(status["status"], "partial");
     assert_eq!(status["candidates"][0]["comparison"]["delta_pct"], -2.0);
@@ -1368,7 +1591,8 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .collect();
         (stderr_of(&out), jobs)
     };
-    // One command is always one run. The names of its versions, the baseline first.
+    // One command is always one run. The names of its versions, the baseline first. The file
+    // `verdict.toml` of this test is not committed, so each label also says that.
     let labels = |jobs: &[Value]| -> String {
         assert_eq!(jobs.len(), 1);
         let candidates = jobs[0]["candidates"].as_array().unwrap();
@@ -1377,6 +1601,7 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .chain(names)
             .collect::<Vec<_>>()
             .join(" ")
+            .replace(" + uncommitted changes", "")
     };
 
     // Without a baseline in the file, the command must name a version.
@@ -1456,8 +1681,11 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     let calls = [call(1, json!({"candidates": ["yyjson"]}))];
     let replies = mcp_exchange(api, TOKEN_PRO, &calls);
     let queued = tool_json(&replies[&1]);
-    assert_eq!(queued["baseline"], "simdjson", "{queued}");
-    assert_eq!(queued["candidate"], "yyjson");
+    assert_eq!(
+        queued["baseline"], "simdjson + uncommitted changes",
+        "{queued}"
+    );
+    assert_eq!(queued["candidate"], "yyjson + uncommitted changes");
 
     let get = |key: &str| {
         stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["config", "get", key]))
@@ -1823,7 +2051,7 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
         })
     );
 
-    // tools/list: the 15 tools, with their titles, hints and input schemas.
+    // tools/list: the 19 tools, with their titles, hints and input schemas.
     let tools = replies[&1]["result"]["tools"].as_array().unwrap();
     let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
@@ -1835,7 +2063,11 @@ fn mcp_server_initializes_lists_tools_and_calls_a_tool() {
             "verdict_bench",
             "verdict_cancel",
             "verdict_checkout",
+            "verdict_compare",
+            "verdict_group_rename",
+            "verdict_groups",
             "verdict_image",
+            "verdict_label",
             "verdict_logs",
             "verdict_plans",
             "verdict_results",
@@ -2141,12 +2373,52 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     let result = tool_json(&replies[&5]);
     assert_eq!(result["comparison"]["verdict"], "No difference");
     assert_eq!(result["profiling"]["runtime"][0]["change"], "new");
-    assert_eq!(result["created_at_iso"], "1970-01-01T00:00:00Z");
+    // One form of the time, and no fields that repeat others.
+    assert_eq!(result["created_at"], 0);
+    for field in ["created_at_iso", "sha256_seal", "bench_cmd_bytes"] {
+        assert!(result.get(field).is_none(), "{field}: {result}");
+    }
     assert_eq!(result["cases"][0]["name"], "BenchmarkRead");
     assert_eq!(result["cases"][0]["speedup_ratio"], 2.0);
     assert_eq!(result["cases"][0]["verdict"], "Faster");
     assert_eq!(result["cases"][1]["verdict"], "No difference");
     assert_eq!(error(6), "No run found with ID `run_missing`.");
+    // The list shows the place of each run that waits.
+    let list = |args: &[&str]| {
+        let args = [&["runs", "--repo", "waiting"], args].concat();
+        stdout_of(&run_verdict(api, TOKEN, Path::new("."), &args))
+    };
+    let text = list(&[]);
+    assert!(text.contains("queued (#2)"), "{text}");
+    let runs: Value = serde_json::from_str(&list(&["--json"])).unwrap();
+    let args = json!({"name": "verdict_runs", "arguments": {"repo": "waiting"}});
+    let from_mcp = tool_json(&mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1]);
+    for out in [runs, from_mcp] {
+        assert_eq!(out["runs"][0]["queue_position"], 2);
+        assert!(out["runs"][1].get("queue_position").is_none());
+    }
+    // `verdict doctor` shows the queue only when the API gives it.
+    let doctor = |token: &str, args: &[&str]| {
+        let args = [&["doctor"], args].concat();
+        stdout_of(&run_verdict(api, token, Path::new("."), &args))
+    };
+    let text = doctor(TOKEN_PRO, &[]);
+    assert!(text.contains("12 cores free, 1 run waits"), "{text}");
+    let out: Value = serde_json::from_str(&doctor(TOKEN_PRO, &["--json"])).unwrap();
+    assert_eq!(out["queue"], json!({"free_cores": 12, "waiting_runs": 1}));
+    assert!(!doctor(TOKEN, &[]).contains("Queue"));
+
+    // The progress stays after the end of the run.
+    let args = json!({"name": "verdict_status", "arguments": {"run_id": "run_cases"}});
+    let status = tool_json(&mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1]);
+    assert_eq!(status["progress"]["percent"], 100);
+    let args = ["status", "run_cases", "--json"];
+    let status = stdout_of(&run_verdict(api, TOKEN, Path::new("."), &args));
+    let status: Value = serde_json::from_str(&status).unwrap();
+    assert_eq!(status["progress"]["completed_rounds"], 10);
+    let args = ["wait", "run_cases"];
+    let err = stderr_of(&run_verdict(api, TOKEN, Path::new("."), &args));
+    assert!(err.contains("run_cases  succeeded"), "{err}");
     assert!(
         requests_with_token(TOKEN)
             .iter()
@@ -2203,6 +2475,30 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         &["status", "run_active", "--json"],
     ));
     assert!(text.contains("\"total_cost_usd\": 4.1"), "{text}");
+    // A filter that finds nothing says why, on stderr, in the JSON and in MCP.
+    let logs = |args: &[&str]| {
+        let args = [&["logs", "run_cases"], args].concat();
+        run_verdict(api, TOKEN, Path::new("/"), &args)
+    };
+    for (args, part) in [
+        (["--grep", "nothing"], "contains `nothing`"),
+        (["--side", "candidate 4"], "There is no candidate 4"),
+        (["--phase", "profile"], "did not ask for a profile"),
+        (["--round", "11"], "ended before round 11"),
+    ] {
+        let out = logs(&args);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(stderr_of(&out).contains(part), "{}", stderr_of(&out));
+        let json = logs(&[&args[..], &["--json"]].concat());
+        let json: Value = serde_json::from_str(&stdout_of(&json)).unwrap();
+        assert!(json["no_output_reason"].as_str().unwrap().contains(part));
+    }
+    let args = json!({"run_id": "run_cases", "side": "candidate 4", "phase": "bench"});
+    let args = call("verdict_logs", args);
+    let reply = &mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1];
+    let reason = tool_json(reply)["no_output_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("There is no candidate 4"));
+
     let out = run_verdict(
         api,
         TOKEN,
@@ -2359,4 +2655,205 @@ fn a_run_keeps_files_and_the_user_gets_them() {
     );
     assert_eq!(replies[&2]["result"]["isError"], true);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn runs_have_labels_and_groups() {
+    let (api, _, posts) = spawn_mock_api();
+    let dir = std::env::temp_dir().join(format!("verdict-e2e-labels-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    init_bench_repo(&dir);
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, &dir, args);
+    let last = || posts.lock().unwrap().last().cloned().unwrap();
+    let names = ["--label", "arena, try 2", "--group", "fast scan"];
+
+    let out = run(&[&["bench", "main", "opt", "--detach"], &names[..]].concat());
+    let text = stdout_of(&out);
+    assert!(
+        text.contains("Label       arena, try 2\nGroup       fast scan\n"),
+        "{text}{}",
+        stderr_of(&out)
+    );
+    assert!(
+        stderr_of(&out).contains("Label: arena, try 2 · Group: fast scan"),
+        "{}",
+        stderr_of(&out)
+    );
+    let (path, body) = posts.lock().unwrap()[0].clone();
+    assert_eq!(path, "/v1/jobs");
+    let tree = body["base_tree_sha"].as_str().unwrap();
+    assert!(
+        tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()),
+        "{tree}"
+    );
+    assert_eq!(
+        (&body["label"], &body["group"]),
+        (&json!("arena, try 2"), &json!("fast scan"))
+    );
+    let out = run(&[&["bench", "main", "opt", "--detach", "--json"], &names[..]].concat());
+    let started: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(started["group"], "fast scan");
+    run(&["bench", "main", "opt", "--detach"]);
+    assert!(last().1["label"].is_null());
+
+    // The list shows the names only for a run that has them.
+    let text = stdout_of(&run(&["runs", "--group", "fast scan"]));
+    assert_eq!(text.matches("Label:").count(), 1, "{text}");
+    assert!(
+        text.contains("  Label: arena · Group: fast scan\n"),
+        "{text}"
+    );
+    let list: Value =
+        serde_json::from_slice(&run(&["runs", "--group", "fast scan", "--json"]).stdout).unwrap();
+    assert_eq!(list["runs"][0]["label"], "arena");
+
+    // A missing field stays the same, and `null` removes the value.
+    let text = stdout_of(&run(&["label", "run_named", "new text"]));
+    assert_eq!(text, "Run run_named: Label: new text\n");
+    assert_eq!(last().1, json!({"label": "new text"}));
+    run(&["label", "run_named", "--clear", "--group", "g"]);
+    assert_eq!(last().1, json!({"label": null, "group": "g"}));
+    let text = stdout_of(&run(&["label", "run_named", "--clear-group"]));
+    assert_eq!(last().1, json!({"group": null}));
+    assert_eq!(text, "Run run_named: no label and no group\n");
+    for wrong in [
+        &["label", "run_named"][..],
+        &["label", "run_named", "x", "--clear"],
+        &["label", "run_named", "--group", "g", "--clear-group"],
+    ] {
+        assert_eq!(run(wrong).status.code(), Some(2), "{wrong:?}");
+    }
+    assert!(stderr_of(&run(&["label", "run_missing", "x"])).contains("not found"));
+
+    let text = stdout_of(&run(&["groups", "--repo", "a/b"]));
+    assert!(
+        text.contains("fast scan  3     2027-01-01  $1.25"),
+        "{text}"
+    );
+    let text = stdout_of(&run(&["groups", "rename", "fast scan", "scan"]));
+    assert_eq!(text, "The group `scan` has 1 run.\n");
+    assert_eq!(
+        last(),
+        (
+            "/v1/groups".into(),
+            json!({"name": "fast scan", "new_name": "scan"})
+        )
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compare_shows_runs_side_by_side() {
+    let (api, _, _) = spawn_mock_api();
+    let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, Path::new("/"), args);
+    let text = stdout_of(&run(&["compare", "run_a", "run_b_2"]));
+    assert_eq!(text, stdout_of(&run(&["compare", "--group", "fast scan"])));
+    let row = |start: &str| {
+        let line = text.lines().find(|l| l.starts_with(start));
+        line.unwrap_or_else(|| panic!("{start}: {text}"))
+    };
+    assert!(row("Total").contains("20.0% faster") && row("Total").ends_with("900.00 ms"));
+    assert!(row("99% range").contains("-21.0% to -19.0%"));
+    assert!(row("case25 ").contains("25.0% slower") && row("case25 ").ends_with("12.0 ns"));
+    row("- These candidates come from different runs.");
+    row("- run_x (failed): ");
+    row("- run_b_2 (succeeded): This run measured one version");
+    // The label of a run does not describe the version that its chosen baseline replaced.
+    let chosen = run(&["compare", "--group", "fast scan", "--baseline", "run_a"]);
+    let chosen = stdout_of(&chosen);
+    assert!(
+        chosen.lines().next().unwrap().contains("feat/a"),
+        "{chosen}"
+    );
+
+    let view: Value =
+        serde_json::from_slice(&run(&["compare", "run_a", "run_b_2", "--json"]).stdout).unwrap();
+    assert_eq!(view, mock_compare());
+    let csv = run(&["compare", "--group", "fast scan", "--csv"]);
+    assert!(stdout_of(&csv).starts_with("case,unit,arena baseline,arena,arena change_pct,"));
+    assert_eq!(stdout_of(&csv).lines().count(), 27);
+    let total = "(total),ns,1000000000,800000000,-20,-21,-19,Faster,900000000,,,,,\n";
+    assert!(stdout_of(&csv).contains(total), "{}", stdout_of(&csv));
+    assert!(stderr_of(&csv).contains("run_x (failed)"));
+
+    assert_eq!(run(&["compare"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["compare", "run_a", "--group", "g"]).status.code(),
+        Some(2)
+    );
+    assert!(stderr_of(&run(&["compare", "--group", "big"])).contains("50 candidates or fewer"));
+}
+
+#[test]
+fn mcp_labels_groups_and_compares_runs() {
+    let (api, _, posts) = spawn_mock_api();
+    let call = |id, name: &str, arguments: Value| {
+        (
+            id,
+            "tools/call",
+            json!({"name": name, "arguments": arguments}),
+        )
+    };
+    let replies = mcp_exchange(
+        api,
+        TOKEN_PRO,
+        &[
+            call(
+                1,
+                "verdict_compare",
+                json!({"run_ids": ["run_a", "run_b_2"]}),
+            ),
+            call(
+                2,
+                "verdict_compare",
+                json!({"group": "fast scan", "cases": true}),
+            ),
+            call(3, "verdict_compare", json!({})),
+            call(4, "verdict_groups", json!({"repo": "a/b"})),
+            call(
+                5,
+                "verdict_label",
+                json!({"run_id": "run_named", "label": "", "group": "g"}),
+            ),
+            call(6, "verdict_runs", json!({"group": "fast scan"})),
+            call(7, "verdict_group_rename", json!({"name": "x"})),
+            call(
+                8,
+                "verdict_compare",
+                json!({"group": "fast scan", "baseline": "run_a"}),
+            ),
+        ],
+    );
+    let short = tool_json(&replies[&1]);
+    assert_eq!(short["cases"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        (&short["cases"][0]["name"], &short["cases_total"]),
+        (&json!("case25"), &json!(25))
+    );
+    assert_eq!(tool_json(&replies[&2]), mock_compare());
+    assert_eq!(replies[&3]["result"]["isError"], true);
+    assert_eq!(tool_json(&replies[&4])["groups"][0]["runs"], 3);
+    let labelled = tool_json(&replies[&5]);
+    assert_eq!(
+        (labelled.get("label"), &labelled["group"]),
+        (None, &json!("g"))
+    );
+    let runs = tool_json(&replies[&6]);
+    assert_eq!(runs["runs"][0]["label"], "arena");
+    assert!(
+        runs["how_to_read_more"]
+            .as_str()
+            .unwrap()
+            .contains("group=\"fast scan\"")
+    );
+    assert_eq!(replies[&7]["result"]["isError"], true);
+    assert_eq!(tool_json(&replies[&8])["baseline_run_id"], "run_a");
+    let posts = posts.lock().unwrap();
+    assert_eq!(
+        *posts,
+        [(
+            "/v1/jobs/run_named".to_string(),
+            json!({"label": null, "group": "g"})
+        )]
+    );
 }

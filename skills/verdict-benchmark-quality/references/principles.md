@@ -37,7 +37,7 @@ Verdict times the whole command. This includes start-up, imports, reading the in
 | The input is a constant, so the compiler does the work in advance. | The time for each operation falls when you add iterations. | Read the input at run time and change it between iterations. |
 | One iteration changes the input of the next. For example, a sort gets a sorted array, or a database grows. | Later iterations or rounds have a different speed. | Restore the input before each operation. Start each round from a clean copy. |
 | A request fails, and a failure is fast. | A large speedup that you did not expect. | Check the result and count the errors. |
-| A change moves other code to a different place in memory, which [changes its speed](https://doi.org/10.1145/1508244.1508275). | Code that you did not edit gets faster or slower. | In native code, trust a change below about 2% only when a profile explains it. |
+| A change moves other code to a different place in memory, which [changes its speed](https://doi.org/10.1145/1508244.1508275). | Code that you did not edit gets faster or slower. | Short cases can move by several percent. Look at the number of instructions, and make the case longer. In Go, compare with [several orders of the functions](https://verdict.build/docs/benchmarks/go#order-of-the-functions). |
 
 ## Get a clear result
 

@@ -18,12 +18,12 @@ Do not change files while you assess the benchmarks. Ask the user before you cha
 
 A run has two commands, `build` and `bench`.
 
-1. **`build` prepares the code.** It runs once for each version, and its time does not count. Compile, install packages and create input files here. If there is nothing to prepare, leave it empty. It must also work without a cache.
+1. **`build` prepares the code.** It runs once for each version. Its time is not part of the result, but it costs the same per minute as the rounds. Compile, install packages and create input files here. If there is nothing to prepare, leave it empty. It must also work without a cache.
 2. **`bench` runs the benchmark.** It runs once for each version in every round. Verdict times the whole command, from the start of the process to its end. The version that goes first changes from round to round.
 
 The default of 10 rounds is a good number. A 99% range needs at least 8. Each version keeps its folder during the run, so a file that one round writes is still there in the next round.
 
-You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time.
+You can also ask for a profile. `--profile runtime` shows how much of the time is spent in your code, in the kernel, and waiting. `--profile symbols` runs `bench` once more after the rounds, and lists the functions that use the most CPU time. This extra run also costs the same per minute.
 
 ## Read the run data
 
@@ -44,15 +44,16 @@ A good benchmark meets the first 7 criteria. If it misses one of them, the resul
 | 6 | A round takes 1 to 5 seconds. | Time three rounds on your computer, then one round on Verdict with `--rounds 1`. The two can be very different. | Change the number of iterations. Use longer rounds for the JVM and .NET, because they start slowly. Check that `build` and 20 rounds fit in the time limit of the plan. |
 | 7 | It works on a clean copy of the repository. | Clone the repository into a new folder, and run only `build` and `bench`. | Put every manual step into one of the two commands. See [Problems on the first run](#problems-on-the-first-run). |
 | 8 | The profile shows the names of the project's functions. | Run with `--profile symbols` and look for them. | Do not strip the binary. Some languages need an extra setting, which is in the language guide. If all the time shows under `main`, call the code through a small function that the compiler does not inline. |
-| 9 | It uses as many threads as it has cores. | Find out how the program chooses the number of threads. | Set the number in `bench`, to the same value as `cores` in the Verdict config. |
+| 9 | It uses as many threads as it has cores. | Find out how the program chooses the number of threads. | Set the number in `bench`, to the same value as `cores` in the Verdict config. Use the smallest number of cores that the program uses, because each core costs credits. |
 | 10 | Other people can run it and understand the output. | Is there one command to run it locally? Does it print one line for each case? | Add the command, and write one line about what each case measures. |
 
 ### Problems on the first run
 
-Three things often go wrong when a benchmark runs on Verdict for the first time:
+Four things often go wrong when a benchmark runs on Verdict for the first time:
 
 - **A file is missing.** Verdict uploads the files that are in Git, and leaves out the files that Git ignores. It also uploads new files that are not in Git yet, unless they look like a secret, such as `.env`, a key or `.npmrc`. If your commands need such a file, and it holds no secrets, commit it. You can also add a pattern with `!` to `exclude` in the config file, for example `"!/.env"`.
 - **The two versions have different benchmarks.** Each version runs its own copy. If you change the benchmark and the code at the same time, you cannot tell which one made the difference. Merge the new benchmark first. You can also compare with a worktree of the baseline that has a copy of it.
+- **The filter matches no case.** You then see the error only after the build. Check the filter on the first line of `build`, for example `grep -rq 'func BenchmarkParse(' . || { echo 'no such benchmark'; exit 1; }`. The run then stops early and costs little.
 - **The benchmark tests the wrong code.** It must load the code from the repository, and not a package that is already installed.
 
 ## Reference files

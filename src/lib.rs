@@ -4,15 +4,19 @@
 pub mod api;
 pub mod artifacts;
 pub mod bundle;
+pub mod compare;
 pub mod config;
 pub mod details;
 pub mod local_run;
+pub mod log_hint;
 pub mod mcp;
 pub mod mcp_install;
 pub mod output;
+pub mod retry;
 pub mod skills;
 pub mod suite;
 pub mod update;
+pub mod versions;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -22,6 +26,23 @@ pub const BILLING_PAGE_URL: &str = "https://verdict.build/dashboard/billing";
 /// The same text that the API gives for a billing change while paid plans are closed.
 pub const PAID_PLANS_CLOSED: &str = "Paid plans are not available yet.";
 
+/// Fewer rounds than this give no 99% range, so the result has no direction.
+pub const MIN_ROUNDS: u32 = 8;
+
+/// The warning for a run with too few rounds. The CLI and MCP show it before the run costs money.
+pub fn few_rounds_warning(rounds: u32, one_version: bool) -> Option<String> {
+    let missing = match one_version {
+        true => "show the 99% range of the time",
+        false => "say which version is faster",
+    };
+    let s = if rounds == 1 { "" } else { "s" };
+    (rounds < MIN_ROUNDS).then(|| {
+        format!(
+            "This run has {rounds} round{s}, so Verdict cannot {missing}. Use {MIN_ROUNDS} rounds or more for a result."
+        )
+    })
+}
+
 /// Commands longer than this byte length are summarized in `--json` outputs unless
 /// `--full-commands` is passed. Every result repeats its commands, so a long script would
 /// fill the context of an agent.
@@ -29,23 +50,21 @@ pub const INLINE_CMD_MAX_BYTES: usize = 300;
 const INLINE_CMD_PREVIEW_BYTES: usize = 120;
 
 /// Format `build_cmd` or `bench_cmd` for JSON output. Short commands (`<= 300` bytes) or
-/// `--full-commands` are returned verbatim. Long commands return an explicit preview plus
-/// byte length and SHA-256 so callers can verify identity without blowing out context.
-pub fn format_command_field(cmd: &str, full_commands: bool) -> (String, Option<(usize, String)>) {
+/// `--full-commands` are returned verbatim. The preview of a long command says that it is
+/// shortened, and `full_option` tells the reader how to get all of it.
+pub fn format_command_field(cmd: &str, full_commands: bool, full_option: &str) -> String {
     if full_commands || cmd.len() <= INLINE_CMD_MAX_BYTES {
-        return (cmd.to_string(), None);
+        return cmd.to_string();
     }
     let total = cmd.len();
-    let sha = update::sha256_hex(cmd.as_bytes());
     let mut cut = INLINE_CMD_PREVIEW_BYTES.min(total);
     while cut > 0 && !cmd.is_char_boundary(cut) {
         cut -= 1;
     }
-    let preview = format!(
-        "{}\n... [truncated: showing {cut} of {total} bytes; pass `--full-commands` for the full text]",
+    format!(
+        "{}\n... [truncated: showing {cut} of {total} bytes; pass `{full_option}` for the full text]",
         &cmd[..cut]
-    );
-    (preview, Some((total, sha)))
+    )
 }
 
 /// The text inside a `=== ... ===` header line of the run log.
@@ -256,7 +275,7 @@ pub fn is_final(job: &Value) -> bool {
     )
 }
 
-/// The progress of an active run for JSON output, with the cost in USD.
+/// The progress of a run for JSON output, with the cost in USD. A finished run has its end state.
 pub fn progress_json(job: &Value) -> Option<Value> {
     let mut progress = job["progress"].as_object()?.clone();
     if let Some(estimate) = progress.remove("estimate").filter(Value::is_object) {
@@ -296,6 +315,19 @@ pub fn candidate_name(view: &Value) -> &str {
             .filter(|text| !text.is_empty())
     };
     text("label").or_else(|| text("ref")).unwrap_or_default()
+}
+
+/// Marks each version of a result that had changes that are not in its commit.
+pub fn add_dirty(out: &mut Value, view: &Value) {
+    let sides = [
+        ("baseline", &view["base_dirty"]),
+        ("candidate", &view["candidate"]["dirty"]),
+    ];
+    for (side, dirty) in sides {
+        if dirty == true && out[side].is_object() {
+            out[side]["dirty"] = json!(true);
+        }
+    }
 }
 
 /// The ID of the report of a view, or `None` when the view has no report. It is the ID of the
@@ -349,19 +381,14 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
 }
 
 /// The fields of a result that are the same for all candidates of a run.
-const RUN_FIELDS: [&str; 13] = [
+const RUN_FIELDS: [&str; 8] = [
+    "label",
+    "group",
     "bench_cmd",
-    "bench_cmd_bytes",
-    "bench_cmd_sha256",
-    "bench_cmd_truncated",
     "build_cmd",
-    "build_cmd_bytes",
-    "build_cmd_sha256",
-    "build_cmd_truncated",
     "hardware",
     "image_version",
     "created_at",
-    "created_at_iso",
     "logs_truncated",
 ];
 
@@ -382,6 +409,7 @@ pub fn several_results(
         "baseline": text("base_label").or_else(|| text("base_ref")),
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
     });
+    compare::add_names(&mut out, job);
     if let Some(id) = job["id"].as_str() {
         out["comparison_url"] = json!(run_url(id));
     }
@@ -393,6 +421,7 @@ pub fn several_results(
                 "candidate": {"ref": candidate_name(view), "commit": candidate["commit_sha"]},
                 "status": view["status"],
             });
+            add_dirty(&mut row, view);
             if view["status"] != "succeeded" {
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);
@@ -1287,20 +1316,21 @@ BenchA 11 ns/op
 
     #[test]
     fn format_command_field_summarizes_long_scripts_and_preserves_short_ones() {
-        let (short, meta) = format_command_field("make bench", false);
-        assert_eq!(short, "make bench");
-        assert!(meta.is_none());
+        let option = "--full-commands";
+        assert_eq!(
+            format_command_field("make bench", false, option),
+            "make bench"
+        );
 
         let big = "echo hello\n".repeat(200);
-        let (preview, meta) = format_command_field(&big, false);
-        assert!(preview.contains("--full-commands"));
-        let (bytes, sha) = meta.unwrap();
-        assert_eq!(bytes, big.len());
-        assert_eq!(sha.len(), 64);
-
-        let (full, meta2) = format_command_field(&big, true);
-        assert_eq!(full, big);
-        assert!(meta2.is_none());
+        let preview = format_command_field(&big, false, option);
+        assert!(
+            preview.ends_with(
+                "[truncated: showing 120 of 2200 bytes; pass `--full-commands` for the full text]"
+            ),
+            "{preview}"
+        );
+        assert_eq!(format_command_field(&big, true, option), big);
     }
 }
 

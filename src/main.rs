@@ -15,19 +15,22 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    DiffTarget, MountSpec, VersionSource, create_clean_bundle, parse_config_mount,
-    parse_diff_target, parse_mount_spec,
+    DiffTarget, MountSpec, PackedVersion, VersionSource, check_mounts, create_clean_bundle,
+    parse_config_mount, parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
 use verdict_cli::local_run::{
     TempWorkspace, detect_local_cpu_model, local_host_warning, run_local,
 };
+use verdict_cli::log_hint::empty_log_reason;
 use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
+use verdict_cli::retry::{self, Retry};
 use verdict_cli::update::{self, UpdateOptions};
+use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
 use verdict_cli::{
-    PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
-    run_url,
+    MIN_ROUNDS, PROFILE_MISSING, errln, errp, few_rounds_warning, is_about_benchmark, is_advice,
+    is_final, outln, outp, run_status, run_url,
 };
 
 const CLI_VERSION: &str = concat!(
@@ -37,6 +40,8 @@ const CLI_VERSION: &str = concat!(
     ")"
 );
 const DEFAULT_API_URL: &str = "https://api.verdict.build";
+
+mod compare_table;
 
 #[derive(Parser)]
 #[command(
@@ -49,9 +54,6 @@ struct Cli {
     /// Override the API endpoint.
     #[arg(long, env = "VERDICT_API_URL", hide = true)]
     api_url: Option<String>,
-    /// Override the upload endpoint.
-    #[arg(long, env = "VERDICT_WORKER_UPLOAD_URL", hide = true)]
-    worker_upload_url: Option<String>,
     /// Use the repository in this folder instead of the current one.
     #[arg(
         short = 'C',
@@ -89,7 +91,7 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main main feat                       Also a control: the second main shows the noise\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
         /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree. Without it, Verdict runs the baseline and the candidates of `verdict.toml`.
@@ -107,7 +109,7 @@ enum Cmd {
             conflicts_with = "base"
         )]
         named: Vec<String>,
-        /// Command that prepares your code. It runs once for each version and is not timed. Default: `build` in `verdict.toml`.
+        /// Command that prepares your code. It runs once for each version, before the rounds. Its time is not part of the result, but you pay for it as for the rounds. Default: `build` in `verdict.toml`.
         #[arg(help_heading = "Build and benchmark", long)]
         build: Option<String>,
         /// Read the build command from this file.
@@ -129,7 +131,7 @@ enum Cmd {
             conflicts_with = "bench"
         )]
         bench_file: Option<PathBuf>,
-        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once.
+        /// Copy a local file or folder into each version, for example `../data:testdata`. You can use this option more than once, with another target each time. It replaces the mount of `verdict.toml` with the same target.
         #[arg(
             help_heading = "Build and benchmark",
             long = "mount",
@@ -150,13 +152,13 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
-        /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
+        /// How many physical cores each run gets. Use the smallest number that your program uses, because you pay for each core during the whole run. Default: `cores` in `verdict.toml`, or 1.
         #[arg(help_heading = "Measurement", long)]
         cores: Option<u32>,
-        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function.
+        /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function. `symbols` runs the benchmark one more time for each version, and you pay for this time as for the rounds.
         #[arg(help_heading = "Measurement", long)]
         profile: Option<String>,
         /// Build everything again, without the build cache.
@@ -177,9 +179,15 @@ enum Cmd {
         /// Show the output of your build and benchmark while they run.
         #[arg(help_heading = "How to run", long, short)]
         follow: bool,
-        /// Name of the repository in your list of runs. Default: the name of the folder.
+        /// Name of the repository in your list of runs. The name also selects the build cache, so use the same name for the same project. Default: the name of the folder.
         #[arg(help_heading = "Result", long)]
         repo: Option<String>,
+        /// A short text for this run, for example what you try. You see it in the list of runs. To change it later, use `verdict label`.
+        #[arg(help_heading = "Result", long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Put this run in a group, for example one group for each task. To compare all runs of a group, use `verdict compare --group`.
+        #[arg(help_heading = "Result", long, value_name = "NAME")]
+        group: Option<String>,
         /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
         #[arg(help_heading = "Result", long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
@@ -243,6 +251,63 @@ enum Cmd {
         /// Show only the runs with this status: `queued`, `running`, `succeeded`, `failed` or `cancelled`.
         #[arg(long)]
         status: Option<String>,
+        /// Show only the runs of this group.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+    },
+    /// Compare the results of several runs in one table.
+    #[command(
+        after_help = "Without `--baseline`, each column shows the change against the baseline of its own run. Different runs do not share rounds, so do not compare two columns by their size.\n\nWith `--baseline`, all columns show the change against that version. Verdict connects two runs through the baseline that both measured, so their baselines, commands and machines must be the same. For the best answer, put the versions in one run: `verdict bench A B`.\n\nExamples:\n  verdict compare run_9f0d39a5c5 run_1b2c3d4e5f      Two runs, with all their candidates\n  verdict compare run_9f0d39a5c5_2 run_1b2c3d4e5f    Only the second candidate of the first run\n  verdict compare --group faster-scan                All runs of a group\n  verdict compare --group faster-scan --baseline run_9f0d39a5c5    All results against one version\n  verdict compare --group faster-scan --csv          A table for a spreadsheet"
+    )]
+    Compare {
+        /// The IDs of the runs, or of single candidates.
+        #[arg(
+            value_name = "RUN_ID",
+            required_unless_present = "group",
+            conflicts_with = "group"
+        )]
+        run_ids: Vec<String>,
+        /// Compare all runs of this group, the oldest first.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
+        /// Show all results against this version: the ID of a run, or of a candidate in the comparison.
+        #[arg(long, value_name = "RUN_ID")]
+        baseline: Option<String>,
+        /// Print the table as CSV. Times are in nanoseconds.
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Change the label or the group of a run.
+    #[command(
+        after_help = "Examples:\n  verdict label run_9f0d39a5c5 \"arena, second try\"      Set the label\n  verdict label run_9f0d39a5c5 --group faster-scan      Put the run in a group\n  verdict label run_9f0d39a5c5 --clear --clear-group    Remove both"
+    )]
+    Label {
+        /// Run ID, for example `run_9f0d39a5c5`.
+        run_id: String,
+        /// The new label.
+        #[arg(
+            conflicts_with = "clear",
+            required_unless_present_any = ["group", "clear", "clear_group"]
+        )]
+        text: Option<String>,
+        /// Put the run in this group. A new name makes a new group.
+        #[arg(long, value_name = "NAME", conflicts_with = "clear_group")]
+        group: Option<String>,
+        /// Remove the label.
+        #[arg(long)]
+        clear: bool,
+        /// Take the run out of its group.
+        #[arg(long)]
+        clear_group: bool,
+    },
+    /// List your groups of runs, or rename one.
+    #[command(args_conflicts_with_subcommands = true)]
+    Groups {
+        /// Show only the groups with runs of this repository, and count only these runs.
+        #[arg(long, value_name = "NAME")]
+        repo: Option<String>,
+        #[command(subcommand)]
+        action: Option<GroupsCmd>,
     },
     /// Show the result of a finished run.
     Results {
@@ -461,6 +526,19 @@ enum Cmd {
 }
 
 #[derive(Subcommand)]
+enum GroupsCmd {
+    /// Give a group another name. If the new name exists, the two groups become one.
+    Rename {
+        /// The name of the group now.
+        #[arg(value_name = "OLD")]
+        old: String,
+        /// The new name.
+        #[arg(value_name = "NEW")]
+        new: String,
+    },
+}
+
+#[derive(Subcommand)]
 enum ConfigCmd {
     /// Show all settings.
     List,
@@ -569,7 +647,7 @@ enum SkillCmd {
     },
 }
 
-fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
+fn resolve_client(cli: &Cli) -> Result<ApiClient, String> {
     let explicit_tok = cli
         .token
         .as_deref()
@@ -594,11 +672,7 @@ fn resolve_client(cli: &Cli) -> Result<(ApiClient, Option<String>), String> {
         })
         .unwrap_or_else(|| DEFAULT_API_URL.into());
     let tok = explicit_tok.or_else(|| saved.as_ref().map(|c| c.api_token.clone()));
-    let upload = cli
-        .worker_upload_url
-        .clone()
-        .or_else(|| saved.and_then(|c| c.worker_upload_url));
-    Ok((ApiClient::new(&url, tok), upload))
+    Ok(ApiClient::new(&url, tok))
 }
 
 fn format_with_commas(whole: u64) -> String {
@@ -1019,7 +1093,7 @@ fn try_open_browser(url: &str) {
 /// The client for a public answer. It uses the sign-in only if there is one.
 fn client_without_sign_in(cli: &Cli) -> ApiClient {
     match resolve_client(cli) {
-        Ok((api, _)) => api,
+        Ok(api) => api,
         Err(_) => {
             let base = cli.api_url.as_deref().unwrap_or(DEFAULT_API_URL);
             ApiClient::new(base, None)
@@ -1089,7 +1163,9 @@ fn friendly_stop_reason(raw: &str) -> String {
         "spend_cap_reached" => "Spending limit (`--max-usd`) reached".into(),
         "out_of_credits" => "Out of credits (see `verdict balance`)".into(),
         "user_cancelled" | "cancelled" => "Cancelled by user".into(),
-        "upload_timeout" => "Code upload did not complete in time (not charged)".into(),
+        "upload_failed" => {
+            "The files did not arrive, so the run did not start (not charged)".into()
+        }
         "free_timeout" => "Time limit of your plan reached (see `verdict plans`)".into(),
         "worker_lost" => {
             "Interrupted by an infrastructure issue (not charged, run it again)".into()
@@ -1129,14 +1205,17 @@ fn sanitize_run_json(j: &Value) -> Value {
         "rounds": j["rounds"],
         "cost_usd": cost_usd,
         "created_at": j["created_at"],
-        "created_at_iso": j["created_at"].as_i64().map(verdict_cli::iso_utc),
     });
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
     }
+    if let Some(pos) = j["queue_position"].as_u64() {
+        obj["queue_position"] = json!(pos);
+    }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
+    verdict_cli::compare::add_names(&mut obj, j);
     verdict_cli::add_candidates(&mut obj, j, friendly_stop_reason);
     obj
 }
@@ -1152,6 +1231,8 @@ fn run(cli: Cli) -> Result<(), String> {
         std::env::set_current_dir(dir)
             .map_err(|e| format!("Could not open the directory `{}`: {e}", dir.display()))?;
     }
+    let is_mcp = matches!(cli.cmd, Cmd::Mcp { .. }) || verdict_cli::api::started_by_mcp();
+    retry::show_waits(!cli.quiet && !is_mcp);
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let repo_root = resolve_repo_root(&cwd);
     match &cli.cmd {
@@ -1327,7 +1408,7 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Cmd::Login { no_browser } => {
-            let (api, upload) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let start: Value = api.post_json("/v1/auth/device/start", &json!({}))?;
             let uri = start["verification_uri"].as_str().unwrap_or("");
             let complete_uri = start["verification_uri_complete"]
@@ -1362,7 +1443,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         let email = poll["user"]["email"].as_str().unwrap_or("").to_string();
                         let creds = Credentials {
                             api_url: api.base_url.clone(),
-                            worker_upload_url: upload,
                             api_token: tok,
                             user_login: login.clone(),
                         };
@@ -1388,7 +1468,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Whoami => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let me: Value = api.get_json("/v1/me")?;
             if as_json {
                 outln!("{}", serde_json::to_string_pretty(&me).unwrap());
@@ -1465,13 +1545,15 @@ fn run(cli: Cli) -> Result<(), String> {
             all,
             repo,
             status,
+            group,
         } => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             if !*all && *limit == 0 {
                 return Err("Invalid `--limit 0`: use at least 1, or pass `--all`.".into());
             }
-            let filters = verdict_cli::runs_filter_query(repo.as_deref(), status.as_deref())?;
+            let filters = verdict_cli::runs_filter_query(repo.as_deref(), status.as_deref())?
+                + &verdict_cli::compare::group_filter(group.as_deref());
             let target = if *all { usize::MAX } else { *limit as usize };
             let mut jobs: Vec<Value> = Vec::new();
             let mut cursor: Option<u64> = None;
@@ -1535,6 +1617,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let id = j["id"].as_str().unwrap_or("-");
                 let views = verdict_cli::result_views(j);
                 let result = match views.as_slice() {
+                    _ if j["queue_position"].is_u64() => {
+                        format!("queued (#{})", j["queue_position"])
+                    }
                     [view] => run_result(view),
                     _ if run_status(j) == "succeeded" => format!("{} candidates", views.len()),
                     _ => run_status(j).to_string(),
@@ -1543,9 +1628,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 let cost = fmt_usd(j["charged_microusd"].as_i64().unwrap_or(0));
                 let report = report_link(j).unwrap_or_else(|| "-".into());
                 outln!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
+                if let Some(names) = compare_table::names_line(j) {
+                    outln!("  {names}");
+                }
                 if views.len() > 1 && j["status"] == "succeeded" {
                     for view in &views {
-                        let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
+                        let name = short_label(verdict_cli::candidate_name(view), 26);
                         outln!("  {name:<26} {}", run_result(view));
                     }
                 }
@@ -1562,6 +1650,90 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Cmd::Compare {
+            run_ids,
+            group,
+            baseline,
+            csv,
+        } => {
+            let mut ids = run_ids.iter().chain(baseline);
+            if let Some(id) = ids.find(|id| !is_valid_run_id(id)) {
+                return Err(format!("Invalid run ID `{id}`."));
+            }
+            let path =
+                verdict_cli::compare::compare_path(run_ids, group.as_deref(), baseline.as_deref())?;
+            let api = resolve_client(&cli)?;
+            let view: Value = api.get_json(&path)?;
+            if *csv {
+                outln!("{}", verdict_cli::compare::csv(&view));
+                errp!("{}", compare_table::remarks(&view));
+            } else if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&view).unwrap());
+            } else {
+                outp!("{}", compare_table::comparison(&view, terminal_size().0));
+            }
+            Ok(())
+        }
+        Cmd::Label {
+            run_id,
+            text,
+            group,
+            clear,
+            clear_group,
+        } => {
+            if !is_valid_run_id(run_id) {
+                return Err("Invalid run ID.".into());
+            }
+            let mut change = json!({});
+            for (key, value, remove) in [("label", text, clear), ("group", group, clear_group)] {
+                if value.is_some() || *remove {
+                    change[key] = json!(value);
+                }
+            }
+            let api = resolve_client(&cli)?;
+            let job: Value = api
+                .patch_json(&format!("/v1/jobs/{run_id}"), &change)
+                .map_err(|e| verdict_cli::run_error(run_id, e))?;
+            if cli.json {
+                outln!(
+                    "{}",
+                    serde_json::to_string_pretty(&sanitize_run_json(&job)).unwrap()
+                );
+            } else {
+                let names = compare_table::names_line(&job);
+                let names = names.unwrap_or_else(|| "no label and no group".into());
+                outln!("Run {}: {names}", job["id"].as_str().unwrap_or(run_id));
+            }
+            Ok(())
+        }
+        Cmd::Groups { repo, action } => {
+            let api = resolve_client(&cli)?;
+            if let Some(GroupsCmd::Rename { old, new }) = action {
+                let done: Value =
+                    api.patch_json("/v1/groups", &json!({"name": old, "new_name": new}))?;
+                if cli.json {
+                    outln!("{}", serde_json::to_string_pretty(&done).unwrap());
+                } else {
+                    let name = done["name"].as_str().unwrap_or(new);
+                    let runs = done["runs"].as_u64().unwrap_or(0);
+                    let s = if runs == 1 { "" } else { "s" };
+                    outln!("The group `{name}` has {runs} run{s}.");
+                }
+                return Ok(());
+            }
+            let found: Value = api.get_json(&verdict_cli::compare::groups_path(repo.as_deref()))?;
+            let groups = verdict_cli::compare::list(&found, "groups");
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&found).unwrap());
+            } else if groups.is_empty() {
+                outln!(
+                    "No groups. Put a run in a group with `verdict bench --group <NAME>` or `verdict label <RUN_ID> --group <NAME>`."
+                );
+            } else {
+                outp!("{}", compare_table::groups(groups));
+            }
+            Ok(())
+        }
         Cmd::Cancel { run_id } => {
             if !run_id
                 .chars()
@@ -1569,7 +1741,7 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let res: Value = api.post_json(&format!("/v1/jobs/{run_id}/cancel"), &json!({}))?;
             let status = res["status"].as_str().unwrap_or("cancelled");
             if cli.json {
@@ -1586,7 +1758,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Tokens { action } => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             match action {
                 None | Some(TokensCmd::List) if !as_json => {
                     let res: Value = api.get_json("/v1/tokens")?;
@@ -1655,7 +1827,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 .clone()
                 .or_else(|| Credentials::load().ok().flatten().map(|c| c.api_url))
                 .unwrap_or_else(|| DEFAULT_API_URL.into());
-            let anon = ApiClient::new(&api_base, None);
+            // The check shows the state now, so it does not wait for a better one.
+            let anon = ApiClient::new(&api_base, None).with_retry(Retry::never());
             let (api_ok, api_detail) = match anon.get_json::<Value>("/health") {
                 Ok(v) if v["ok"].as_bool() == Some(true) => (true, format!("ok ({api_base})")),
                 Ok(_) => {
@@ -1668,35 +1841,39 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             };
 
-            let (auth_ok, auth_detail) = match resolve_client(&cli) {
-                Ok((api, _)) => match api.get_json::<Value>("/v1/me") {
-                    Ok(me) => {
-                        let login = me["user"]["login"].as_str().unwrap_or("unknown");
-                        let plan = title_plan(me["balance"]["plan"].as_str().unwrap_or("free"));
-                        let rate = me["balance"]["rate_microusd_per_core_min"]
-                            .as_u64()
-                            .unwrap_or(2_500) as f64;
-                        let avail_u = me["balance"]["available_microusd"].as_i64().unwrap_or(0);
-                        let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
-                        (
-                            true,
-                            format!(
-                                "ok ({login}, {plan}, {} available, {} core-min)",
-                                fmt_usd(avail_u),
-                                fmt_core_min(avail_min)
-                            ),
-                        )
-                    }
+            // How busy the service is. An answer without it is not an error.
+            let mut queue = Value::Null;
+            let (auth_ok, auth_detail) =
+                match resolve_client(&cli).map(|api| api.with_retry(Retry::never())) {
+                    Ok(api) => match api.get_json::<Value>("/v1/me") {
+                        Ok(me) => {
+                            queue = api.get_json("/v1/queue").unwrap_or_default();
+                            let login = me["user"]["login"].as_str().unwrap_or("unknown");
+                            let plan = title_plan(me["balance"]["plan"].as_str().unwrap_or("free"));
+                            let rate = me["balance"]["rate_microusd_per_core_min"]
+                                .as_u64()
+                                .unwrap_or(2_500) as f64;
+                            let avail_u = me["balance"]["available_microusd"].as_i64().unwrap_or(0);
+                            let avail_min = (avail_u.max(0) as f64) / rate.max(1.0);
+                            (
+                                true,
+                                format!(
+                                    "ok ({login}, {plan}, {} available, {} core-min)",
+                                    fmt_usd(avail_u),
+                                    fmt_core_min(avail_min)
+                                ),
+                            )
+                        }
+                        Err(e) => {
+                            any_failed = true;
+                            (false, e)
+                        }
+                    },
                     Err(e) => {
                         any_failed = true;
                         (false, e)
                     }
-                },
-                Err(e) => {
-                    any_failed = true;
-                    (false, e)
-                }
-            };
+                };
 
             let is_git = Command::new("git")
                 .args(["rev-parse", "--is-inside-work-tree"])
@@ -1763,27 +1940,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
             };
 
+            let load = queue["free_cores"]
+                .as_u64()
+                .zip(queue["waiting_runs"].as_u64());
             if cli.json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": !any_failed,
-                        "version": CLI_VERSION,
-                        "binary": exe_str,
-                        "checks": {
-                            "api": {"ok": api_ok, "detail": api_detail},
-                            "auth": {"ok": auth_ok, "detail": auth_detail},
-                            "git_repo": {
-                                "ok": is_git,
-                                "root": if is_git { Some(repo_root.display().to_string()) } else { None },
-                                "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
-                            },
-                            "config": {"ok": cfg_ok, "detail": cfg_detail},
-                            "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
-                        }
-                    }))
-                    .unwrap()
-                );
+                let mut out = json!({
+                    "ok": !any_failed,
+                    "version": CLI_VERSION,
+                    "binary": exe_str,
+                    "checks": {
+                        "api": {"ok": api_ok, "detail": api_detail},
+                        "auth": {"ok": auth_ok, "detail": auth_detail},
+                        "git_repo": {
+                            "ok": is_git,
+                            "root": if is_git { Some(repo_root.display().to_string()) } else { None },
+                            "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
+                        },
+                        "config": {"ok": cfg_ok, "detail": cfg_detail},
+                        "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
+                    }
+                });
+                if let Some((free, waiting)) = load {
+                    out["queue"] = json!({"free_cores": free, "waiting_runs": waiting});
+                }
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 outln!("Verdict CLI   {CLI_VERSION}");
                 if !exe_str.is_empty() {
@@ -1805,6 +1985,15 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("FAIL ({auth_detail})")
                     }
                 );
+                if let Some((free, waiting)) = load {
+                    let cores = if free == 1 { "core" } else { "cores" };
+                    let runs = if waiting == 1 {
+                        "run waits"
+                    } else {
+                        "runs wait"
+                    };
+                    outln!("Queue         {free} {cores} free, {waiting} {runs}");
+                }
                 if is_git {
                     outln!("Git repo      ok ({})", repo_root.display());
                     outln!(
@@ -1915,7 +2104,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Usage => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let usage: Value = api.get_json("/v1/usage")?;
             if cli.json {
                 outln!("{}", serde_json::to_string_pretty(&usage).unwrap());
@@ -1926,7 +2115,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Cmd::Balance => {
             let as_json = cli.json;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let bal: Value = api.get_json("/v1/billing/balance")?;
             if as_json {
                 outln!("{}", serde_json::to_string_pretty(&bal).unwrap());
@@ -2089,7 +2278,7 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Cmd::Plan { action } => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             match action {
                 None | Some(PlanCmd::Status) => {
                     let sub: Value = api.get_json("/v1/billing/subscription")?;
@@ -2203,6 +2392,8 @@ fn run(cli: Cli) -> Result<(), String> {
             artifacts,
             env,
             repo,
+            label,
+            group,
             cores,
             timeout,
             profile,
@@ -2257,7 +2448,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     None => RepoConfig::new(String::new(), String::new()).named_versions(named)?,
                 }),
             };
-            let api_and_upload = if *local {
+            let remote_api = if *local {
                 None
             } else {
                 Some(resolve_client(&cli)?)
@@ -2328,14 +2519,21 @@ fn run(cli: Cli) -> Result<(), String> {
                         .into(),
                 );
             }
-            // A file of `--mount` wins over the same file of `mount` in `verdict.toml`.
-            let mut all_mounts: Vec<MountSpec> = cfg
-                .mount
-                .iter()
-                .map(|m| parse_config_mount(&repo_root, m))
-                .collect::<Result<_, _>>()?;
-            all_mounts.extend(flag_mounts);
+            // `--mount` replaces the complete mount of `verdict.toml` that has the same target.
             let mut cfg = cfg;
+            let mut all_mounts: Vec<MountSpec> = Vec::new();
+            for raw in std::mem::take(&mut cfg.mount) {
+                let mount = parse_config_mount(&repo_root, &raw)?;
+                if flag_mounts
+                    .iter()
+                    .all(|f| f.dest_subdir != mount.dest_subdir)
+                {
+                    all_mounts.push(mount);
+                    cfg.mount.push(raw);
+                }
+            }
+            all_mounts.extend(flag_mounts);
+            check_mounts(&all_mounts)?;
             for path in artifacts {
                 if !cfg.artifacts.contains(path) {
                     cfg.artifacts.push(path.clone());
@@ -2367,9 +2565,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 (false, false) => Some("--fail-on-metric"),
                 (false, true) => None,
             };
-            if let Some(gate) = gate.filter(|_| effective_rounds < 8) {
+            if let Some(gate) = gate.filter(|_| effective_rounds < MIN_ROUNDS) {
                 return Err(format!(
-                    "`{gate}` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
+                    "`{gate}` needs at least {MIN_ROUNDS} rounds, not {effective_rounds}. Pass `--rounds 10`."
                 ));
             }
             let effective_timeout = cfg.timeout.unwrap_or(0);
@@ -2428,6 +2626,11 @@ fn run(cli: Cli) -> Result<(), String> {
             if *detach && *local {
                 return Err("`--detach` does not work with `--local`.".into());
             }
+            if *local && (label.is_some() || group.is_some()) && !*as_json && !cli.quiet {
+                errln!(
+                    "▸ Note        A local run is not saved, so `--label` and `--group` have no effect."
+                );
+            }
             if *detach && (gate.is_some() || share_wire.is_some()) {
                 return Err(
                     "`--detach` does not work with `--fail-on-regression`, `--fail-on-metric` or `--share`. Remove `--detach`, or run `verdict results` or `verdict share` when the run is finished."
@@ -2447,20 +2650,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
 
-            // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
-            let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
-            let mut duplicate_candidates: Vec<String> = Vec::new();
-            for raw in candidates {
-                let norm = raw.trim().to_string();
-                if deduped_candidates.contains(&norm) {
-                    duplicate_candidates.push(norm);
-                } else {
-                    deduped_candidates.push(norm);
-                }
-            }
             let candidate_count = match &from_file {
                 Some((_, chosen)) => chosen.len(),
-                None => deduped_candidates.len(),
+                None => candidates.len(),
             };
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
@@ -2468,20 +2660,12 @@ fn run(cli: Cli) -> Result<(), String> {
             let interactive = !*as_json && !cli.quiet;
             let tty = interactive && !no_color && !term_dumb && io::stderr().is_terminal();
 
-            if interactive {
-                for dup in &duplicate_candidates {
-                    errln!(
-                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs only once."
-                    );
-                }
-            }
-
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
                     let line = format!("⚠ Note        {warn}");
                     errln!("{}", line);
                 }
-            } else if let Some((ref api, _)) = api_and_upload {
+            } else if let Some(ref api) = remote_api {
                 // Fail fast on auth and zero credits BEFORE packaging or uploading bundles;
                 // the API service remains the sole enforcement authority for plans and quotas.
                 let bal = api.get_json::<Value>("/v1/billing/balance")?;
@@ -2572,10 +2756,10 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             // The files with the settings of each version. The folder goes away after the run.
             let settings_dir;
-            let (base_target, candidate_targets): (Side, Vec<Side>) = match &from_file {
+            let (mut base_target, mut candidate_targets): (Side, Vec<Side>) = match &from_file {
                 None => {
                     let base = base.as_deref().unwrap_or(".");
-                    let candidates = deduped_candidates.iter().map(|raw| version(raw));
+                    let candidates = candidates.iter().map(|raw| version(raw));
                     (version(base), candidates.collect())
                 }
                 Some((baseline, chosen)) => {
@@ -2636,12 +2820,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         let vars: Vec<String> =
                             named.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
                         lines.push(format!("✓ Settings    {}: {}", named.name, vars.join(" ")));
-                        if named != baseline && named.env == baseline.env {
-                            lines.push(format!(
-                                "⚠ Note        `{}` and `{}` have the same settings, so they are the same version.",
-                                baseline.name, named.name
-                            ));
-                        }
                     }
                     let names: std::collections::BTreeSet<&String> = std::iter::once(baseline)
                         .chain(chosen)
@@ -2682,6 +2860,16 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
+            // A local run only checks the commands, so it needs no result.
+            let few_rounds = few_rounds_warning(effective_rounds, one_version).filter(|_| !*local);
+            if let Some(warning) = &few_rounds
+                && !cli.quiet
+                // The JSON of `--detach` comes at once, and it has the warning.
+                && !(*as_json && *detach)
+            {
+                errln!("⚠ Rounds      {warning}");
+            }
+
             // Fail fast: read each version and pack the code before the run starts.
             if tty {
                 let others = match candidate_targets.as_slice() {
@@ -2708,6 +2896,20 @@ fn run(cli: Cli) -> Result<(), String> {
             })?;
             let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&art.bundle_path);
+            // The packaged files show which versions are equal, so the labels come after them.
+            let packed: Vec<&PackedVersion> =
+                std::iter::once(&art.base).chain(&art.candidates).collect();
+            let names: Vec<&str> = std::iter::once(&base_target)
+                .chain(&candidate_targets)
+                .map(Side::label)
+                .collect();
+            let labels = version_labels(&names, &packed, from_file.is_some());
+            for (side, label) in std::iter::once(&mut base_target)
+                .chain(&mut candidate_targets)
+                .zip(labels)
+            {
+                side.label = label;
+            }
             if interactive {
                 if tty {
                     errp!("\r\x1b[2K");
@@ -2744,17 +2946,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     art.included_files
                 );
                 for (side, packed) in candidate_targets.iter().zip(&art.candidates) {
-                    if !side.target.is_worktree()
-                        && !base_target.target.is_worktree()
-                        && art.base.commit_sha == packed.commit_sha
-                    {
-                        errln!(
-                            "⚠ Note        `{}` and `{}` are the same commit ({}). Use `.` to test your uncommitted changes.",
-                            base_target.label(),
-                            side.label(),
-                            &packed.commit_sha[..packed.commit_sha.len().min(7)]
-                        );
+                    if !is_control(&art.base, packed) {
+                        continue;
                     }
+                    // `main HEAD` can be a control that the user did not want.
+                    let hint = if !side.target.is_worktree() && side.target != base_target.target {
+                        " To test uncommitted changes, use `.`."
+                    } else {
+                        ""
+                    };
+                    errln!(
+                        "✓ Control     `{}` has the same code as `{}`. The difference between them is the noise of your benchmark.{hint}",
+                        side.label(),
+                        base_target.label()
+                    );
                 }
             }
 
@@ -2867,11 +3072,14 @@ fn run(cli: Cli) -> Result<(), String> {
                 let candidates: Vec<Value> = labels
                     .iter()
                     .zip(&outcome.results)
-                    .map(|(label, result)| {
+                    .zip(&art.candidates)
+                    .map(|((label, result), packed)| {
                         let failure = result.receipt.as_ref().err();
                         json!({
                             "id": Value::Null,
                             "label": label,
+                            "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                             "status": if failure.is_some() { "failed" } else { "succeeded" },
                             "status_reason": failure.map_or("", String::as_str),
                             "build_ms": result.build_ms,
@@ -2890,6 +3098,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     "local": true,
                     "worker_cpu_model": outcome.cpu_model,
                     "base_label": base_target.label(),
+                    "base_commit_sha": art.base.commit_sha,
+                    "base_dirty": art.base.dirty,
                     "build_cmd": cfg.build,
                     "build_base_ms": outcome.build_base_ms,
                     "build_cache_hit": Value::Null,
@@ -2903,7 +3113,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     .collect();
                 (job, results, None, None)
             } else {
-                let (api, upload_url) = api_and_upload.expect("remote mode resolves API client");
+                let api = remote_api.expect("remote mode resolves API client");
 
                 // Check the upload limit before the service makes a job, so that no job stays without code.
                 if bundle_bytes.len() > verdict_cli::api::MAX_BUNDLE_BYTES {
@@ -2949,8 +3159,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 };
                 if interrupted() {
-                    return Err("Benchmark cancelled (Ctrl-C).".into());
+                    return Err(retry::STOPPED.into());
                 }
+                // The signals also end a wait for the network. The cancel request itself goes on.
+                let cancel_api = api.clone();
+                let stop_after = if require_double_ctrlc { 2 } else { 1 };
+                let api_retry = Retry::default().stopped_by(sig_count.clone(), stop_after);
+                let api = api.with_retry(api_retry.clone());
                 if tty {
                     errp!("\r\x1b[2K▸ Submitting  {}...", base_target.label());
                     let _ = io::stderr().flush();
@@ -2963,6 +3178,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "ref": packed.ref_in_bundle,
                             "label": side.label(),
                             "commit_sha": packed.commit_sha,
+                            "dirty": packed.dirty,
                         })
                     })
                     .collect();
@@ -2975,6 +3191,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "base_ref": art.base.ref_in_bundle,
                             "base_commit_sha": art.base.commit_sha,
                             "base_dirty": art.base.dirty,
+                            "base_tree_sha": art.base.tree_sha,
                             "base_label": base_target.label(),
                             // Empty: the run measures only the base.
                             "candidates": candidates,
@@ -2994,8 +3211,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             "log_retention_sec": effective_log_retention_sec,
                             "profile_level": profile_wire,
                             "max_microusd": max_microusd,
-                            "await_bundle": upload_url.is_none(),
+                            "await_bundle": true,
                             "build_cache": cfg.build_cache && !*no_build_cache,
+                            "label": label,
+                            "group": group,
                         }),
                     )
                     .inspect_err(|_| clear_line())?;
@@ -3003,40 +3222,60 @@ fn run(cli: Cli) -> Result<(), String> {
                     .as_str()
                     .ok_or("Verdict returned no run ID. Try again.")?
                     .to_string();
-                let cancel = || {
-                    let _ =
-                        api.post_json::<_, Value>(&format!("/v1/jobs/{job_id}/cancel"), &json!({}));
-                };
+                let cancel_path = format!("/v1/jobs/{job_id}/cancel");
                 if tty {
                     errp!("\r\x1b[2K▸ Uploading   code for {job_id}...");
                     let _ = io::stderr().flush();
                 }
-                let uploaded = if let Some(ref u) = upload_url {
-                    ApiClient::new(u, None).put_bytes(&format!("/upload/{job_id}"), &bundle_bytes)
-                } else {
-                    let progress = |done: usize, total: usize| {
-                        if tty {
-                            let mib = |bytes: usize| bytes / (1024 * 1024);
-                            errp!(
-                                "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
-                                mib(done),
-                                mib(total)
-                            );
-                            let _ = io::stderr().flush();
-                        }
-                    };
-                    api.put_bundle(&job_id, &bundle_bytes, &progress)
+                let progress = |done: usize, total: usize| {
+                    if tty {
+                        let mib = |bytes: usize| bytes / (1024 * 1024);
+                        errp!(
+                            "\r\x1b[2K▸ Uploading   code for {job_id}... {} of {} MiB",
+                            mib(done),
+                            mib(total)
+                        );
+                        let _ = io::stderr().flush();
+                    }
                 };
+                let uploaded = api.put_bundle(&job_id, &bundle_bytes, &progress);
                 clear_line();
                 if let Err(e) = uploaded {
-                    // A run without its code must not stay in the queue.
-                    cancel();
-                    return Err(format!(
-                        "The code upload failed, so run {job_id} is cancelled. {e}"
-                    ));
+                    // A run without its code must not stay in the queue. One try is enough: the
+                    // service ends a run that does not get its files.
+                    let stopped = e == retry::STOPPED;
+                    let reason = if stopped {
+                        "user_cancelled"
+                    } else {
+                        "upload_failed"
+                    };
+                    let ended = cancel_api
+                        .clone()
+                        .with_retry(Retry::never())
+                        .post_json::<_, Value>(&cancel_path, &json!({ "reason": reason }));
+                    if stopped {
+                        return Err(e);
+                    }
+                    match ended.as_ref().map(|run| run["status"].as_str()) {
+                        // All files arrived, and only the answer was lost. The run continues.
+                        Ok(Some("queued" | "running")) => {}
+                        Ok(_) => {
+                            return Err(format!(
+                                "The files of run {job_id} did not arrive, so it did not start and costs nothing. {e}"
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(format!(
+                                "The upload for run {job_id} failed. If the files did not arrive, the run ends by itself and costs nothing. Check it with `verdict status {job_id}`. {e}"
+                            ));
+                        }
+                    }
                 }
                 if interactive {
                     errln!("✓ Accepted    {job_id}");
+                    if let Some(names) = compare_table::names_line(&accepted) {
+                        errln!("▸ Run         {names}");
+                    }
                 }
 
                 // `--detach` / `--no-wait`: return immediately with the run ID.
@@ -3051,8 +3290,14 @@ fn run(cli: Cli) -> Result<(), String> {
                             "cores": cfg.cores,
                             "rounds": effective_rounds,
                             "report_access": "private",
-                            "bundle": { "skipped_submodules": art.skipped_submodules },
                         });
+                        if !art.skipped_submodules.is_empty() {
+                            out["bundle"] = json!({"skipped_submodules": art.skipped_submodules});
+                        }
+                        if let Some(warning) = few_rounds {
+                            out["warning"] = json!(warning);
+                        }
+                        verdict_cli::compare::add_names(&mut out, &accepted);
                         match candidate_targets.as_slice() {
                             [] => {}
                             [one] => out["candidate"] = json!(one.label()),
@@ -3069,6 +3314,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     } else {
                         outln!("Run ID      {job_id}");
                         outln!("Status      queued");
+                        for (key, title) in [("label", "Label"), ("group", "Group")] {
+                            if let Some(text) = accepted[key].as_str() {
+                                outln!("{title:<11} {text}");
+                            }
+                        }
                         outln!("Follow      verdict logs -f {job_id}");
                         outln!("Results     verdict results {job_id}");
                         if !cfg.artifacts.is_empty() {
@@ -3121,8 +3371,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     dirty: false,
                 }));
                 let stop_poller = Arc::new(AtomicBool::new(false));
+                let held_line = retry::HeldLine::default();
                 let poller_handle = {
-                    let api_bg = api.clone();
+                    let api_bg = api.clone().with_retry(
+                        Retry::default()
+                            .stopped_by(sig_count.clone(), stop_after)
+                            .hold_line(held_line.clone()),
+                    );
                     let job_id = job_id.clone();
                     let follow_bg = Arc::clone(&follow_active);
                     let state_bg = Arc::clone(&poll_state);
@@ -3132,8 +3387,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut last_event_id = 0i64;
                         let mut stream_supported = true;
                         while !stop_bg.load(Ordering::Relaxed) {
-                            let cur = match api_bg
-                                .get_json_with_retry::<Value>(&format!("/v1/jobs/{job_id}"), 15)
+                            let cur = match api_bg.poll_json::<Value>(&format!("/v1/jobs/{job_id}"))
                             {
                                 Ok(cur) => cur,
                                 Err(e) => {
@@ -3270,7 +3524,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         if interactive {
                             errln!("▸ Cancelling  stopping the run...");
                         }
-                        cancel();
+                        cancel_api
+                            .post_json::<_, Value>(&cancel_path, &json!({}))
+                            .map_err(|e| {
+                                format!("{e} Run {job_id} can still continue and use credits. Cancel it with `verdict cancel {job_id}`.")
+                            })?;
                         if interactive {
                             errln!("✗ Cancelled   {job_id}");
                         }
@@ -3288,6 +3546,9 @@ fn run(cli: Cli) -> Result<(), String> {
                         fatal_err = s.fatal_err.take();
                         drained_chunks = std::mem::take(&mut s.log_chunks);
                         latest = s.job.clone();
+                    }
+                    if let Some(line) = held_line.lock().ok().and_then(|mut line| line.take()) {
+                        log_view.print_notice(&line);
                     }
                     if let Some(err) = fatal_err {
                         stop_poller.store(true, Ordering::Relaxed);
@@ -3437,21 +3698,10 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if *as_json {
                 let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
-                // The service does not know which candidates have uncommitted changes.
-                for (i, packed) in art.candidates.iter().enumerate().filter(|(_, c)| c.dirty) {
-                    let candidate = match out["results"].as_array_mut() {
-                        Some(rows) => rows
-                            .iter_mut()
-                            .find(|row| row["position"] == i + 1)
-                            .and_then(|row| row.get_mut("candidate")),
-                        None => out.get_mut("candidate"),
-                    };
-                    if let Some(candidate) = candidate.and_then(Value::as_object_mut) {
-                        candidate.insert("commit".into(), json!(packed.commit_sha));
-                        candidate.insert("dirty".into(), json!(true));
-                    }
-                }
                 out["local"] = json!(*local);
+                if let Some(warning) = few_rounds {
+                    out["warning"] = json!(warning);
+                }
                 out["bundle"] = json!({
                     "bytes": art.bytes,
                     "included_files": art.included_files,
@@ -3506,7 +3756,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{run_id}"))
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
@@ -3591,7 +3841,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "`--list` does not work with `--include`, `--label` or `--hide-repo`.".into(),
                 );
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             if let Some(tok) = revoke {
                 if !is_valid_run_id(tok) {
                     return Err("Invalid share token.".into());
@@ -3696,15 +3946,12 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{run_id}"))
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
             if cli.json {
                 let mut out = sanitize_run_json(&job);
-                if let Some(pos) = job["queue_position"].as_u64() {
-                    out["queue_position"] = json!(pos);
-                }
                 if let Some(progress) = verdict_cli::progress_json(&job) {
                     out["progress"] = progress;
                 }
@@ -3767,7 +4014,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Err(format!("Invalid run ID `{rid}`."));
                 }
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let started = Instant::now();
             let deadline = timeout.map(|s| started + Duration::from_secs(s));
             let mut last_state: Vec<String> = vec![String::new(); run_ids.len()];
@@ -3781,14 +4028,14 @@ fn run(cli: Cli) -> Result<(), String> {
                         continue;
                     }
                     let job: Value = api
-                        .get_json_with_retry(&format!("/v1/jobs/{rid}"), 10)
+                        .poll_json(&format!("/v1/jobs/{rid}"))
                         .map_err(|e| verdict_cli::run_error(rid, e))?;
                     let st = job["status"].as_str().unwrap_or("unknown").to_string();
                     let phase_msg = job["progress"]["message"].as_str().unwrap_or("");
                     let state_key = format!("{st}:{phase_msg}");
                     if state_key != last_state[i] && !cli.quiet && !cli.json {
                         let el = fmt_elapsed(started.elapsed());
-                        if phase_msg.is_empty() {
+                        if phase_msg.is_empty() || is_final(&job) {
                             errln!("▸ {rid}  {st} ({el})");
                         } else {
                             let pct = job["progress"]["percent"].as_u64().unwrap_or(0);
@@ -3875,7 +4122,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
             }
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let mut listing = artifacts::list(&api, run_id)?;
             if let Some(side) = side {
                 artifacts::select(&mut listing, side)?;
@@ -3922,7 +4169,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 grep: grep.clone(),
             };
             filter.validate()?;
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             let tty = io::stdout().is_terminal() && io::stderr().is_terminal();
 
             // When reattaching to an active run on a TTY (`verdict logs <id>` or `verdict logs -f <id>`),
@@ -3930,6 +4177,8 @@ fn run(cli: Cli) -> Result<(), String> {
             if tty
                 && !cli.json
                 && !*events
+                // The viewer shows the complete log, so a filter needs the plain output.
+                && (*follow || !filter.is_active())
                 && let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"))
             {
                 let st = initial_job["status"].as_str().unwrap_or("");
@@ -3961,8 +4210,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         dirty: true,
                     }));
                     let stop_bg = Arc::new(AtomicBool::new(false));
+                    let held_line = retry::HeldLine::default();
                     let poller = {
-                        let api_bg = api.clone();
+                        let api_bg = api
+                            .clone()
+                            .with_retry(Retry::default().hold_line(held_line.clone()));
                         let rid = run_id.clone();
                         let shared_bg = Arc::clone(&shared);
                         let stop_flag = Arc::clone(&stop_bg);
@@ -4025,9 +4277,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             while !stop_flag.load(Ordering::Relaxed) {
                                 let mut new_chunks =
                                     drain_logs(&mut log_offset, &mut after, &mut stream_supported);
-                                match api_bg
-                                    .get_json_with_retry::<Value>(&format!("/v1/jobs/{rid}"), 10)
-                                {
+                                match api_bg.poll_json::<Value>(&format!("/v1/jobs/{rid}")) {
                                     Ok(cur) => {
                                         let st = cur["status"].as_str().unwrap_or("").to_string();
                                         let is_done = matches!(
@@ -4107,6 +4357,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             fatal_err = s.fatal_err.take();
                             drained = std::mem::take(&mut s.chunks);
                             cur_job = s.job.clone();
+                        }
+                        if let Some(line) = held_line.lock().ok().and_then(|mut line| line.take()) {
+                            log_view.print_notice(&line);
                         }
                         if let Some(err) = fatal_err {
                             stop_bg.store(true, Ordering::Relaxed);
@@ -4236,7 +4489,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
 
                 // Default: stream the ENTIRE log (up to 2 GiB) without paging or 10 MiB caps!
-                if let Ok(resp) = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream")) {
+                let stream = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream"));
+                // Do not answer a filtered command with the complete list of events.
+                if has_section_or_line_filter && let Err(e) = stream {
+                    return Err(verdict_cli::run_error(run_id, e));
+                }
+                // A second request gives the reason, only when there is no output.
+                let no_output = |log: &str| -> Option<String> {
+                    let job: Value = api.get_json(&format!("/v1/jobs/{run_id}")).ok()?;
+                    Some(empty_log_reason(&job, &filter, log))
+                };
+                if let Ok(resp) = stream {
                     use std::io::Read;
                     let total_bytes = resp
                         .header("x-verdict-log-total-bytes")
@@ -4263,29 +4526,35 @@ fn run(cli: Cli) -> Result<(), String> {
                         let mut raw_bytes = Vec::new();
                         resp.into_reader()
                             .read_to_end(&mut raw_bytes)
-                            .map_err(|e| format!("Could not read the full log: {e}"))?;
+                            .map_err(|e| retry::broken_download(&e))?;
                         check_size(raw_bytes.len() as u64)?;
                         let clean_full =
                             strip_terminal_escapes(&String::from_utf8_lossy(&raw_bytes));
                         let filtered = if has_section_or_line_filter {
                             filter.apply(&clean_full)
                         } else {
-                            clean_full
+                            clean_full.clone()
                         };
+                        let empty = filtered
+                            .is_empty()
+                            .then(|| no_output(&clean_full))
+                            .flatten();
                         if cli.json {
-                            outln!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "run_id": run_id,
-                                    "raw_log": filtered,
-                                    "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
-                                    "filtered": has_section_or_line_filter,
-                                    "truncated": log_limit_reached || lost_bytes > 0,
-                                    "log_limit_reached": log_limit_reached,
-                                    "lost_bytes": lost_bytes,
-                                }))
-                                .unwrap()
-                            );
+                            let mut out = json!({
+                                "run_id": run_id,
+                                "raw_log": filtered,
+                                "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
+                                "filtered": has_section_or_line_filter,
+                                "truncated": log_limit_reached || lost_bytes > 0,
+                                "log_limit_reached": log_limit_reached,
+                                "lost_bytes": lost_bytes,
+                            });
+                            if let Some(reason) = empty {
+                                out["no_output_reason"] = json!(reason);
+                            }
+                            outln!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        } else if let Some(reason) = empty {
+                            errln!("{reason}");
                         } else {
                             let mut out = io::stdout().lock();
                             let _ = write!(out, "{filtered}");
@@ -4304,7 +4573,7 @@ fn run(cli: Cli) -> Result<(), String> {
                         loop {
                             let n = reader
                                 .read(&mut buf)
-                                .map_err(|e| format!("Could not read the full log: {e}"))?;
+                                .map_err(|e| retry::broken_download(&e))?;
                             if n == 0 {
                                 break;
                             }
@@ -4349,6 +4618,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         let _ = out.flush();
                         drop(out);
                         check_size(received)?;
+                        if received == 0
+                            && let Some(reason) = no_output("")
+                        {
+                            errln!("{reason}");
+                        }
                         if tty && !*no_summary {
                             outln!();
                             print_fetched_run_summary(&api, run_id, None, false);
@@ -4455,7 +4729,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 if !follow {
                     break;
                 }
-                let job: Value = api.get_json_with_retry(&format!("/v1/jobs/{run_id}"), 5)?;
+                let job: Value = api.poll_json(&format!("/v1/jobs/{run_id}"))?;
                 let st = job["status"].as_str().unwrap_or("");
                 if matches!(st, "succeeded" | "failed" | "cancelled") {
                     // Drain any final bytes/events written right as the job finished.
@@ -4761,7 +5035,7 @@ jobs:
             Ok(())
         }
         Cmd::Mcp { action: None } => {
-            let (api, _) = resolve_client(&cli)?;
+            let api = resolve_client(&cli)?;
             mcp::run_stdio(&api).map_err(|e| e.to_string())
         }
     }
@@ -4801,16 +5075,11 @@ fn parse_log_retention(raw: &str) -> Result<i64, String> {
     verdict_cli::config::parse_log_retention_spec(raw)
 }
 
-/// Set `field` (`build_cmd` or `bench_cmd`) on `target`, summarizing scripts > 1,000 bytes
-/// with `*_bytes`, `*_sha256`, and `*_truncated` unless `full_commands` is true.
+/// Set `field` (`build_cmd` or `bench_cmd`) on `target`. A long command is shortened unless
+/// `full_commands` is true.
 fn apply_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = verdict_cli::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    let shown = verdict_cli::format_command_field(cmd, full_commands, "--full-commands");
+    target[field] = Value::String(shown);
 }
 
 /// Enrich a cleaned receipt JSON with job metadata (`status`, `cost_usd`, `build_cmd`,
@@ -4824,6 +5093,7 @@ fn build_enriched_result_json(
     let mut clean = format_clean_result_json_opts(raw_receipt, all_symbols, full_commands);
     if let Some(job) = job_opt {
         clean["status"] = job["status"].clone();
+        verdict_cli::compare::add_names(&mut clean, job);
         let charged = job["charged_microusd"].as_i64().unwrap_or(0);
         clean["cost_usd"] = json!(microusd_to_json_usd(charged));
         if let Some(bc) = job["build_cmd"].as_str().filter(|s| !s.is_empty()) {
@@ -4834,9 +5104,7 @@ fn build_enriched_result_json(
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
-        if job["base_dirty"].as_bool() == Some(true) {
-            clean["baseline"]["dirty"] = json!(true);
-        }
+        verdict_cli::add_dirty(&mut clean, job);
         if let Some(sha) = job["candidate"]["commit_sha"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -4854,7 +5122,6 @@ fn build_enriched_result_json(
         }
         if let Some(c_at) = job["created_at"].as_i64() {
             clean["created_at"] = json!(c_at);
-            clean["created_at_iso"] = json!(verdict_cli::iso_utc(c_at));
         }
         if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
             clean["status_reason"] = Value::String(friendly_stop_reason(r));
@@ -4955,7 +5222,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(verdict_cli::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -4985,7 +5251,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         },
         "profiling": profiling,
         "checks": bench_checks(r),
-        "sha256_seal": r["sha256_seal"],
     });
     verdict_cli::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -5922,22 +6187,6 @@ fn resolve_summary_labels(view: &Value, receipt: &Value) -> (String, String) {
     )
 }
 
-fn truncate_display_label(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else if s.contains('/') && max_chars > 6 {
-        // Keep trailing basename of long worktree paths (`…/my-worktree`)
-        let tail: String = chars[chars.len().saturating_sub(max_chars - 1)..]
-            .iter()
-            .collect();
-        format!("…{tail}")
-    } else {
-        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        format!("{head}…")
-    }
-}
-
 /// Print the canonical human TLDR summary table used at the end of `verdict bench`,
 /// by `verdict results <run_id>`, and at the end of `verdict logs <run_id>`.
 #[allow(clippy::too_many_arguments)]
@@ -5949,8 +6198,8 @@ fn print_human_run_summary(
     share: Option<&Value>,
     show_logs_hint: bool,
 ) {
-    let base_short = truncate_display_label(base_label, 22);
-    let head_short = truncate_display_label(head_label, 22);
+    let base_short = short_label(base_label, 22);
+    let head_short = short_label(head_label, 22);
     let one = receipt.is_some_and(verdict_cli::is_one_version);
     let base_row = if one {
         "Version".to_string()
@@ -6068,8 +6317,19 @@ fn print_human_run_summary(
 
         if let Some(syms) = r["symbols"].as_array().filter(|a| !a.is_empty()) {
             let shown = syms.len().min(6);
+            let samples: Vec<String> = verdict_cli::details::profile_samples(r)
+                .iter()
+                .map(|(side, count)| match one {
+                    true => count.to_string(),
+                    false => format!("{side} {count}"),
+                })
+                .collect();
+            let samples = match samples.is_empty() {
+                true => String::new(),
+                false => format!(" (samples: {})", samples.join(", ")),
+            };
             outln!(
-                "{:<col_w$}top {shown} of {} symbols:",
+                "{:<col_w$}top {shown} of {} symbols{samples}:",
                 "Symbols",
                 syms.len()
             );
@@ -6079,14 +6339,14 @@ fn print_human_run_summary(
                 let h = s["head_ms"].as_f64().unwrap_or(0.0);
                 let d = s["delta_pct"].as_f64().unwrap_or(0.0);
                 if one {
-                    let name = truncate_display_label(sym, 38);
+                    let name = shorten(sym, 38);
                     outln!("{:<col_w$}  {name:<38} {}", "", fmt_duration_ms(b));
                     continue;
                 }
                 outln!(
                     "{:<col_w$}  {:<38} {} -> {} ({})",
                     "",
-                    truncate_display_label(sym, 38),
+                    shorten(sym, 38),
                     fmt_duration_ms(b),
                     fmt_duration_ms(h),
                     verdict_cli::fmt_profile_change(b, h, d)
@@ -6095,6 +6355,7 @@ fn print_human_run_summary(
         }
     }
     if let Some(j) = job {
+        print_names(j, col_w);
         let cost = j["charged_microusd"].as_u64().unwrap_or(0) as i64;
         outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     }
@@ -6274,7 +6535,7 @@ fn new_failures(job: &Value, seen: &mut Vec<usize>) -> Vec<String> {
             continue;
         }
         seen.push(i);
-        let name = truncate_display_label(verdict_cli::candidate_name(view), 40);
+        let name = short_label(verdict_cli::candidate_name(view), 40);
         let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
         lines.push(format!("✗ Failed      {name}: {reason}"));
     }
@@ -6311,7 +6572,7 @@ fn run_outcome(
 fn fetch_results(api: &ApiClient, job: &Value, id: &str) -> Result<Vec<RunResult>, String> {
     let with_report = |view: Value| {
         let receipt = match verdict_cli::report_id(&view) {
-            Some(id) => Some(api.get_json_with_retry(&format!("/v1/receipts/{id}"), 5)?),
+            Some(id) => Some(api.poll_json(&format!("/v1/receipts/{id}"))?),
             None => None,
         };
         Ok((view, receipt))
@@ -6386,6 +6647,15 @@ fn run_json(
     }
 }
 
+/// The rows with the label and the group of a run, when it has them.
+fn print_names(job: &Value, col_w: usize) {
+    for (key, title) in [("label", "Label"), ("group", "Group")] {
+        if let Some(text) = job[key].as_str() {
+            outln!("{title:<col_w$}{text}");
+        }
+    }
+}
+
 /// Prints the result of a run: the full summary of one result, or one line for each candidate.
 fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_logs_hint: bool) {
     if let [(view, receipt)] = results {
@@ -6430,7 +6700,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             .unwrap_or(f64::INFINITY)
     };
     sorted.sort_by(|a, b| delta(a).total_cmp(&delta(b)));
-    let name = |view| truncate_display_label(verdict_cli::candidate_name(view), 40);
+    let name = |view| short_label(verdict_cli::candidate_name(view), 40);
     let col_w = results
         .iter()
         .map(|(view, _)| name(view).chars().count())
@@ -6493,6 +6763,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             friendly_stop_reason(reason)
         );
     }
+    print_names(job, col_w);
     let cost = job["charged_microusd"].as_i64().unwrap_or(0);
     outln!("{:<col_w$}{}", "Cost", fmt_usd(cost));
     if let Some(id) = run_id {
@@ -6527,7 +6798,12 @@ fn run_failure(run: &Value) -> String {
     let friendly = friendly_stop_reason(raw_reason);
     if matches!(
         raw_reason,
-        "spend_cap_reached" | "out_of_credits" | "user_cancelled" | "cancelled" | "free_timeout"
+        "spend_cap_reached"
+            | "out_of_credits"
+            | "user_cancelled"
+            | "cancelled"
+            | "upload_failed"
+            | "free_timeout"
     ) {
         return format!("Run stopped early: {friendly}");
     }
@@ -6641,7 +6917,9 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 /// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
 /// - `2` (`usage`): a flag has a value that is not valid
 /// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
-/// - `4` (`stopped_early` / `infra_error` / `connection_lost`): run stopped early or infra/monitoring issue
+/// - `4` (`stopped_early` / `infra_error` / `connection_lost` / `network`): the code of the customer
+///   did not fail, but there is no result: the run stopped early, or Verdict could not be reached.
+///   `connection_lost` means that a run is active and continues
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
 /// - `1` (`run_failed` / `auth_error` / `error`): build/bench failure, auth, or config error
 /// - `1` (`waitlisted`): the sign-in ended on the waitlist
@@ -6666,6 +6944,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "auth_error")
     } else if e.starts_with("Run failed:") || e.starts_with("One or more candidates failed") {
         (1, "run_failed")
+    } else if retry::is_network_error(e) {
+        (4, "network")
     } else {
         (1, "error")
     }
