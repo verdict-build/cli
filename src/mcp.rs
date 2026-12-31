@@ -1064,7 +1064,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent runs with their status, cost and report link. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
+            "List recent runs with their status, cost and report link. A run that waits has its place in `queue_position`. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
             READ_ONLY,
             json!({
                 "type": "object",

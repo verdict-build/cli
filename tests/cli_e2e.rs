@@ -523,10 +523,22 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             let _ = stream.write_all(&archive[..sent]);
             return;
         }
+        ("GET", p) if p.starts_with("/v1/jobs?") && p.ends_with("&repo=waiting") => (
+            200,
+            json!({"jobs": [
+                {"id": "run_later", "status": "queued", "queue_position": 2, "queue_total": 5, "cores": 1, "created_at": 0,
+                    "candidates": [{"id": "run_later", "label": "a", "status": "queued"}, {"id": "run_later_2", "label": "b", "status": "queued"}]},
+                {"id": "run_now", "status": "running", "queue_position": null, "queue_total": 0, "cores": 1, "created_at": 0, "candidates": []},
+            ], "total": 2, "has_more": false, "next_cursor": null}),
+        ),
         ("GET", p) if p.starts_with("/v1/jobs?") => (
             200,
             json!({"jobs": [], "total": 0, "has_more": false, "next_cursor": null}),
         ),
+        // An API without this route answers 404.
+        ("GET", "/v1/queue") if token == TOKEN_PRO => {
+            (200, json!({"free_cores": 12, "waiting_runs": 1}))
+        }
         ("GET", p) if p.starts_with("/v1/jobs/run_missing") => {
             (404, json!({"error": "job not found"}))
         }
@@ -2293,6 +2305,31 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     assert_eq!(result["cases"][0]["verdict"], "Faster");
     assert_eq!(result["cases"][1]["verdict"], "No difference");
     assert_eq!(error(6), "No run found with ID `run_missing`.");
+    // The list shows the place of each run that waits.
+    let list = |args: &[&str]| {
+        let args = [&["runs", "--repo", "waiting"], args].concat();
+        stdout_of(&run_verdict(api, TOKEN, Path::new("."), &args))
+    };
+    let text = list(&[]);
+    assert!(text.contains("queued (#2)"), "{text}");
+    let runs: Value = serde_json::from_str(&list(&["--json"])).unwrap();
+    let args = json!({"name": "verdict_runs", "arguments": {"repo": "waiting"}});
+    let from_mcp = tool_json(&mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1]);
+    for out in [runs, from_mcp] {
+        assert_eq!(out["runs"][0]["queue_position"], 2);
+        assert!(out["runs"][1].get("queue_position").is_none());
+    }
+    // `verdict doctor` shows the queue only when the API gives it.
+    let doctor = |token: &str, args: &[&str]| {
+        let args = [&["doctor"], args].concat();
+        stdout_of(&run_verdict(api, token, Path::new("."), &args))
+    };
+    let text = doctor(TOKEN_PRO, &[]);
+    assert!(text.contains("12 cores free, 1 run waits"), "{text}");
+    let out: Value = serde_json::from_str(&doctor(TOKEN_PRO, &["--json"])).unwrap();
+    assert_eq!(out["queue"], json!({"free_cores": 12, "waiting_runs": 1}));
+    assert!(!doctor(TOKEN, &[]).contains("Queue"));
+
     // The progress stays after the end of the run.
     let args = json!({"name": "verdict_status", "arguments": {"run_id": "run_cases"}});
     let status = tool_json(&mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1]);

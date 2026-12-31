@@ -1135,6 +1135,9 @@ fn sanitize_run_json(j: &Value) -> Value {
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
     }
+    if let Some(pos) = j["queue_position"].as_u64() {
+        obj["queue_position"] = json!(pos);
+    }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
@@ -1536,6 +1539,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 let id = j["id"].as_str().unwrap_or("-");
                 let views = verdict_cli::result_views(j);
                 let result = match views.as_slice() {
+                    _ if j["queue_position"].is_u64() => {
+                        format!("queued (#{})", j["queue_position"])
+                    }
                     [view] => run_result(view),
                     _ if run_status(j) == "succeeded" => format!("{} candidates", views.len()),
                     _ => run_status(j).to_string(),
@@ -1669,9 +1675,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             };
 
+            // How busy the service is. An answer without it is not an error.
+            let mut queue = Value::Null;
             let (auth_ok, auth_detail) = match resolve_client(&cli) {
                 Ok((api, _)) => match api.get_json::<Value>("/v1/me") {
                     Ok(me) => {
+                        queue = api.get_json("/v1/queue").unwrap_or_default();
                         let login = me["user"]["login"].as_str().unwrap_or("unknown");
                         let plan = title_plan(me["balance"]["plan"].as_str().unwrap_or("free"));
                         let rate = me["balance"]["rate_microusd_per_core_min"]
@@ -1764,27 +1773,30 @@ fn run(cli: Cli) -> Result<(), String> {
                 )
             };
 
+            let load = queue["free_cores"]
+                .as_u64()
+                .zip(queue["waiting_runs"].as_u64());
             if cli.json {
-                outln!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": !any_failed,
-                        "version": CLI_VERSION,
-                        "binary": exe_str,
-                        "checks": {
-                            "api": {"ok": api_ok, "detail": api_detail},
-                            "auth": {"ok": auth_ok, "detail": auth_detail},
-                            "git_repo": {
-                                "ok": is_git,
-                                "root": if is_git { Some(repo_root.display().to_string()) } else { None },
-                                "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
-                            },
-                            "config": {"ok": cfg_ok, "detail": cfg_detail},
-                            "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
-                        }
-                    }))
-                    .unwrap()
-                );
+                let mut out = json!({
+                    "ok": !any_failed,
+                    "version": CLI_VERSION,
+                    "binary": exe_str,
+                    "checks": {
+                        "api": {"ok": api_ok, "detail": api_detail},
+                        "auth": {"ok": auth_ok, "detail": auth_detail},
+                        "git_repo": {
+                            "ok": is_git,
+                            "root": if is_git { Some(repo_root.display().to_string()) } else { None },
+                            "detail": if is_git { None } else { Some("Not in a git repository. Pass `-C <dir>` to select one.") },
+                        },
+                        "config": {"ok": cfg_ok, "detail": cfg_detail},
+                        "skill": {"ok": skill_ok, "status": skill_status, "detail": skill_detail},
+                    }
+                });
+                if let Some((free, waiting)) = load {
+                    out["queue"] = json!({"free_cores": free, "waiting_runs": waiting});
+                }
+                outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 outln!("Verdict CLI   {CLI_VERSION}");
                 if !exe_str.is_empty() {
@@ -1806,6 +1818,15 @@ fn run(cli: Cli) -> Result<(), String> {
                         format!("FAIL ({auth_detail})")
                     }
                 );
+                if let Some((free, waiting)) = load {
+                    let cores = if free == 1 { "core" } else { "cores" };
+                    let runs = if waiting == 1 {
+                        "run waits"
+                    } else {
+                        "runs wait"
+                    };
+                    outln!("Queue         {free} {cores} free, {waiting} {runs}");
+                }
                 if is_git {
                     outln!("Git repo      ok ({})", repo_root.display());
                     outln!(
@@ -3720,9 +3741,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| verdict_cli::run_error(run_id, e))?;
             if cli.json {
                 let mut out = sanitize_run_json(&job);
-                if let Some(pos) = job["queue_position"].as_u64() {
-                    out["queue_position"] = json!(pos);
-                }
                 if let Some(progress) = verdict_cli::progress_json(&job) {
                     out["progress"] = progress;
                 }
