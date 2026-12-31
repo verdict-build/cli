@@ -7247,10 +7247,13 @@ fn print_cases_notes(results: &[RunResult]) {
     }
 }
 
-/// The spending limit of the token, when it is lower than the limit that the customer asked for.
+/// The spending limit of the token, when it applies to the run: the customer asked for a higher
+/// limit, or for none.
 fn lower_cap(asked: Option<u64>, accepted: &Value) -> Option<i64> {
     let accepted = accepted.as_i64()?;
-    (accepted < asked? as i64).then_some(accepted)
+    asked
+        .is_none_or(|asked| accepted < asked as i64)
+        .then_some(accepted)
 }
 
 /// The start of the error of a gate that found no regression, but did not see each candidate.
@@ -7411,13 +7414,15 @@ mod weak_benchmark_tests {
     }
 
     #[test]
-    fn the_limit_of_the_token_shows_only_when_it_is_lower() {
+    fn the_limit_of_the_token_shows_when_it_applies() {
         assert_eq!(
             super::lower_cap(Some(5_000_000), &json!(1_000_000)),
             Some(1_000_000)
         );
         assert_eq!(super::lower_cap(Some(1_000_000), &json!(1_000_000)), None);
         assert_eq!(super::lower_cap(Some(1_000_000), &json!(null)), None);
+        assert_eq!(super::lower_cap(None, &json!(1_000_000)), Some(1_000_000));
+        assert_eq!(super::lower_cap(None, &json!(null)), None);
     }
 
     #[test]
