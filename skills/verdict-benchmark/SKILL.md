@@ -19,10 +19,12 @@ When the MCP tools are connected, prefer them to the shell. The names map: `verd
 
 Rules for the two commands:
 
-- `build` is not timed. Compile, install and download here. It must work with an empty cache.
+- `build` prepares the code. Compile, install and download here. It must work with an empty cache. Its time is not part of the result, but it costs the same per minute as the rounds.
 - `bench` is timed from start to exit. It must do a fixed amount of work and must not use the network.
+- If `bench` has a filter, check it on the first line of `build`, for example `grep -rq 'func BenchmarkParse(' . || { echo 'no such benchmark'; exit 1; }`. A filter that matches nothing then fails before the build, at low cost.
+- Set `cores` to the smallest number that the program uses. Each core costs credits during the whole run, also in the build.
 - Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen. With `pipefail`, a command that writes to `head` can fail with exit code 141: write the output to a file first.
-- `fsync` in the checkout (`/work`) and in `/tmp` does real filesystem work, but the storage is usually faster than a normal SSD. In `/dev/shm`, `fsync` does nothing.
+- The checkout (`/work`) and `/tmp` are on ext4. `fsync` does real filesystem work there, but the storage is usually faster than a normal SSD. In `/dev/shm`, `fsync` does nothing. A storage benchmark can give another result on another filesystem, so name ext4 when you report it.
 - Do not assume tool versions. `verdict image --json` lists the operating system and the tools with their versions.
 
 ## Run a comparison
@@ -53,14 +55,14 @@ A target is a Git ref, `.` (the working tree with its uncommitted changes) or th
 - `--mount <local-path>:<subdir>` copies a benchmark from outside the repository into both versions. To use it in each run, add `mount = ["<path>:<subdir>"]` to `verdict.toml`. That path starts at the root of the repository.
 - `--artifact <path>` keeps a file or folder that `build` or `bench` writes, such as a CSV file or a profile of your own tool. To keep it in each run, add `artifacts = ["work/results"]` to `verdict.toml`. `verdict artifacts <run_id>` downloads the files, with one folder for each version. Keep the path the same in each round: the run keeps the files that are there after its last round. Do not print large files into the log.
 - `verdict bench main` measures one version on its own: its median time, its cases and its profile. Use it to learn how long the code takes or where the time goes. The result has `baseline` and no `candidate` or `comparison`. To find out if a change is faster, run both versions in one command. Do not compare the times of two separate runs.
-- `verdict bench main main --rounds 10` shows the smallest change that the benchmark can detect.
+- To add a control, name the baseline two times: `verdict bench main main feat --rounds 10`. The second `main` is an equal copy (`main (control)`), and its change shows the noise of this run. Trust a change of `feat`, also in one case, only if it is clearly larger than the change of the control. The control counts as a candidate and costs credits. `verdict bench main main` alone shows the smallest change that the benchmark can detect.
 - If the benchmark does not compile against the old version, let `build` search the source for the new API, copy the matching adapter file and print its name. Both adapters must do the same work. Report each difference that stays.
 
 ### Suites with long rounds
 
 A round can take many minutes, for example when a suite compares several products. The rule of 1 to 5 seconds is for one operation, and not for such a suite.
 
-- Estimate first. Run `verdict bench --rounds 1` and read `cost_usd` and the time. Each round measures every version one time, so 10 rounds cost about 10 times the measured part of that run. The build costs credits one time. Tell the user the expected time and cost before you start the full run.
+- Estimate first. Run `verdict bench --rounds 1` and read `cost_usd` and the time. Each round measures every version one time, so 10 rounds cost about 10 times the measured part of that run. The builds run one time and cost the same per minute as the rounds. Tell the user the expected time and cost before you start the full run.
 - After the first round, `verdict status <run_id> --json` has `progress.estimate` with `seconds_left` and `total_cost_usd`.
 - Do not repeat a case inside a round only to make it longer. More rounds give a better range than a longer round.
 - Split a suite when its parts answer different questions, or when a short part must not wait for a long one. Compare versions only inside one run, so put all versions in each part.
@@ -77,9 +79,9 @@ verdict bench main . --rounds 10 --detach --json   # returns run_id
 verdict wait <run_id> --json                       # prints the result
 ```
 
-A command with several candidates also has one `run_id`. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
+A command with several candidates also has one `run_id`. To see the cases that an active run finished, use `verdict logs <run_id> --tail 5`. `verdict bench --follow` shows the output from the start. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
 
-To find a lost run ID, use `verdict runs --json`. If other agents use the same account, name your runs with `verdict bench --repo <name>` and filter with `verdict runs --repo <name>`.
+To find a lost run ID, use `verdict runs --json`. Filter with `verdict runs --repo <name>`. The name of `verdict bench --repo <name>` also selects the build cache: use the same name for the same project, also in worktrees, because a new name starts with an empty cache.
 
 ## Decide
 
@@ -111,7 +113,8 @@ A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
-  - If the time changed and the instructions did not, the code does the same work at a different speed. Look at memory and cache use.
+  - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles` and `branch_misses` are next to `instructions`. More `branch_misses` point to branches. If they did not change, look at memory and cache use.
+- A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, run the comparison with several function orders: see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
 - Do not compare `build.baseline_ms` with `build.candidate_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
 
 ## Find the cause
@@ -121,9 +124,10 @@ Add `--profile runtime,symbols` to a comparison.
 - `profiling.runtime` splits the time. More `user_compute` points to the code, more `kernel_io` to system calls, and more `wait_idle` to locks, sleeps or blocking I/O.
 - `profiling.time_by_origin` splits the CPU time between the code of the project (`project`), its libraries and runtime (`library`), and the kernel (`kernel`). `unknown` is code without a name.
 - `profiling.project_functions` lists the functions of the repository. The time of each one includes the library and kernel functions that it calls, so start here to find what to change.
-- `profiling.symbols` lists the time of each function on both versions, without the functions that it calls. `origin` says whose code it is. The data comes from one more run of `bench` after the timed rounds, so it does not slow them.
+- `profiling.symbols` lists the time of each function on both versions, without the functions that it calls. `origin` says whose code it is. The data comes from one more run of `bench` after the timed rounds, so it does not slow them. That run costs the same per minute as the rounds.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
+- `strace` is installed. To count system calls, run `verdict bench main --rounds 1 --bench "strace -f -c <command>"` and read the log. Do not use the times of that run.
 - If `symbols_truncated` is true, `--all-symbols` returns every row.
 
 ## Handle a failure
@@ -136,7 +140,7 @@ verdict logs <run_id> --phase bench --round 1 --grep error
 verdict logs <run_id> --side "candidate 2"    # with several candidates: the one with `position` 2
 ```
 
-A failed build or round costs credits, so do not retry without a change. An infrastructure failure is not charged: run it again.
+You pay for the time of a failed build or round, so do not retry without a change. An infrastructure failure is not charged: run it again.
 
 With `--json`, errors go to stderr as `{"error", "error_code"}`. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
 
@@ -151,7 +155,7 @@ In all cases, stdout has the results that exist.
 ## Protect the user
 
 - Secrets: a remote run uploads the files of both versions. The upload follows Git: it has every file that Git tracks, also a committed `.env` or key, and no file that Git ignores. For `.` and worktrees, it also has new files that Git does not track yet, except files that look like a secret. To upload such a new file, commit it or add a `!` pattern to `exclude` (`verdict.toml`), and only when the user confirms that it holds no secret. The files of a submodule are uploaded only if it is checked out (`git submodule update --init --recursive`). The JSON field `bundle.excluded_files` lists what was left out. The report shows commands and `--env` values, so never put a secret there.
-- Spending: there is no spending limit by default. Tell the user about `--max-usd <amount>`, or `max_usd` in `verdict.toml` for each command, and use it when they want a limit. The limit is for the whole run, with all candidates.
+- Spending: every minute that a run uses its cores costs the same: the build, the rounds and the profile. Time in the queue and `--local` cost nothing. There is no spending limit by default. Tell the user about `--max-usd <amount>`, or `max_usd` in `verdict.toml` for each command, and use it when they want a limit. The limit is for the whole run, with all candidates.
 - Share links: `report_url` is private to the account. `verdict share` and `--share` create a public page with the repository name, the refs and the benchmark command. Create one only when the user asks. `--hide-repo` hides only the name.
 - Billing: only the user changes billing. When the credits are used, give them https://verdict.build/dashboard/billing. Read credits and plan limits with `verdict balance --json` and `verdict plans --json`. `verdict usage --json` shows which days and repositories used the credits.
 - CI: when the user wants a check on each pull request, run `verdict init-ci`. They add the `VERDICT_TOKEN` secret themselves.

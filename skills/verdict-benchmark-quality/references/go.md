@@ -102,11 +102,31 @@ To run only the main case on Verdict, use `-test.bench='^BenchmarkCountFields$/^
 | The candidate changes the `go` or `toolchain` line. | Go downloads that version, so the two versions of your code use different compilers. | Change the Go version in a separate comparison. |
 | The benchmark is a separate module that you add with `--mount`. | The build log says `go: downloading <your-module>`, so both versions measure a published release. | In `build`, run `go mod edit -replace <your-module>=..` on the `go.mod` of the benchmark. |
 
+## Order of the functions
+
+When you change one function, the linker can put the other functions at other addresses. A short case can then get some percent faster or slower, although its own code is the same. In Go 1.23 or later, the linker option `-randlayout` puts the functions in a random order. Each number gives another order, and `0` turns it off:
+
+```toml
+build = "go version && go test -c -ldflags=-randlayout=${LAYOUT:-0} -o bin/ ./internal/parse"
+```
+
+Run the comparison with several numbers. Both versions get the same number:
+
+```sh
+verdict bench main . --env LAYOUT=1
+verdict bench main . --env LAYOUT=2
+verdict bench main . --env LAYOUT=3
+```
+
+If the change stays about the same in all runs, it is probably real. If it moves between faster and slower, it comes from the order.
+
 ## Profiling
 
 To see function names in the profile, keep the symbols in the binary. If your build uses `-s` in `-ldflags`, remove it.
 
 When the compiler inlines a function, its time shows under the function that calls it. Do not turn off inlining to avoid this, because `-gcflags=-l` changes the code that you measure.
+
+A CPU profile that your program records with `pprof` gets about 250 samples per second at most, even if the program asks for more. The system timer sets this limit. The profile of Verdict is separate and does not have it.
 
 ## Threads
 

@@ -703,7 +703,9 @@ impl RepoConfig {
         let build = if let Some(b) = cli_build {
             b.to_string()
         } else {
-            let build_in = read_prompt(&format!("Build command, not timed [{def_build}]: "))?;
+            let build_in = read_prompt(&format!(
+                "Build command, runs before the rounds [{def_build}]: "
+            ))?;
             if build_in.is_empty() {
                 def_build
             } else {
