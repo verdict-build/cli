@@ -1040,7 +1040,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "candidates": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
+                        "description": "The versions to test, written in the same way as `baseline`. All of them run together in one run, in the same rounds, and each one gets its own result. To see the noise of the benchmark, add the baseline here again as a control. With `baseline` and no `candidates`, the run measures only `baseline`: its time, its cases and its profile. Without `baseline`, these are names of candidates in `verdict.toml`, and the default is all of them."
                     },
                     "build": {"type": "string", "description": "Command that prepares the code. It runs once for each version and is not timed. Default: from `verdict.toml`."},
                     "build_file": {"type": "string", "description": "Path of a file with the build command. Use this or `build`, but not both."},

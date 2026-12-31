@@ -225,7 +225,10 @@ pub struct BundleArtifact {
 #[derive(Clone, Debug)]
 pub struct PackedVersion {
     pub ref_in_bundle: String,
+    /// The commit of the user.
     pub commit_sha: String,
+    /// The Git tree of the uploaded files. Two versions with the same files have the same tree.
+    pub tree: String,
     pub dirty: bool,
 }
 
@@ -929,7 +932,8 @@ pub fn create_clean_bundle(
             0 => format!("{nonce}-base"),
             _ => format!("{nonce}-c{i}"),
         };
-        // Candidates that differ only in their commands have the same files: pack them one time.
+        // Each version of the command runs, also when two are equal: the second one is a control.
+        // Equal files need only one place in the upload, and each version has its own ref to them.
         let same = sources[..i]
             .iter()
             .position(|s| s.target == source.target && s.mounts == source.mounts);
@@ -942,6 +946,7 @@ pub fn create_clean_bundle(
             versions.push(PackedVersion {
                 ref_in_bundle,
                 commit_sha: first.commit_sha.clone(),
+                tree: first.tree.clone(),
                 dirty: first.dirty,
             });
             continue;
@@ -955,17 +960,24 @@ pub fn create_clean_bundle(
         )?;
         excluded_set.extend(excluded);
         included_files = included_files.max(included);
-        let tree = git_out(repo_root, &["ls-tree", "-r", "-z", &orphan], &[]).unwrap_or_default();
-        skipped_submodules.extend(tree.split('\0').filter_map(|line| {
+        let files = git_out(repo_root, &["ls-tree", "-r", "-z", &orphan], &[]).unwrap_or_default();
+        skipped_submodules.extend(files.split('\0').filter_map(|line| {
             let (meta, path) = line.split_once('\t')?;
             meta.starts_with("160000 ").then(|| path.to_string())
         }));
+        let tree = git_out(
+            repo_root,
+            &["rev-parse", &format!("{orphan}^{{tree}}")],
+            &[],
+        )?;
+        let tree = tree.trim().to_string();
         let ref_in_bundle = format!("refs/verdict/snap-{name}");
         git_out(repo_root, &["update-ref", &ref_in_bundle, &orphan], &[])?;
         ref_guard.refs.push(ref_in_bundle.clone());
         versions.push(PackedVersion {
             ref_in_bundle,
             commit_sha,
+            tree,
             dirty,
         });
     }

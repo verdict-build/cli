@@ -13,6 +13,7 @@ pub mod output;
 pub mod skills;
 pub mod suite;
 pub mod update;
+pub mod versions;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};

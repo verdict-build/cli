@@ -1264,6 +1264,46 @@ fn one_version_runs_without_a_comparison() {
     let _ = fs::remove_dir_all(&tmp);
 }
 
+/// The runs that the mock API received.
+fn sent_jobs(posts: &PostLog) -> Vec<Value> {
+    let posts = posts.lock().unwrap();
+    let jobs = posts.iter().filter(|(path, _)| path == "/v1/jobs");
+    jobs.map(|(_, body)| body.clone()).collect()
+}
+
+#[test]
+fn equal_versions_all_run_with_their_own_labels() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-control-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    let (api, _, posts) = spawn_mock_api();
+
+    let args = ["bench", "main", "main", "opt", "opt", "main", "--detach"];
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    let err = stderr_of(&out);
+    assert!(out.status.success(), "{err}");
+    let jobs = sent_jobs(&posts);
+    assert_eq!(jobs[0]["base_label"], "main");
+    let sent = jobs[0]["candidates"].as_array().unwrap();
+    let labels: Vec<_> = sent.iter().map(|c| c["label"].as_str().unwrap()).collect();
+    assert_eq!(
+        labels,
+        ["main (control)", "opt", "opt (2)", "main (control 2)"]
+    );
+    let mut refs: Vec<_> = sent.iter().map(|c| c["ref"].as_str().unwrap()).collect();
+    refs.push(jobs[0]["base_ref"].as_str().unwrap());
+    refs.sort();
+    refs.dedup();
+    assert_eq!(refs.len(), 5, "each version has its own files: {refs:?}");
+    assert!(
+        err.contains("`main (control)` has the same code as `main`"),
+        "{err}"
+    );
+    assert!(!err.contains("only once"), "{err}");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 #[test]
 fn a_run_with_several_candidates_shows_all_of_them() {
     let (api, _, posts) = spawn_mock_api();
@@ -1368,7 +1408,8 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .collect();
         (stderr_of(&out), jobs)
     };
-    // One command is always one run. The names of its versions, the baseline first.
+    // One command is always one run. The names of its versions, the baseline first. The file
+    // `verdict.toml` of this test is not committed, so each label also says that.
     let labels = |jobs: &[Value]| -> String {
         assert_eq!(jobs.len(), 1);
         let candidates = jobs[0]["candidates"].as_array().unwrap();
@@ -1377,6 +1418,7 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .chain(names)
             .collect::<Vec<_>>()
             .join(" ")
+            .replace(" + uncommitted changes", "")
     };
 
     // Without a baseline in the file, the command must name a version.
@@ -1456,8 +1498,11 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     let calls = [call(1, json!({"candidates": ["yyjson"]}))];
     let replies = mcp_exchange(api, TOKEN_PRO, &calls);
     let queued = tool_json(&replies[&1]);
-    assert_eq!(queued["baseline"], "simdjson", "{queued}");
-    assert_eq!(queued["candidate"], "yyjson");
+    assert_eq!(
+        queued["baseline"], "simdjson + uncommitted changes",
+        "{queued}"
+    );
+    assert_eq!(queued["candidate"], "yyjson + uncommitted changes");
 
     let get = |key: &str| {
         stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["config", "get", key]))

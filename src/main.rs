@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use verdict_cli::BILLING_PAGE_URL;
 use verdict_cli::api::{ApiClient, DevicePoll};
 use verdict_cli::bundle::{
-    DiffTarget, MountSpec, VersionSource, create_clean_bundle, parse_config_mount,
+    DiffTarget, MountSpec, PackedVersion, VersionSource, create_clean_bundle, parse_config_mount,
     parse_diff_target, parse_mount_spec,
 };
 use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_repo_root};
@@ -25,6 +25,7 @@ use verdict_cli::local_run::{
 use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::update::{self, UpdateOptions};
+use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
 use verdict_cli::{
     PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
     run_url,
@@ -89,7 +90,7 @@ struct Cli {
 enum Cmd {
     /// Compare two or more versions of your code and see which one is faster, or measure one version.
     #[command(
-        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
+        after_help = "Examples:\n  verdict bench                                      The baseline and candidates of verdict.toml\n  verdict bench --candidates yyjson,rapidjson        Only these candidates of verdict.toml\n  verdict bench main .                               Your current files against main\n  verdict bench main HEAD                            Your last commit against main\n  verdict bench main                                 Only main, without a comparison\n  verdict bench main feat/a feat/b                   Two branches against main, in one run\n  verdict bench main ../wt-1 ../wt-2                 Two worktrees against main\n  verdict bench main main feat                       Also a control: the second main shows the noise\n  verdict bench main . --rounds 10 --max-usd 0.25    10 rounds, for at most $0.25\n  verdict bench main . --profile runtime,symbols     Also show where the time goes"
     )]
     Bench {
         /// The version to compare with, or the only version to measure. Write it as a branch, tag or commit, `.` for your current files, or the path of a worktree. Without it, Verdict runs the baseline and the candidates of `verdict.toml`.
@@ -1545,7 +1546,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 outln!("{id:<28} {result:<19} {cores:<6} {cost:<10} {report}");
                 if views.len() > 1 && j["status"] == "succeeded" {
                     for view in &views {
-                        let name = truncate_display_label(verdict_cli::candidate_name(view), 26);
+                        let name = short_label(verdict_cli::candidate_name(view), 26);
                         outln!("  {name:<26} {}", run_result(view));
                     }
                 }
@@ -2447,34 +2448,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
 
-            // Deduplicate identical candidate targets up front so a user never pays twice for the same ref.
-            let mut deduped_candidates: Vec<String> = Vec::with_capacity(candidates.len());
-            let mut duplicate_candidates: Vec<String> = Vec::new();
-            for raw in candidates {
-                let norm = raw.trim().to_string();
-                if deduped_candidates.contains(&norm) {
-                    duplicate_candidates.push(norm);
-                } else {
-                    deduped_candidates.push(norm);
-                }
-            }
             let candidate_count = match &from_file {
                 Some((_, chosen)) => chosen.len(),
-                None => deduped_candidates.len(),
+                None => candidates.len(),
             };
             let no_color =
                 cli.no_color || std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
             let term_dumb = std::env::var("TERM").is_ok_and(|t| t.eq_ignore_ascii_case("dumb"));
             let interactive = !*as_json && !cli.quiet;
             let tty = interactive && !no_color && !term_dumb && io::stderr().is_terminal();
-
-            if interactive {
-                for dup in &duplicate_candidates {
-                    errln!(
-                        "⚠ Note        Candidate `{dup}` is in the list more than once. It runs only once."
-                    );
-                }
-            }
 
             if *local {
                 if interactive && let Some(warn) = local_host_warning() {
@@ -2572,10 +2554,10 @@ fn run(cli: Cli) -> Result<(), String> {
             };
             // The files with the settings of each version. The folder goes away after the run.
             let settings_dir;
-            let (base_target, candidate_targets): (Side, Vec<Side>) = match &from_file {
+            let (mut base_target, mut candidate_targets): (Side, Vec<Side>) = match &from_file {
                 None => {
                     let base = base.as_deref().unwrap_or(".");
-                    let candidates = deduped_candidates.iter().map(|raw| version(raw));
+                    let candidates = candidates.iter().map(|raw| version(raw));
                     (version(base), candidates.collect())
                 }
                 Some((baseline, chosen)) => {
@@ -2636,12 +2618,6 @@ fn run(cli: Cli) -> Result<(), String> {
                         let vars: Vec<String> =
                             named.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
                         lines.push(format!("✓ Settings    {}: {}", named.name, vars.join(" ")));
-                        if named != baseline && named.env == baseline.env {
-                            lines.push(format!(
-                                "⚠ Note        `{}` and `{}` have the same settings, so they are the same version.",
-                                baseline.name, named.name
-                            ));
-                        }
                     }
                     let names: std::collections::BTreeSet<&String> = std::iter::once(baseline)
                         .chain(chosen)
@@ -2708,6 +2684,20 @@ fn run(cli: Cli) -> Result<(), String> {
             })?;
             let bundle_bytes = fs::read(&art.bundle_path).map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&art.bundle_path);
+            // The packaged files show which versions are equal, so the labels come after them.
+            let packed: Vec<&PackedVersion> =
+                std::iter::once(&art.base).chain(&art.candidates).collect();
+            let names: Vec<&str> = std::iter::once(&base_target)
+                .chain(&candidate_targets)
+                .map(Side::label)
+                .collect();
+            let labels = version_labels(&names, &packed, from_file.is_some());
+            for (side, label) in std::iter::once(&mut base_target)
+                .chain(&mut candidate_targets)
+                .zip(labels)
+            {
+                side.label = label;
+            }
             if interactive {
                 if tty {
                     errp!("\r\x1b[2K");
@@ -2744,17 +2734,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     art.included_files
                 );
                 for (side, packed) in candidate_targets.iter().zip(&art.candidates) {
-                    if !side.target.is_worktree()
-                        && !base_target.target.is_worktree()
-                        && art.base.commit_sha == packed.commit_sha
-                    {
-                        errln!(
-                            "⚠ Note        `{}` and `{}` are the same commit ({}). Use `.` to test your uncommitted changes.",
-                            base_target.label(),
-                            side.label(),
-                            &packed.commit_sha[..packed.commit_sha.len().min(7)]
-                        );
+                    if !is_control(&art.base, packed) {
+                        continue;
                     }
+                    // `main HEAD` can be a control that the user did not want.
+                    let hint = if !side.target.is_worktree() && side.target != base_target.target {
+                        " To test uncommitted changes, use `.`."
+                    } else {
+                        ""
+                    };
+                    errln!(
+                        "✓ Control     `{}` has the same code as `{}`. The difference between them is the noise of your benchmark.{hint}",
+                        side.label(),
+                        base_target.label()
+                    );
                 }
             }
 
@@ -5922,22 +5915,6 @@ fn resolve_summary_labels(view: &Value, receipt: &Value) -> (String, String) {
     )
 }
 
-fn truncate_display_label(s: &str, max_chars: usize) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() <= max_chars {
-        s.to_string()
-    } else if s.contains('/') && max_chars > 6 {
-        // Keep trailing basename of long worktree paths (`…/my-worktree`)
-        let tail: String = chars[chars.len().saturating_sub(max_chars - 1)..]
-            .iter()
-            .collect();
-        format!("…{tail}")
-    } else {
-        let head: String = chars[..max_chars.saturating_sub(1)].iter().collect();
-        format!("{head}…")
-    }
-}
-
 /// Print the canonical human TLDR summary table used at the end of `verdict bench`,
 /// by `verdict results <run_id>`, and at the end of `verdict logs <run_id>`.
 #[allow(clippy::too_many_arguments)]
@@ -5949,8 +5926,8 @@ fn print_human_run_summary(
     share: Option<&Value>,
     show_logs_hint: bool,
 ) {
-    let base_short = truncate_display_label(base_label, 22);
-    let head_short = truncate_display_label(head_label, 22);
+    let base_short = short_label(base_label, 22);
+    let head_short = short_label(head_label, 22);
     let one = receipt.is_some_and(verdict_cli::is_one_version);
     let base_row = if one {
         "Version".to_string()
@@ -6079,14 +6056,14 @@ fn print_human_run_summary(
                 let h = s["head_ms"].as_f64().unwrap_or(0.0);
                 let d = s["delta_pct"].as_f64().unwrap_or(0.0);
                 if one {
-                    let name = truncate_display_label(sym, 38);
+                    let name = shorten(sym, 38);
                     outln!("{:<col_w$}  {name:<38} {}", "", fmt_duration_ms(b));
                     continue;
                 }
                 outln!(
                     "{:<col_w$}  {:<38} {} -> {} ({})",
                     "",
-                    truncate_display_label(sym, 38),
+                    shorten(sym, 38),
                     fmt_duration_ms(b),
                     fmt_duration_ms(h),
                     verdict_cli::fmt_profile_change(b, h, d)
@@ -6274,7 +6251,7 @@ fn new_failures(job: &Value, seen: &mut Vec<usize>) -> Vec<String> {
             continue;
         }
         seen.push(i);
-        let name = truncate_display_label(verdict_cli::candidate_name(view), 40);
+        let name = short_label(verdict_cli::candidate_name(view), 40);
         let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
         lines.push(format!("✗ Failed      {name}: {reason}"));
     }
@@ -6430,7 +6407,7 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             .unwrap_or(f64::INFINITY)
     };
     sorted.sort_by(|a, b| delta(a).total_cmp(&delta(b)));
-    let name = |view| truncate_display_label(verdict_cli::candidate_name(view), 40);
+    let name = |view| short_label(verdict_cli::candidate_name(view), 40);
     let col_w = results
         .iter()
         .map(|(view, _)| name(view).chars().count())
