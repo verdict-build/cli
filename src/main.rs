@@ -28,8 +28,8 @@ use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
 use verdict_cli::{
-    PROFILE_MISSING, errln, errp, is_about_benchmark, is_advice, is_final, outln, outp, run_status,
-    run_url,
+    MIN_ROUNDS, PROFILE_MISSING, errln, errp, few_rounds_warning, is_about_benchmark, is_advice,
+    is_final, outln, outp, run_status, run_url,
 };
 
 const CLI_VERSION: &str = concat!(
@@ -152,7 +152,7 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. A result needs at least 8 rounds. More rounds can show a smaller change. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
         /// How many physical cores each run gets. Default: `cores` in `verdict.toml`, or 1.
@@ -2376,9 +2376,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 (false, false) => Some("--fail-on-metric"),
                 (false, true) => None,
             };
-            if let Some(gate) = gate.filter(|_| effective_rounds < 8) {
+            if let Some(gate) = gate.filter(|_| effective_rounds < MIN_ROUNDS) {
                 return Err(format!(
-                    "`{gate}` needs at least 8 rounds, not {effective_rounds}. Pass `--rounds 10`."
+                    "`{gate}` needs at least {MIN_ROUNDS} rounds, not {effective_rounds}. Pass `--rounds 10`."
                 ));
             }
             let effective_timeout = cfg.timeout.unwrap_or(0);
@@ -2664,6 +2664,16 @@ fn run(cli: Cli) -> Result<(), String> {
                     let tip_line = format!("⚠ Tip         {tip}");
                     errln!("{}", tip_line);
                 }
+            }
+
+            // A local run only checks the commands, so it needs no result.
+            let few_rounds = few_rounds_warning(effective_rounds, one_version).filter(|_| !*local);
+            if let Some(warning) = &few_rounds
+                && !cli.quiet
+                // The JSON of `--detach` comes at once, and it has the warning.
+                && !(*as_json && *detach)
+            {
+                errln!("⚠ Rounds      {warning}");
             }
 
             // Fail fast: read each version and pack the code before the run starts.
@@ -3054,6 +3064,9 @@ fn run(cli: Cli) -> Result<(), String> {
                             "report_access": "private",
                             "bundle": { "skipped_submodules": art.skipped_submodules },
                         });
+                        if let Some(warning) = few_rounds {
+                            out["warning"] = json!(warning);
+                        }
                         match candidate_targets.as_slice() {
                             [] => {}
                             [one] => out["candidate"] = json!(one.label()),
@@ -3453,6 +3466,9 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
                 out["local"] = json!(*local);
+                if let Some(warning) = few_rounds {
+                    out["warning"] = json!(warning);
+                }
                 out["bundle"] = json!({
                     "bytes": art.bytes,
                     "included_files": art.included_files,

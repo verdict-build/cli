@@ -1250,6 +1250,28 @@ fn one_version_runs_without_a_comparison() {
     assert_eq!(job["base_label"], "main");
     assert_eq!(job["candidates"], json!([]));
 
+    // Too few rounds for a result: the warning comes before the run starts.
+    let args = ["bench", "main", "--rounds", "3", "--detach"];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    let place = |part: &str| err.find(part).unwrap_or_else(|| panic!("{part}: {err}"));
+    assert!(place("Use 8 rounds or more") < place("Accepted"));
+    let args = [&args[..], &["--json"]].concat();
+    let out = run_verdict(api, TOKEN_PRO, &repo, &args);
+    let queued: Value = serde_json::from_str(&stdout_of(&out)).unwrap();
+    assert!(queued["warning"].as_str().unwrap().contains("3 rounds"));
+    assert_eq!(stderr_of(&out), "");
+    let args = json!({"repo_path": repo, "baseline": "main", "candidates": ["opt"], "rounds": 1});
+    let args = json!({"name": "verdict_bench", "arguments": args});
+    let queued = tool_json(&mcp_exchange(api, TOKEN_PRO, &[(1, "tools/call", args)])[&1]);
+    let warning = queued["warning"].as_str().unwrap();
+    assert!(
+        warning.contains("1 round,") && warning.contains("which version"),
+        "{warning}"
+    );
+    let args = ["bench", "main", "--rounds", "8", "--detach"];
+    let err = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &args));
+    assert!(!err.contains("rounds or more"), "{err}");
+
     let gate = ["bench", "main", "--fail-on-regression"];
     let gate = stderr_of(&run_verdict(api, TOKEN_PRO, &repo, &gate));
     assert!(gate.contains("compare two versions"), "{gate}");

@@ -24,6 +24,23 @@ pub const BILLING_PAGE_URL: &str = "https://verdict.build/dashboard/billing";
 /// The same text that the API gives for a billing change while paid plans are closed.
 pub const PAID_PLANS_CLOSED: &str = "Paid plans are not available yet.";
 
+/// Fewer rounds than this give no 99% range, so the result has no direction.
+pub const MIN_ROUNDS: u32 = 8;
+
+/// The warning for a run with too few rounds. The CLI and MCP show it before the run costs money.
+pub fn few_rounds_warning(rounds: u32, one_version: bool) -> Option<String> {
+    let missing = match one_version {
+        true => "show the 99% range of the time",
+        false => "say which version is faster",
+    };
+    let s = if rounds == 1 { "" } else { "s" };
+    (rounds < MIN_ROUNDS).then(|| {
+        format!(
+            "This run has {rounds} round{s}, so Verdict cannot {missing}. Use {MIN_ROUNDS} rounds or more for a result."
+        )
+    })
+}
+
 /// Commands longer than this byte length are summarized in `--json` outputs unless
 /// `--full-commands` is passed. Every result repeats its commands, so a long script would
 /// fill the context of an agent.
