@@ -1131,7 +1131,6 @@ fn sanitize_run_json(j: &Value) -> Value {
         "rounds": j["rounds"],
         "cost_usd": cost_usd,
         "created_at": j["created_at"],
-        "created_at_iso": j["created_at"].as_i64().map(verdict_cli::iso_utc),
     });
     if let Some(profile) = verdict_cli::profile_label(&j["profile_level"]) {
         obj["profile"] = json!(profile);
@@ -3062,8 +3061,10 @@ fn run(cli: Cli) -> Result<(), String> {
                             "cores": cfg.cores,
                             "rounds": effective_rounds,
                             "report_access": "private",
-                            "bundle": { "skipped_submodules": art.skipped_submodules },
                         });
+                        if !art.skipped_submodules.is_empty() {
+                            out["bundle"] = json!({"skipped_submodules": art.skipped_submodules});
+                        }
                         if let Some(warning) = few_rounds {
                             out["warning"] = json!(warning);
                         }
@@ -4841,16 +4842,11 @@ fn parse_log_retention(raw: &str) -> Result<i64, String> {
     verdict_cli::config::parse_log_retention_spec(raw)
 }
 
-/// Set `field` (`build_cmd` or `bench_cmd`) on `target`, summarizing scripts > 1,000 bytes
-/// with `*_bytes`, `*_sha256`, and `*_truncated` unless `full_commands` is true.
+/// Set `field` (`build_cmd` or `bench_cmd`) on `target`. A long command is shortened unless
+/// `full_commands` is true.
 fn apply_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = verdict_cli::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    let shown = verdict_cli::format_command_field(cmd, full_commands, "--full-commands");
+    target[field] = Value::String(shown);
 }
 
 /// Enrich a cleaned receipt JSON with job metadata (`status`, `cost_usd`, `build_cmd`,
@@ -4894,7 +4890,6 @@ fn build_enriched_result_json(
         }
         if let Some(c_at) = job["created_at"].as_i64() {
             clean["created_at"] = json!(c_at);
-            clean["created_at_iso"] = json!(verdict_cli::iso_utc(c_at));
         }
         if let Some(r) = job["status_reason"].as_str().filter(|s| !s.is_empty()) {
             clean["status_reason"] = Value::String(friendly_stop_reason(r));
@@ -4995,7 +4990,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(verdict_cli::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -5025,7 +5019,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         },
         "profiling": profiling,
         "checks": bench_checks(r),
-        "sha256_seal": r["sha256_seal"],
     });
     verdict_cli::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {

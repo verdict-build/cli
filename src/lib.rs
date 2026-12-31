@@ -48,23 +48,21 @@ pub const INLINE_CMD_MAX_BYTES: usize = 300;
 const INLINE_CMD_PREVIEW_BYTES: usize = 120;
 
 /// Format `build_cmd` or `bench_cmd` for JSON output. Short commands (`<= 300` bytes) or
-/// `--full-commands` are returned verbatim. Long commands return an explicit preview plus
-/// byte length and SHA-256 so callers can verify identity without blowing out context.
-pub fn format_command_field(cmd: &str, full_commands: bool) -> (String, Option<(usize, String)>) {
+/// `--full-commands` are returned verbatim. The preview of a long command says that it is
+/// shortened, and `full_option` tells the reader how to get all of it.
+pub fn format_command_field(cmd: &str, full_commands: bool, full_option: &str) -> String {
     if full_commands || cmd.len() <= INLINE_CMD_MAX_BYTES {
-        return (cmd.to_string(), None);
+        return cmd.to_string();
     }
     let total = cmd.len();
-    let sha = update::sha256_hex(cmd.as_bytes());
     let mut cut = INLINE_CMD_PREVIEW_BYTES.min(total);
     while cut > 0 && !cmd.is_char_boundary(cut) {
         cut -= 1;
     }
-    let preview = format!(
-        "{}\n... [truncated: showing {cut} of {total} bytes; pass `--full-commands` for the full text]",
+    format!(
+        "{}\n... [truncated: showing {cut} of {total} bytes; pass `{full_option}` for the full text]",
         &cmd[..cut]
-    );
-    (preview, Some((total, sha)))
+    )
 }
 
 /// The text inside a `=== ... ===` header line of the run log.
@@ -368,19 +366,12 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
 }
 
 /// The fields of a result that are the same for all candidates of a run.
-const RUN_FIELDS: [&str; 13] = [
+const RUN_FIELDS: [&str; 6] = [
     "bench_cmd",
-    "bench_cmd_bytes",
-    "bench_cmd_sha256",
-    "bench_cmd_truncated",
     "build_cmd",
-    "build_cmd_bytes",
-    "build_cmd_sha256",
-    "build_cmd_truncated",
     "hardware",
     "image_version",
     "created_at",
-    "created_at_iso",
     "logs_truncated",
 ];
 
@@ -1306,20 +1297,21 @@ BenchA 11 ns/op
 
     #[test]
     fn format_command_field_summarizes_long_scripts_and_preserves_short_ones() {
-        let (short, meta) = format_command_field("make bench", false);
-        assert_eq!(short, "make bench");
-        assert!(meta.is_none());
+        let option = "--full-commands";
+        assert_eq!(
+            format_command_field("make bench", false, option),
+            "make bench"
+        );
 
         let big = "echo hello\n".repeat(200);
-        let (preview, meta) = format_command_field(&big, false);
-        assert!(preview.contains("--full-commands"));
-        let (bytes, sha) = meta.unwrap();
-        assert_eq!(bytes, big.len());
-        assert_eq!(sha.len(), 64);
-
-        let (full, meta2) = format_command_field(&big, true);
-        assert_eq!(full, big);
-        assert!(meta2.is_none());
+        let preview = format_command_field(&big, false, option);
+        assert!(
+            preview.ends_with(
+                "[truncated: showing 120 of 2200 bytes; pass `--full-commands` for the full text]"
+            ),
+            "{preview}"
+        );
+        assert_eq!(format_command_field(&big, true, option), big);
     }
 }
 

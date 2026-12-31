@@ -205,13 +205,9 @@ fn microusd_to_usd(micro: i64) -> f64 {
 }
 
 fn apply_mcp_command_field(target: &mut Value, field: &str, cmd: &str, full_commands: bool) {
-    let (display, meta) = crate::format_command_field(cmd, full_commands);
-    target[field] = Value::String(display);
-    if let Some((bytes, sha)) = meta {
-        target[format!("{field}_bytes")] = json!(bytes);
-        target[format!("{field}_sha256")] = Value::String(sha);
-        target[format!("{field}_truncated")] = json!(true);
-    }
+    // The hint of a shortened command must name the MCP argument.
+    let shown = crate::format_command_field(cmd, full_commands, "full_commands: true");
+    target[field] = Value::String(shown);
 }
 
 fn format_clean_receipt_json(r: &Value) -> Value {
@@ -256,7 +252,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let mut out = json!({
         "run_id": r["run_id"],
         "created_at": r["created_at"],
-        "created_at_iso": r["created_at"].as_i64().map(crate::iso_utc),
         "bench_cmd": r["bench_cmd"],
         "rounds": {
             "completed": completed,
@@ -291,7 +286,6 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
         "report_url": r["run_id"].as_str().map(crate::run_url),
         "report_access": "private",
-        "sha256_seal": r["sha256_seal"],
     });
     crate::add_round_counts(&mut out, v);
     if let Some(bc) = r["bench_cmd"].as_str() {
@@ -333,7 +327,6 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     clean["logs_truncated"] = json!(view["logs_truncated"].as_bool().unwrap_or(false));
     if let Some(c_at) = view["created_at"].as_i64() {
         clean["created_at"] = json!(c_at);
-        clean["created_at_iso"] = json!(crate::iso_utc(c_at));
     }
     if let Some(r) = view["status_reason"].as_str().filter(|s| !s.is_empty()) {
         clean["status_reason"] = Value::String(friendly_mcp_stop_reason(r));
@@ -342,17 +335,6 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["stopped_early"] = json!(true);
         if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
             comp.insert("verdict".into(), Value::Null);
-        }
-    }
-    // The hint of a shortened command must name the MCP argument.
-    for field in ["bench_cmd", "build_cmd"] {
-        if clean[format!("{field}_truncated")] == json!(true)
-            && let Some(cmd) = clean[field].as_str()
-        {
-            clean[field] = json!(cmd.replace(
-                "pass `--full-commands` for",
-                "pass `full_commands: true` for"
-            ));
         }
     }
     if all_cases {
@@ -467,7 +449,6 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "rounds": job["rounds"],
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
-        "created_at_iso": job["created_at"].as_i64().map(crate::iso_utc),
     });
     if let Some(profile) = crate::profile_label(&job["profile_level"]) {
         obj["profile"] = json!(profile);

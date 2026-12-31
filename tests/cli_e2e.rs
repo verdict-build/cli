@@ -2283,7 +2283,11 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
     let result = tool_json(&replies[&5]);
     assert_eq!(result["comparison"]["verdict"], "No difference");
     assert_eq!(result["profiling"]["runtime"][0]["change"], "new");
-    assert_eq!(result["created_at_iso"], "1970-01-01T00:00:00Z");
+    // One form of the time, and no fields that repeat others.
+    assert_eq!(result["created_at"], 0);
+    for field in ["created_at_iso", "sha256_seal", "bench_cmd_bytes"] {
+        assert!(result.get(field).is_none(), "{field}: {result}");
+    }
     assert_eq!(result["cases"][0]["name"], "BenchmarkRead");
     assert_eq!(result["cases"][0]["speedup_ratio"], 2.0);
     assert_eq!(result["cases"][0]["verdict"], "Faster");
