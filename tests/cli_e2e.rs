@@ -1323,6 +1323,62 @@ fn equal_versions_all_run_with_their_own_labels() {
 }
 
 #[test]
+fn a_version_that_git_does_not_know_gives_the_next_step() {
+    let tmp = std::env::temp_dir().join(format!("verdict-cli-e2e-git-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    init_bench_repo(&repo);
+    for dir in ["repo/src", "plain", "empty", "parent/probe"] {
+        fs::create_dir_all(tmp.join(dir)).unwrap();
+    }
+    fs::write(tmp.join("plain/a"), "1").unwrap();
+    let git = |dir: &Path, args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(dir).output();
+        assert!(out.unwrap().status.success());
+    };
+    git(
+        &repo,
+        &["worktree", "add", "-q", "--detach", "../parent/wt", "opt"],
+    );
+    git(&tmp.join("empty"), &["init", "-q"]);
+    let (api, _, posts) = spawn_mock_api();
+    let bench = |dir: &str, version: &str| {
+        let args = ["bench", version, "--bench", "true", "--detach"];
+        stderr_of(&run_verdict(api, TOKEN_PRO, &tmp.join(dir), &args))
+    };
+    for (dir, version, part) in [
+        ("plain", ".", "is not in a Git repository"),
+        ("plain", "main", "run `git init` in it first"),
+        ("repo", "src", "`src` is a folder"),
+        ("repo", "./src", "write `.`."),
+        ("repo/src", "../src", "write `.`."),
+        ("repo", "../plain", "run `git init` in it"),
+        ("repo", "../nope", "The folder `../nope` does not exist"),
+        ("repo", "wt", "/parent/wt`"),
+        ("repo", "nope", "Run `git branch -a`"),
+        ("empty", "main", "has no commit yet"),
+    ] {
+        let err = bench(dir, version);
+        assert!(err.contains(part), "{dir} {version}: {err}");
+        assert!(!err.contains("fatal"), "{err}");
+    }
+    assert!(sent_jobs(&posts).is_empty());
+
+    // Each form that a message names works.
+    git(&tmp.join("plain"), &["init", "-q"]);
+    for (dir, version) in [
+        ("repo", "../plain"),
+        ("repo", "../parent/wt"),
+        ("repo/src", "."),
+        ("empty", "."),
+    ] {
+        let err = bench(dir, version);
+        assert!(err.contains("Packaged"), "{dir} {version}: {err}");
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn a_run_with_several_candidates_shows_all_of_them() {
     let (api, _, posts) = spawn_mock_api();
     let run = |args: &[&str]| run_verdict(api, TOKEN_PRO, Path::new("/"), args);

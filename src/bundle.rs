@@ -680,6 +680,7 @@ fn snapshot_worktree(
     exclude_patterns: &[String],
     mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
+    check_git_folder(wt_dir)?;
     let raw_files = git_out(
         wt_dir,
         &[
@@ -795,6 +796,78 @@ fn snapshot_worktree(
     ))
 }
 
+/// An error with a next step when git cannot read the files of `dir`.
+fn check_git_folder(dir: &Path) -> Result<(), String> {
+    match git_out(dir, &["rev-parse", "--is-inside-work-tree"], &[]) {
+        Ok(out) if out.trim() == "true" => Ok(()),
+        Ok(_) => Err(format!(
+            "`{}` has no checked-out files. Use the folder of a worktree of this repository.",
+            dir.display()
+        )),
+        Err(e) if e.contains("not a git repository") => Err(format!(
+            "`{}` is not in a Git repository. Go to the folder of your repository, or pass it with `--repo-path`. To measure a folder without Git, run `git init` in it first.",
+            dir.display()
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Why git does not know the version `name`, and what to write instead.
+fn no_version_error(repo_root: &Path, name: &str, git_error: &str) -> String {
+    let lower = git_error.to_ascii_lowercase();
+    if lower.contains("ambiguous") {
+        return format!(
+            "`{name}` matches more than one commit or branch. Use a longer commit SHA or the full branch name."
+        );
+    }
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let cwd = std::env::current_dir().unwrap_or_else(|_| repo_root.to_path_buf());
+    // A folder with its own `.git` is a version, so this one has none.
+    if let Some(folder) = [cwd.join(name), repo_root.join(name)]
+        .iter()
+        .find(|path| !name.is_empty() && path.is_dir())
+    {
+        let next = if folder.join(".git").exists() {
+            format!("To test the files in it, write `{}`.", folder.display())
+        } else if real(folder).starts_with(real(repo_root)) {
+            "To test the current files of the whole repository, write `.`.".to_string()
+        } else {
+            format!("To test the files in it, run `git init` in it, then write `{name}` again.")
+        };
+        return format!("`{name}` is a folder, not a branch, a commit or a Git worktree. {next}");
+    }
+    // The name of a worktree, or of a repository next to this one, without its path.
+    let worktrees = git_out(repo_root, &["worktree", "list", "--porcelain"], &[]);
+    let worktrees = worktrees.unwrap_or_default();
+    let next_to = repo_root.parent().map(|parent| parent.join(name));
+    let elsewhere = worktrees
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree ").map(PathBuf::from))
+        .filter(|path| path.file_name().is_some_and(|n| n == name))
+        .chain(next_to)
+        .find(|path| !name.is_empty() && path.join(".git").exists());
+    if let Some(path) = elsewhere {
+        return format!(
+            "Git has no commit or branch `{name}`, but there is a folder with this name. To test the files in it, write `{}`.",
+            path.display()
+        );
+    }
+    if name.starts_with(['.', '/']) {
+        return format!("The folder `{name}` does not exist.");
+    }
+    if git_out(repo_root, &["rev-parse", "--verify", "HEAD"], &[]).is_err() {
+        return format!(
+            "Git has no commit or branch `{name}`, because this repository has no commit yet. Commit your files, or write `.` to test your current files."
+        );
+    }
+    if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
+        return format!(
+            "`{name}` is not in this shallow clone. Run `git fetch --unshallow`, or fetch the branch."
+        );
+    }
+    format!("Git has no commit or branch `{name}`. Run `git branch -a` to see the branches.")
+}
+
 /// Snapshot a committed git ref into a filtered orphan root commit (zero parent history).
 /// Each file of the commit is uploaded, except the paths that match `exclude_patterns`.
 fn snapshot_git_ref(
@@ -804,34 +877,9 @@ fn snapshot_git_ref(
     exclude_patterns: &[String],
     mounts: &[MountSpec],
 ) -> Result<(String, String, bool, usize, BTreeSet<String>), String> {
-    if git_out(repo_root, &["rev-parse", "--is-inside-work-tree"], &[]).is_err() {
-        return Err(
-            "Not in a git repository. Run `verdict bench` in a repository, or pass its path with `--repo-path`."
-                .into(),
-        );
-    }
     let rev_arg = format!("{ref_spec}^{{commit}}");
     let real_sha = git_out(repo_root, &["rev-parse", "--verify", &rev_arg], &[])
-        .map_err(|err| {
-            let lower = err.to_ascii_lowercase();
-            if lower.contains("ambiguous") {
-                format!(
-                    "`{ref_spec}` matches more than one commit or branch. Use a longer commit SHA or the full branch name."
-                )
-            } else if lower.contains("unknown revision") && repo_root.join(".git/shallow").exists() {
-                format!(
-                    "`{ref_spec}` is not in this shallow clone. Run `git fetch --unshallow`, or fetch the branch."
-                )
-            } else if repo_root.join(ref_spec).is_dir() && !repo_root.join(ref_spec).join(".git").exists() {
-                format!(
-                    "`{ref_spec}` is a folder, not a git worktree. Pass a git ref, `.` or the path of a git worktree."
-                )
-            } else {
-                format!(
-                    "Git has no commit or branch `{ref_spec}`. Run `git branch -a` to see the branches."
-                )
-            }
-        })?
+        .map_err(|err| no_version_error(repo_root, ref_spec, &err))?
         .trim()
         .to_string();
 
@@ -958,6 +1006,7 @@ pub fn create_clean_bundle(
     exclude_patterns: &[String],
     out_bundle: &Path,
 ) -> Result<BundleArtifact, String> {
+    check_git_folder(repo_root)?;
     let nonce = unique_run_nonce();
     let mut excluded_set: BTreeSet<String> = BTreeSet::new();
     // The submodules whose files are not in the upload (not checked out, or the commit is not
