@@ -22,6 +22,7 @@ use verdict_cli::config::{Credentials, RepoConfig, resolve_config_path, resolve_
 use verdict_cli::local_run::{
     TempWorkspace, detect_local_cpu_model, local_host_warning, run_local,
 };
+use verdict_cli::log_hint::empty_log_reason;
 use verdict_cli::mcp;
 use verdict_cli::output::strip_terminal_escapes;
 use verdict_cli::update::{self, UpdateOptions};
@@ -3930,6 +3931,8 @@ fn run(cli: Cli) -> Result<(), String> {
             if tty
                 && !cli.json
                 && !*events
+                // The viewer shows the complete log, so a filter needs the plain output.
+                && (*follow || !filter.is_active())
                 && let Ok(initial_job) = api.get_json::<Value>(&format!("/v1/jobs/{run_id}"))
             {
                 let st = initial_job["status"].as_str().unwrap_or("");
@@ -4236,7 +4239,17 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
 
                 // Default: stream the ENTIRE log (up to 2 GiB) without paging or 10 MiB caps!
-                if let Ok(resp) = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream")) {
+                let stream = api.get_stream(&format!("/v1/jobs/{run_id}/raw-logs/stream"));
+                // Do not answer a filtered command with the complete list of events.
+                if has_section_or_line_filter && let Err(e) = stream {
+                    return Err(verdict_cli::run_error(run_id, e));
+                }
+                // A second request gives the reason, only when there is no output.
+                let no_output = |log: &str| -> Option<String> {
+                    let job: Value = api.get_json(&format!("/v1/jobs/{run_id}")).ok()?;
+                    Some(empty_log_reason(&job, &filter, log))
+                };
+                if let Ok(resp) = stream {
                     use std::io::Read;
                     let total_bytes = resp
                         .header("x-verdict-log-total-bytes")
@@ -4270,22 +4283,28 @@ fn run(cli: Cli) -> Result<(), String> {
                         let filtered = if has_section_or_line_filter {
                             filter.apply(&clean_full)
                         } else {
-                            clean_full
+                            clean_full.clone()
                         };
+                        let empty = filtered
+                            .is_empty()
+                            .then(|| no_output(&clean_full))
+                            .flatten();
                         if cli.json {
-                            outln!(
-                                "{}",
-                                serde_json::to_string_pretty(&json!({
-                                    "run_id": run_id,
-                                    "raw_log": filtered,
-                                    "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
-                                    "filtered": has_section_or_line_filter,
-                                    "truncated": log_limit_reached || lost_bytes > 0,
-                                    "log_limit_reached": log_limit_reached,
-                                    "lost_bytes": lost_bytes,
-                                }))
-                                .unwrap()
-                            );
+                            let mut out = json!({
+                                "run_id": run_id,
+                                "raw_log": filtered,
+                                "total_bytes": total_bytes.unwrap_or(raw_bytes.len() as u64),
+                                "filtered": has_section_or_line_filter,
+                                "truncated": log_limit_reached || lost_bytes > 0,
+                                "log_limit_reached": log_limit_reached,
+                                "lost_bytes": lost_bytes,
+                            });
+                            if let Some(reason) = empty {
+                                out["no_output_reason"] = json!(reason);
+                            }
+                            outln!("{}", serde_json::to_string_pretty(&out).unwrap());
+                        } else if let Some(reason) = empty {
+                            errln!("{reason}");
                         } else {
                             let mut out = io::stdout().lock();
                             let _ = write!(out, "{filtered}");
@@ -4349,6 +4368,11 @@ fn run(cli: Cli) -> Result<(), String> {
                         let _ = out.flush();
                         drop(out);
                         check_size(received)?;
+                        if received == 0
+                            && let Some(reason) = no_output("")
+                        {
+                            errln!("{reason}");
+                        }
                         if tty && !*no_summary {
                             outln!();
                             print_fetched_run_summary(&api, run_id, None, false);

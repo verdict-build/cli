@@ -2322,6 +2322,30 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         &["status", "run_active", "--json"],
     ));
     assert!(text.contains("\"total_cost_usd\": 4.1"), "{text}");
+    // A filter that finds nothing says why, on stderr, in the JSON and in MCP.
+    let logs = |args: &[&str]| {
+        let args = [&["logs", "run_cases"], args].concat();
+        run_verdict(api, TOKEN, Path::new("/"), &args)
+    };
+    for (args, part) in [
+        (["--grep", "nothing"], "contains `nothing`"),
+        (["--side", "candidate 4"], "There is no candidate 4"),
+        (["--phase", "profile"], "did not ask for a profile"),
+        (["--round", "11"], "ended before round 11"),
+    ] {
+        let out = logs(&args);
+        assert!(out.status.success() && out.stdout.is_empty());
+        assert!(stderr_of(&out).contains(part), "{}", stderr_of(&out));
+        let json = logs(&[&args[..], &["--json"]].concat());
+        let json: Value = serde_json::from_str(&stdout_of(&json)).unwrap();
+        assert!(json["no_output_reason"].as_str().unwrap().contains(part));
+    }
+    let args = json!({"run_id": "run_cases", "side": "candidate 4", "phase": "bench"});
+    let args = call("verdict_logs", args);
+    let reply = &mcp_exchange(api, TOKEN, &[(1, "tools/call", args)])[&1];
+    let reason = tool_json(reply)["no_output_reason"].clone();
+    assert!(reason.as_str().unwrap().contains("There is no candidate 4"));
+
     let out = run_verdict(
         api,
         TOKEN,

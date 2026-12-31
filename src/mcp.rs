@@ -1137,7 +1137,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_logs",
             "Read Run Logs",
-            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
+            "Read what the build and the benchmark printed, for example to find out why a run failed. To get only the part that you need, use `phase`, `side`, `round`, `grep` or `tail_lines`. If `truncated` is true, `how_to_read_more` tells you how to get the rest. If there is no output, `no_output_reason` tells you why. To compare the benchmarks in the output, use `verdict_results` with `cases: true` instead.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1295,8 +1295,15 @@ fn filtered_log_page(
     let mut raw = Vec::new();
     io::Read::read_to_end(&mut resp.into_reader(), &mut raw)
         .map_err(|e| format!("Could not read the full log: {e}"))?;
-    let text = filter.apply(&strip_ansi_mcp(&String::from_utf8_lossy(&raw)));
+    let log = strip_ansi_mcp(&String::from_utf8_lossy(&raw));
+    let text = filter.apply(&log);
     let mut page = text_page(&text, offset, max_bytes, tail_bytes);
+    if text.is_empty()
+        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+    {
+        let reason = crate::log_hint::empty_log_reason(&job, filter, &log);
+        page["no_output_reason"] = json!(mcp_words(&reason));
+    }
     page["log_limit_reached"] = json!(limit_reached);
     page["lost_bytes"] = json!(lost_bytes.unwrap_or(0));
     Ok(page)
@@ -2082,7 +2089,8 @@ fn dispatch_tool(
                 } else {
                     format!("/v1/jobs/{id}/raw-logs?offset={offset}&limit={max_bytes}")
                 };
-                let fetched = if filter.is_active() {
+                let filtered = filter.is_active();
+                let fetched = if filtered {
                     filtered_log_page(api, &id, &filter, offset, max_bytes, tail_bytes)
                 } else {
                     api.get_json::<Value>(&query)
@@ -2096,6 +2104,15 @@ fn dispatch_tool(
                 if let Ok(raw) = fetched
                     && let Some(text) = raw["raw_log"].as_str()
                 {
+                    // An empty log needs a reason, also without a filter.
+                    let mut reason = raw["no_output_reason"].clone();
+                    if !filtered
+                        && raw["total_bytes"] == 0
+                        && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
+                    {
+                        let text = crate::log_hint::empty_log_reason(&job, &filter, "");
+                        reason = json!(mcp_words(&text));
+                    }
                     let clean = strip_ansi_mcp(text);
                     let returned_offset = raw["offset"].as_u64().unwrap_or(offset);
                     let returned_bytes =
@@ -2148,7 +2165,7 @@ fn dispatch_tool(
                         None
                     };
 
-                    return Ok(json!({
+                    let mut out = json!({
                         "run_id": id,
                         "raw_log": clean,
                         "offset": returned_offset,
@@ -2163,7 +2180,11 @@ fn dispatch_tool(
                         "incomplete": crate::lost_log_notice(lost_bytes),
                         "how_to_read_more": how_to_read_more,
                         "expires_at": raw["expires_at"],
-                    }));
+                    });
+                    if reason.is_string() {
+                        out["no_output_reason"] = reason;
+                    }
+                    return Ok(out);
                 }
             }
             let after = after.unwrap_or(0);
