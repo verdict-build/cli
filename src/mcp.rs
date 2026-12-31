@@ -249,12 +249,12 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     let mut profiling = crate::format_profiling_json(
         &r["categories"],
         &r["symbols"],
-        r["slug"].as_str(),
+        r["run_id"].as_str(),
         all_symbols,
     );
     crate::details::add_origins(&mut profiling, r, all_symbols);
     let mut out = json!({
-        "run_id": r["slug"],
+        "run_id": r["run_id"],
         "created_at": r["created_at"],
         "created_at_iso": r["created_at"].as_i64().map(crate::iso_utc),
         "bench_cmd": r["bench_cmd"],
@@ -289,7 +289,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         "checks": r["checks"]
             .as_array()
             .map_or_else(|| json!([]), |list| Value::Array(list.clone())),
-        "report_url": r["slug"].as_str().map(crate::run_url),
+        "report_url": r["run_id"].as_str().map(crate::run_url),
         "report_access": "private",
         "sha256_seal": r["sha256_seal"],
     });
@@ -368,10 +368,8 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
 
 /// The report of a view, or `None` when the view has none.
 fn view_receipt(api: &ApiClient, view: &Value) -> Result<Option<Value>, ToolDispatchErr> {
-    view["receipt_slug"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(|slug| api.get_json(&format!("/v1/receipts/{slug}")))
+    crate::report_id(view)
+        .map(|id| api.get_json(&format!("/v1/receipts/{id}")))
         .transpose()
         .map_err(ToolDispatchErr::ToolError)
 }

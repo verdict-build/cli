@@ -212,7 +212,7 @@ pub fn result_views(job: &Value) -> Vec<Value> {
     run.as_object_mut().map(|run| run.remove("candidates"));
     let view = |(i, candidate): (usize, &Value)| {
         let mut view = run.clone();
-        for key in ["status", "status_reason", "receipt_slug", "result"] {
+        for key in ["status", "status_reason", "has_report", "result"] {
             view[key] = candidate[key].clone();
         }
         view["candidate"] = candidate.clone();
@@ -298,13 +298,23 @@ pub fn candidate_name(view: &Value) -> &str {
     text("label").or_else(|| text("ref")).unwrap_or_default()
 }
 
+/// The ID of the report of a view, or `None` when the view has no report. It is the ID of the
+/// candidate. A run of one version has no candidate, so its report has the ID of the run.
+pub fn report_id(view: &Value) -> Option<&str> {
+    let owner = if view["candidate"].is_object() {
+        &view["candidate"]
+    } else {
+        view
+    };
+    owner["id"]
+        .as_str()
+        .filter(|_| view["has_report"] == json!(true))
+}
+
 /// Adds the candidates of a run to its summary: `candidate` for one, and `candidates` with their
 /// status for more. `reason` makes a stored failure reason readable.
 pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> String) {
-    let report = |view: &Value| {
-        let slug = view["receipt_slug"].as_str().filter(|s| !s.is_empty())?;
-        Some(run_url(slug))
-    };
+    let report = |view: &Value| report_id(view).map(run_url);
     let views = result_views(job);
     if let [view] = views.as_slice() {
         if !candidate_name(view).is_empty() {
@@ -1135,9 +1145,9 @@ BenchA 11 ns/op
             "id": "run_1", "repo": "kv", "status": "succeeded", "status_reason": "",
             "base_label": "main", "charged_microusd": 2_500_000, "build_base_ms": 5.0,
             "candidates": [
-                {"id": "run_1", "label": "a", "status": "succeeded", "receipt_slug": "run_1", "build_ms": 6.0},
-                {"id": "run_1_2", "label": "b", "status": "failed", "status_reason": "exit 2", "receipt_slug": null},
-                {"id": "run_1_3", "label": "c", "status": "succeeded", "receipt_slug": "run_1_3"},
+                {"id": "run_1", "label": "a", "status": "succeeded", "has_report": true, "build_ms": 6.0},
+                {"id": "run_1_2", "label": "b", "status": "failed", "status_reason": "exit 2", "has_report": false},
+                {"id": "run_1_3", "label": "c", "status": "succeeded", "has_report": true},
             ],
         });
         let views = result_views(&job);

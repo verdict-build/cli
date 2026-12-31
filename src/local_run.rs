@@ -700,7 +700,7 @@ where
 
     let receipt = |head_ref: &str, verdict: Value| {
         json!({
-            "slug": Value::Null,
+            "run_id": Value::Null,
             "repo": repo_name,
             "base_ref": base_label,
             "head_ref": head_ref,

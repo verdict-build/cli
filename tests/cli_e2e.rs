@@ -191,9 +191,9 @@ fn mock_balance(token: &str) -> Value {
 }
 
 /// The answer of the mock API to a change of the additional usage settings.
-fn mock_receipt(slug: &str, head: &str, delta: f64) -> Value {
+fn mock_receipt(id: &str, head: &str, delta: f64) -> Value {
     json!({
-        "slug": slug, "base_ref": "main", "head_ref": head, "bench_cmd": "./kv.test",
+        "run_id": id, "base_ref": "main", "head_ref": head, "bench_cmd": "./kv.test",
         "hardware": {"cpu_model": "Test CPU", "physical_cores": 1},
         "verdict": {"verdict_label": if delta < 0.0 { "Faster" } else { "Slower" }, "completed_rounds": 10,
             "total_rounds": 10, "base_median_ms": 100.0, "head_median_ms": 100.0 + delta, "delta_pct": delta,
@@ -294,24 +294,22 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "build_cache_hit": false,
                 "candidates": [{
                     "id": "job_mock_01", "ref": "opt", "label": "opt", "commit_sha": "c1", "status": "succeeded",
-                    "status_reason": "", "build_ms": 5.0, "receipt_slug": "verdict-myrepo-abc123"
+                    "status_reason": "", "build_ms": 5.0, "has_report": true
                 }]
             }),
         ),
-        ("GET", "/v1/receipts/verdict-myrepo-abc123") => {
-            (200, mock_receipt("verdict-myrepo-abc123", "opt", -20.0))
-        }
+        ("GET", "/v1/receipts/job_mock_01") => (200, mock_receipt("job_mock_01", "opt", -20.0)),
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
                 json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "build_ms": 5.0,
                     "status": if ok { "succeeded" } else { "failed" },
                     "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
-                    "receipt_slug": ok.then_some(id)})
+                    "has_report": ok})
             };
             (
                 200,
                 json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
-                "receipt_slug": null, "created_at": 0, "base_label": "main", "build_base_ms": 5.0, "build_cache_hit": false,
+                "has_report": false, "created_at": 0, "base_label": "main", "build_base_ms": 5.0, "build_cache_hit": false,
                 "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
                     candidate("run_many", "small", true),
                     candidate("run_many_2", "big", true),
@@ -429,12 +427,12 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_cases") => (
             200,
             json!({"id": "run_cases", "status": "succeeded", "charged_microusd": 1250, "created_at": 0,
-                "candidates": [{"id": "run_cases", "ref": "b", "label": "b", "status": "succeeded", "status_reason": "", "receipt_slug": "run_cases"}]}),
+                "candidates": [{"id": "run_cases", "ref": "b", "label": "b", "status": "succeeded", "status_reason": "", "has_report": true}]}),
         ),
         ("GET", "/v1/receipts/run_cases") => (
             200,
             json!({
-                "slug": "run_cases", "base_ref": "a", "head_ref": "b", "bench_cmd": "./kv.test", "hardware": {},
+                "run_id": "run_cases", "base_ref": "a", "head_ref": "b", "bench_cmd": "./kv.test", "hardware": {},
                 "verdict": {"verdict_label": "Inconclusive", "completed_rounds": 10, "total_rounds": 10,
                     "ci99_low_pct": -1.0, "ci99_high_pct": 0.7, "delta_pct": 0.1, "speedup_ratio": 1.0},
                 "categories": [{"category": "wait_idle", "base_ms": 0.0, "head_ms": 26.16, "delta_pct": 100.0}],
@@ -447,13 +445,13 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ),
         ("GET", "/v1/jobs/run_one") => (
             200,
-            json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "receipt_slug": "run_one", "created_at": 0,
+            json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "has_report": true, "created_at": 0,
                 "base_ref": "main", "base_label": "main", "candidates": [], "build_base_ms": 5.0, "build_cache_hit": false}),
         ),
         ("GET", "/v1/receipts/run_one") => (
             200,
             json!({
-                "slug": "run_one", "base_ref": "main", "head_ref": "", "bench_cmd": "./kv.test", "hardware": {},
+                "run_id": "run_one", "base_ref": "main", "head_ref": "", "bench_cmd": "./kv.test", "hardware": {},
                 "verdict": {"verdict_label": "Measured", "completed_rounds": 10, "total_rounds": 10, "base_median_ms": 1234.5,
                     "median_ci99_low_ms": 1230.0, "median_ci99_high_ms": 1240.0, "base_samples_ms": [1234.5], "base_instructions": [2000000]},
                 "categories": [{"category": "user_compute", "base_ms": 1200.0}, {"category": "wait_idle", "base_ms": 0.0}],
@@ -686,7 +684,7 @@ fn standalone_cli_diff_blocks_secrets_uploads_bundle_and_runs_mcp() {
     let parsed2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(
         parsed2["report_url"].as_str().unwrap(),
-        "https://verdict.build/r/verdict-myrepo-abc123"
+        "https://verdict.build/r/job_mock_01"
     );
 
     // 2b-bis. Native git worktree support (`verdict bench main ../wt-agent --json`)
@@ -2002,7 +2000,7 @@ fn api_requests_tell_the_client_and_count_mcp_tool_calls() {
     // `verdict_results` reads the run and then the result: only the first request counts.
     let results: Vec<&LoggedRequest> = mcp
         .iter()
-        .filter(|r| r.path.ends_with("job_mock_01") || r.path.ends_with("abc123"))
+        .filter(|r| r.path.ends_with("job_mock_01"))
         .collect();
     assert!(
         results.len() >= 2,
