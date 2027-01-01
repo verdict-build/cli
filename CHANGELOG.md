@@ -4,6 +4,10 @@ One line for each version, newest first. The line says what a user or an agent c
 not possible before. The CLI shows it one time after an update, and the release has the same text.
 The build fails when the version in `Cargo.toml` has no line here.
 
+## 0.20.0
+
+The JSON of each result has all cases, the time of each round, the cache misses and the disk reads, and a unique `name` for each version. `--profile-rate` takes more samples for short cases, and the benchmark gets the number of its round in `VERDICT_ROUND`. `verdict cancel --group` and `--label` cancel all runs of one name, and `can_retry` in each JSON error says if a new try is safe.
+
 ## 0.19.0
 
 Each number of rounds gives an answer, also 1 round, and each range shows its real confidence. Checks are advice below the result. `--fail-on-regression` also gives its answer for a run that stopped early.
