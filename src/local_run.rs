@@ -189,6 +189,8 @@ fn unpack_ref(bundle_path: &Path, ref_name: &str, dest_dir: &Path) -> Result<(),
 fn run_shell_cmd_with_progress<F>(
     dir: &Path,
     cmd_str: &str,
+    // The number of the round for the bench command, as in a real run. The build has none.
+    round: Option<usize>,
     percent: usize,
     phase: &str,
     message: &str,
@@ -213,6 +215,7 @@ where
     });
     cmd.args(["-c", cmd_str])
         .current_dir(dir)
+        .envs(round.map(|round| ("VERDICT_ROUND", round.to_string())))
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -645,6 +648,7 @@ where
         let built = run_shell_cmd_with_progress(
             &version.dir,
             build_cmd,
+            None,
             12 + side * 6 / versions.len(),
             "build",
             &message,
@@ -680,6 +684,7 @@ where
             let ran = run_shell_cmd_with_progress(
                 &version.dir,
                 bench_cmd,
+                Some(p + 1),
                 (20 + (p * alive.len() + place) * 75 / (pairs * alive.len())).min(95),
                 "bench",
                 &format!("Round {round}{}", version.suffix),
