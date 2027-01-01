@@ -146,7 +146,7 @@ A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
   - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles` and `branch_misses` are next to `instructions`. More `branch_misses` point to branches. If they did not change, look at memory and cache use.
 - A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, run the comparison with several function orders: see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
-- Do not compare `build.baseline_ms` with `build.candidate_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
+- Do not compare `build.baseline_ms` with `build.candidate_ms`. A version with a saved build shows 0. `build.cache_miss`, `build.baseline_saved_build` and `build.candidate_saved_build` say why a run built again, and `build.cache_note` explains it.
 
 ## Find the cause
 
