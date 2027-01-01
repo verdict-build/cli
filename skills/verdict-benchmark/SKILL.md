@@ -145,7 +145,7 @@ A negative `delta_pct` means that the candidate is faster. `baseline.name` is th
   - With many cases, a few can look changed by chance. Run a case alone before you make a claim about it.
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
-  - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles` and `branch_misses` are next to `instructions`. More `branch_misses` point to branches. If they did not change, look at memory and cache use.
+  - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles`, `branch_misses` and `cache_misses` are next to `instructions`. More `branch_misses` point to branches, and more `cache_misses` point to the layout of the data.
 - `disk_read_mean_us` of each side, when present, is the mean time of one disk read. If it differs between two runs, the disk had another speed: do not compare the times of these two runs. `checks` has `disk_slower` when some rounds of one run had a slower disk.
 - A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, use another function order in each round, with the variable `VERDICT_ROUND` that `bench` gets (1 in the first round): see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
 - Do not compare `build.baseline_ms` with `build.candidate_ms`. A version with a saved build shows 0. `build.cache_miss`, `build.baseline_saved_build` and `build.candidate_saved_build` say why a run built again, and `build.cache_note` explains it.
@@ -162,6 +162,7 @@ Add `--profile runtime,symbols` to a comparison.
   - The two values are nanoseconds since 1970: `time.time_ns()` in Python, `time.Now().UnixNano()` in Go, `SystemTime` in Rust, `performance.timeOrigin + performance.now()` in JavaScript (milliseconds, so multiply by 1e6), `${EPOCHREALTIME/./}000` in bash.
   - A case can have many parts, and several threads can print lines. Mark parts of a millisecond or more, not each operation. Print the lines after the measured work. The line can also have `ns` and `metrics`.
   - `profiling.covered_pct` is the part of the CPU time that the profile covers. If it is 100, no sample is in a marked part, and the check `profile_marks` says why.
+  - If a short case has too few samples, add `--profile-rate 10000`. The default is 1000 samples per second. The timed rounds do not change, but the extra run takes longer and costs more.
   - The marks change only the profile. The time of a round is still the time of the complete command.
   - Verdict counts CPU instructions only for a complete round. For the instructions of one case, run that case alone.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.

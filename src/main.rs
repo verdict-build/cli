@@ -162,6 +162,9 @@ enum Cmd {
         /// Find out where the time goes. `runtime` shows CPU and waiting time, and `runtime,symbols` also shows each function. `symbols` runs the benchmark one more time for each version, and you pay for this time as for the rounds. The program can mark its measured parts, so that the functions do not include the setup: see https://verdict.build/docs/profiling.
         #[arg(help_heading = "Measurement", long)]
         profile: Option<String>,
+        /// How many samples per second the profile of the functions takes, from 1000 to 10000. Use a higher rate when a short case has too few samples. The timed rounds stay the same, but more samples make the extra run longer, and you pay for this time. This needs `--profile symbols`. Default: 1000.
+        #[arg(help_heading = "Measurement", long, value_name = "SAMPLES", value_parser = clap::value_parser!(u32).range(1_000..=10_000))]
+        profile_rate: Option<u32>,
         /// How long each sync of a file takes in the rounds, for example `100us` or `1ms`. This is for `fsync` and all other ways to sync. All versions get the same time, so a slow moment of a disk does not change the result. See https://verdict.build/docs/isolation#time-of-a-sync.
         #[arg(help_heading = "Measurement", long, value_name = "TIME")]
         fsync: Option<String>,
@@ -2485,6 +2488,7 @@ fn run(cli: Cli) -> Result<(), String> {
             cores,
             timeout,
             profile,
+            profile_rate,
             fsync,
             max_usd,
             share,
@@ -2678,6 +2682,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(p) => parse_profile_spec(p, false)?,
                 None => "level0",
             };
+            if profile_rate.is_some() && profile_wire != "level2" {
+                return Err(
+                    "`--profile-rate` needs the profile of the functions. Pass `--profile runtime,symbols` too."
+                        .into(),
+                );
+            }
             let share_wire = match share {
                 Some(s) => Some(parse_profile_spec(s, true)?),
                 None => None,
@@ -2718,6 +2728,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ("`--label`", label.is_some()),
                     ("`--group`", group.is_some()),
                     ("`--profile`", profile.is_some()),
+                    ("`--profile-rate`", profile_rate.is_some()),
                     ("`--fsync`", fsync.is_some()),
                     ("`--max-usd`", max_usd.is_some()),
                     ("`--log-retention`", log_retention.is_some()),
@@ -2920,7 +2931,18 @@ fn run(cli: Cli) -> Result<(), String> {
                 let prof_desc = profile
                     .as_deref()
                     .filter(|_| !*local)
-                    .map(|p| format!(" · profile: {p}"))
+                    .map(|p| {
+                        let rate = profile_rate
+                            .map(|n| format!(" at {n} samples per second"))
+                            .unwrap_or_default();
+                        // The customer sees what the profile costs before the run starts.
+                        let extra = if profile_wire == "level2" {
+                            " (1 more paid run of each version)"
+                        } else {
+                            ""
+                        };
+                        format!(" · profile: {p}{rate}{extra}")
+                    })
                     .unwrap_or_default();
                 let rounds_desc = if effective_rounds == 1 {
                     " · 1 round".to_string()
@@ -3363,6 +3385,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "timeout_sec": effective_timeout,
                             "log_retention_sec": effective_log_retention_sec,
                             "profile_level": profile_wire,
+                            "profile_rate": profile_rate.unwrap_or(1_000),
                             // `null`: the default of Verdict.
                             "fsync": fsync,
                             "max_microusd": max_microusd,
