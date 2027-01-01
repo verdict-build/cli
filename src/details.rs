@@ -34,6 +34,35 @@ pub fn receipt_cases(receipt: &Value) -> Option<Vec<Value>> {
     Some(rows.iter().map(row).collect())
 }
 
+/// The time of each round of a case, from round 1 on. `null` is a round without the case.
+const ROUND_TIMES: [(&str, &str); 2] = [
+    ("base_rounds_ns", "baseline_rounds_ns"),
+    ("head_rounds_ns", "candidate_rounds_ns"),
+];
+
+fn add_round_times(row: &mut Value, case: &Value) {
+    for (from, to) in ROUND_TIMES {
+        if case[from].is_array() {
+            row[to] = case[from].clone();
+        }
+    }
+}
+
+/// Removes the time of each round from the cases of a result. An agent pays for each number that it
+/// reads, so the MCP server gives them only on request.
+pub fn drop_round_times(out: &mut Value) {
+    if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
+        results.iter_mut().for_each(drop_round_times);
+    }
+    for row in out["cases"].as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            for (_, name) in ROUND_TIMES {
+                row.remove(name);
+            }
+        }
+    }
+}
+
 /// The totals that the customer defined, in the form of `receipt_cases`.
 pub fn receipt_totals(receipt: &Value) -> Vec<Value> {
     let names = crate::winner::names(receipt);
@@ -103,6 +132,7 @@ pub fn add_summary_and_totals(out: &mut Value, receipt: &Value) {
 fn one_version_case(case: &Value) -> Value {
     let mut row =
         json!({"name": case["name"], "baseline_ns": case["base_ns"], "rounds": case["rounds"]});
+    add_round_times(&mut row, case);
     if case["base_skipped"].is_string() {
         row["baseline_skipped"] = case["base_skipped"].clone();
     }
@@ -141,6 +171,7 @@ pub fn show_one_version(out: &mut Value, receipt: &Value) {
 fn case_row(case: &Value) -> Value {
     let (base, head) = (&case["base_ns"], &case["head_ns"]);
     let mut row = json!({"name": case["name"], "baseline_ns": base, "candidate_ns": head, "rounds": case["rounds"]});
+    add_round_times(&mut row, case);
     for (from, to) in [
         ("base_skipped", "baseline_skipped"),
         ("head_skipped", "candidate_skipped"),
@@ -492,6 +523,31 @@ mod tests {
     fn case(name: &str, label: &str, delta: f64) -> Value {
         json!({"name": name, "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": delta,
             "ci99_low_pct": delta - 5.0, "ci99_high_pct": delta + 5.0, "confidence_pct": 99, "p_value": 0.002, "verdict_label": label})
+    }
+
+    #[test]
+    fn a_case_has_the_time_of_each_round_until_they_are_dropped() {
+        let mut row = case("get", "Slower", 5.0);
+        row["base_rounds_ns"] = json!([200.0, null]);
+        row["head_rounds_ns"] = json!([100.0, 101.5]);
+        let receipt = json!({"cases": [row, case("put", "Slower", 5.0)]});
+        let mut out = json!({"cases": receipt_cases(&receipt).unwrap()});
+        assert_eq!(out["cases"][0]["baseline_rounds_ns"], json!([200.0, null]));
+        assert_eq!(
+            out["cases"][0]["candidate_rounds_ns"],
+            json!([100.0, 101.5])
+        );
+        assert!(out["cases"][1].get("baseline_rounds_ns").is_none());
+        let mut several = json!({"results": [out.clone()]});
+        drop_round_times(&mut several);
+        assert!(several["results"][0]["cases"][0]["baseline_rounds_ns"].is_null());
+        drop_round_times(&mut out);
+        assert!(out["cases"][0].get("baseline_rounds_ns").is_none());
+        assert_eq!(out["cases"][0]["baseline_ns"], 200.0);
+
+        let one = json!({"head_ref": "", "cases": [{"name": "get", "base_ns": 5.0, "base_rounds_ns": [5.0]}]});
+        let rows = receipt_cases(&one).unwrap();
+        assert_eq!(rows[0]["baseline_rounds_ns"], json!([5.0]));
     }
 
     #[test]

@@ -579,7 +579,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({"version": "2026-12-15-0a1b2c3d", "os": "Ubuntu", "first_used_at": 0,
                 "tools": [{"name": "GCC", "version": "13.3.0", "group": "C and C++"}],
-                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}]}),
+                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}],
+                "machine": {"sizes": [{"max_cores": 7, "memory_mib": 7168, "work_disk_mib": 16384, "work_disk_mib_per_version": 8192}],
+                    "work_file_system": "ext4", "work_read_ahead_kib": 128, "system_read_ahead_kib": 128}}),
         ),
         (
             "GET",
@@ -1372,6 +1374,7 @@ fn repo_config_defaults_mounts_and_image() {
         text.contains("C and C++\n  GCC  13.3.0") && text.contains("zlib1g-dev 1:1.3"),
         "{text}"
     );
+    assert!(text.contains("Memory            7 GiB\n"), "{text}");
     let old = run_verdict(api, TOKEN_PRO, &repo, &["image", "2020-01-01-00000000"]);
     assert!(stderr_of(&old).contains("No image found with version"));
     let _ = fs::remove_dir_all(&tmp);
