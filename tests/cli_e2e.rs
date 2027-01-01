@@ -2901,6 +2901,8 @@ fn runs_have_labels_and_groups() {
         tree.len() == 40 && tree.bytes().all(|b| b.is_ascii_hexdigit()),
         "{tree}"
     );
+    let candidate = body["candidates"][0]["tree_sha"].as_str().unwrap();
+    assert!(candidate.len() == 40 && candidate != tree, "{candidate}");
     assert_eq!(
         (&body["label"], &body["group"]),
         (&json!("arena, try 2"), &json!("fast scan"))
