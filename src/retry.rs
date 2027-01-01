@@ -30,6 +30,30 @@ pub fn is_network_error(message: &str) -> bool {
     message.contains(UNREACHABLE) || message.contains(BROKEN)
 }
 
+/// The next step after a request that Verdict can have done, although it gave no good answer.
+const CHECK_FIRST: &str = "Verdict can have the request, so check that before you try again.";
+
+/// True when Verdict answered that it is busy or that it failed, after the last try.
+pub fn is_service_error(message: &str) -> bool {
+    !is_network_error(message) && message.contains("Could not ") && message.contains(" Tried ")
+}
+
+/// True when the same command can pass later, and to start it again does no harm.
+///
+/// A start of a run without an answer does no harm: a run that gets no files does not start and
+/// costs nothing. When the run has its files, a second command starts and bills a second run.
+pub fn can_retry(message: &str) -> bool {
+    let run_exists = [
+        "The upload for run",
+        "The run continues",
+        "The run is finished.",
+    ];
+    message.contains("interrupted by an infrastructure issue")
+        || (is_network_error(message) || is_service_error(message))
+            && !message.contains(CHECK_FIRST)
+            && !run_exists.iter().any(|text| message.contains(text))
+}
+
 /// The error for a long answer, such as a log, that stopped before its end.
 pub fn broken_download(error: &io::Error) -> String {
     format!(
@@ -362,7 +386,7 @@ fn final_text(
         Failure::Final(message) => message.clone(),
         Failure::Network { reason, sent } => {
             let next = if *sent && !is_repeatable(method, path) {
-                "Verdict can have the request, so check that before you try again."
+                CHECK_FIRST
             } else if reason.contains("TLS") {
                 "Check the clock of this computer, and any proxy or VPN. Then try again."
             } else {
@@ -370,11 +394,11 @@ fn final_text(
             };
             format!("{UNREACHABLE} to {purpose}: {reason}. {tried} {next}")
         }
-        // The text of the service says what to do.
-        Failure::Busy {
-            message: Some(message),
-            ..
-        } if tries == 1 => message.clone(),
+        // Verdict refuses a request before it does anything when there are too many (429).
+        Failure::Busy { code, message, .. } if *code != 429 && !is_repeatable(method, path) => {
+            let message = message.as_deref().unwrap_or("Verdict failed.");
+            format!("Could not {purpose}: {message} {tried} {CHECK_FIRST}")
+        }
         Failure::Busy {
             message: Some(message),
             ..
@@ -439,6 +463,7 @@ mod tests {
             ("DELETE", "/v1/tokens/1"),
             ("POST", "/v1/jobs"),
             ("POST", "/v1/jobs/run_1/cancel"),
+            ("POST", "/v1/jobs/cancel"),
             ("POST", "/v1/jobs/run_1/bundle/complete"),
         ] {
             let retry = Retry::fast(Duration::from_millis(60));
@@ -485,8 +510,35 @@ mod tests {
         let (error, _) = fail(&retry, "GET", "/v1/me", text);
         assert!(error.starts_with("Could not read your account: Too many requests. Tried "));
         assert!(!is_network_error(&error));
-        let (error, _) = fail(&retry, "POST", "/v1/tokens", text);
-        assert_eq!(error, "Too many requests.");
+        assert!(is_service_error(&error) && can_retry(&error));
+        // The token can exist, so a second command is not safe.
+        let (error, tries) = fail(&retry, "POST", "/v1/tokens", text);
+        assert_eq!(
+            (error.as_str(), tries),
+            (
+                "Could not create the token: Too many requests. Tried one time. Verdict can have the request, so check that before you try again.",
+                1
+            )
+        );
+        assert!(is_service_error(&error) && !can_retry(&error));
+    }
+
+    #[test]
+    fn a_new_start_is_not_safe_when_the_run_exists() {
+        let lost = "Could not reach Verdict to read the run: the request timed out. Tried 9 times in 60 seconds.";
+        assert!(can_retry(lost));
+        for text in [
+            format!("Lost connection while monitoring `run_1`. {lost} The run continues: x"),
+            format!("The upload for run run_1 failed. {lost}"),
+            format!("{lost} The run is finished. Get its result with x"),
+            "Benchmark command cannot be empty.".into(),
+            "Run failed: exit 1".into(),
+        ] {
+            assert!(!can_retry(&text), "{text}");
+        }
+        assert!(can_retry(
+            "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
+        ));
     }
 
     #[test]

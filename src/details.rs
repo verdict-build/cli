@@ -3,7 +3,8 @@
 
 use serde_json::{Value, json};
 
-/// The cases that a result shows by default. An agent pays for each line that it reads.
+/// The cases of a long list in the answer of an MCP tool. The answer goes into the context of a model.
+/// The JSON of the CLI always has all cases.
 const SHOWN_CASES: usize = 40;
 /// The functions of the project that a result shows by default.
 const SHOWN_FUNCTIONS: usize = 15;
@@ -31,6 +32,35 @@ pub fn receipt_cases(receipt: &Value) -> Option<Vec<Value>> {
         case_row
     };
     Some(rows.iter().map(row).collect())
+}
+
+/// The time of each round of a case, from round 1 on. `null` is a round without the case.
+const ROUND_TIMES: [(&str, &str); 2] = [
+    ("base_rounds_ns", "baseline_rounds_ns"),
+    ("head_rounds_ns", "candidate_rounds_ns"),
+];
+
+fn add_round_times(row: &mut Value, case: &Value) {
+    for (from, to) in ROUND_TIMES {
+        if case[from].is_array() {
+            row[to] = case[from].clone();
+        }
+    }
+}
+
+/// Removes the time of each round from the cases of a result. An agent pays for each number that it
+/// reads, so the MCP server gives them only on request.
+pub fn drop_round_times(out: &mut Value) {
+    if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
+        results.iter_mut().for_each(drop_round_times);
+    }
+    for row in out["cases"].as_array_mut().into_iter().flatten() {
+        if let Some(row) = row.as_object_mut() {
+            for (_, name) in ROUND_TIMES {
+                row.remove(name);
+            }
+        }
+    }
 }
 
 /// The totals that the customer defined, in the form of `receipt_cases`.
@@ -102,6 +132,7 @@ pub fn add_summary_and_totals(out: &mut Value, receipt: &Value) {
 fn one_version_case(case: &Value) -> Value {
     let mut row =
         json!({"name": case["name"], "baseline_ns": case["base_ns"], "rounds": case["rounds"]});
+    add_round_times(&mut row, case);
     if case["base_skipped"].is_string() {
         row["baseline_skipped"] = case["base_skipped"].clone();
     }
@@ -140,6 +171,7 @@ pub fn show_one_version(out: &mut Value, receipt: &Value) {
 fn case_row(case: &Value) -> Value {
     let (base, head) = (&case["base_ns"], &case["head_ns"]);
     let mut row = json!({"name": case["name"], "baseline_ns": base, "candidate_ns": head, "rounds": case["rounds"]});
+    add_round_times(&mut row, case);
     for (from, to) in [
         ("base_skipped", "baseline_skipped"),
         ("head_skipped", "candidate_skipped"),
@@ -158,6 +190,10 @@ fn case_row(case: &Value) -> Value {
             } else {
                 "candidate"
             });
+        }
+        // A script finds the same fields in each case.
+        for key in ["speedup_ratio", "delta_pct", "range", "verdict"] {
+            row[key] = Value::Null;
         }
         return row;
     };
@@ -274,9 +310,9 @@ pub fn regressions(
     Ok(found)
 }
 
-/// Adds `cases` and `cases_summary`. The changed cases come first in a long list, and the list
-/// has a limit unless `all` is true.
-pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
+/// Adds `cases` with each case that the report has, in the order of the output, and `cases_summary`.
+/// `total` is the number of cases that the benchmark printed.
+pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize) {
     if rows.is_empty() {
         return;
     }
@@ -284,22 +320,18 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     let one_side = rows.iter().filter(|r| r["only_in"].is_string()).count();
     let skipped = rows.iter().filter(|r| is_skipped(r)).count();
     let (faster, slower) = (count("Faster"), count("Slower"));
-    let shown = if all {
-        rows.len()
-    } else {
-        rows.len().min(SHOWN_CASES)
-    };
+    let total = total.max(rows.len());
     let mut summary = json!({
-        "total": total.max(rows.len()),
-        "faster": faster,
-        "slower": slower,
-        "no_clear_change": rows.len() - faster - slower - one_side - skipped,
-        "only_in_one_version": one_side,
-        "shown": shown,
+        "total": total,
+        "shown": rows.len(),
+        "cases_truncated": rows.len() < total,
     });
-    let one_version = rows.iter().all(|r| r.get("candidate_ns").is_none());
-    if one_version {
-        summary = json!({"total": total.max(rows.len()), "shown": shown});
+    let one_version = is_one_version(&rows);
+    if !one_version {
+        summary["faster"] = json!(faster);
+        summary["slower"] = json!(slower);
+        summary["no_clear_change"] = json!(rows.len() - faster - slower - one_side - skipped);
+        summary["only_in_one_version"] = json!(one_side);
     }
     if skipped > 0 {
         summary["skipped"] = json!(skipped);
@@ -313,47 +345,63 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         let count = |word: &str| metrics.iter().filter(|m| m["verdict"] == word).count();
         summary["metrics"] = json!({"better": count("Better"), "worse": count("Worse")});
     }
-    if shown < rows.len() {
-        let order = match one_version {
-            true => "",
-            false => {
-                "The list starts with the cases that only one version has or that a version skipped, then the largest changes. "
-            }
-        };
-        summary["notice"] = json!(format!(
-            "{order}For all cases, use `verdict results <run_id> --cases --json`, or `verdict_results` with `cases: true`."
-        ));
-    }
-    let mut rows = rows;
-    if shown < rows.len() {
-        let has_worse_metric = |r: &Value| {
-            let list = r["metrics"].as_array();
-            list.is_some_and(|list| list.iter().any(|m| m["verdict"] == "Worse"))
-        };
-        let rank = |r: &Value| {
-            let class = match r["verdict"].as_str() {
-                _ if r["only_in"].is_string() || is_skipped(r) => 0,
-                Some("Faster" | "Slower") => 1,
-                _ if has_worse_metric(r) => 1,
-                _ => 2,
-            };
-            (class, r["delta_pct"].as_f64().unwrap_or(0.0).abs())
-        };
-        rows.sort_by(|a, b| {
-            let (a, b) = (rank(a), rank(b));
-            a.0.cmp(&b.0).then(b.1.total_cmp(&a.1))
-        });
-        rows.truncate(shown);
-    }
     out["cases_summary"] = summary;
     out["cases"] = Value::Array(rows);
+}
+
+fn is_one_version(rows: &[Value]) -> bool {
+    rows.iter().all(|r| r.get("candidate_ns").is_none())
+}
+
+/// Shortens the long lists of cases in the JSON of a run, for the answer of an MCP tool. The changed
+/// cases come first. `cases_truncated` and `notice` say that the list is short.
+pub fn shorten_cases(out: &mut Value) {
+    if let Some(results) = out.get_mut("results").and_then(Value::as_array_mut) {
+        results.iter_mut().for_each(shorten_cases);
+    }
+    let Some(rows) = out.get_mut("cases").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if rows.len() <= SHOWN_CASES {
+        return;
+    }
+    let order = match is_one_version(rows) {
+        true => "",
+        false => {
+            "The list starts with the cases that only one version has or that a version skipped, then the largest changes. "
+        }
+    };
+    let has_worse_metric = |r: &Value| {
+        let list = r["metrics"].as_array();
+        list.is_some_and(|list| list.iter().any(|m| m["verdict"] == "Worse"))
+    };
+    let rank = |r: &Value| {
+        let class = match r["verdict"].as_str() {
+            _ if r["only_in"].is_string() || is_skipped(r) => 0,
+            Some("Faster" | "Slower") => 1,
+            _ if has_worse_metric(r) => 1,
+            _ => 2,
+        };
+        (class, r["delta_pct"].as_f64().unwrap_or(0.0).abs())
+    };
+    rows.sort_by(|a, b| {
+        let (a, b) = (rank(a), rank(b));
+        a.0.cmp(&b.0).then(b.1.total_cmp(&a.1))
+    });
+    rows.truncate(SHOWN_CASES);
+    let summary = &mut out["cases_summary"];
+    summary["shown"] = json!(SHOWN_CASES);
+    summary["cases_truncated"] = json!(true);
+    summary["notice"] = json!(format!(
+        "{order}For all cases, use `verdict_results` with `cases: true`."
+    ));
 }
 
 /// Adds the sentence about the cases, metrics and lines that the report does not keep.
 pub fn add_cases_note(out: &mut Value, receipt: &Value) {
     if receipt["cases_note"].is_string() {
         if !out["cases_summary"].is_object() {
-            out["cases_summary"] = json!({"total": 0, "shown": 0});
+            out["cases_summary"] = json!({"total": 0, "shown": 0, "cases_truncated": false});
         }
         out["cases_summary"]["note"] = receipt["cases_note"].clone();
     }
@@ -478,6 +526,31 @@ mod tests {
     }
 
     #[test]
+    fn a_case_has_the_time_of_each_round_until_they_are_dropped() {
+        let mut row = case("get", "Slower", 5.0);
+        row["base_rounds_ns"] = json!([200.0, null]);
+        row["head_rounds_ns"] = json!([100.0, 101.5]);
+        let receipt = json!({"cases": [row, case("put", "Slower", 5.0)]});
+        let mut out = json!({"cases": receipt_cases(&receipt).unwrap()});
+        assert_eq!(out["cases"][0]["baseline_rounds_ns"], json!([200.0, null]));
+        assert_eq!(
+            out["cases"][0]["candidate_rounds_ns"],
+            json!([100.0, 101.5])
+        );
+        assert!(out["cases"][1].get("baseline_rounds_ns").is_none());
+        let mut several = json!({"results": [out.clone()]});
+        drop_round_times(&mut several);
+        assert!(several["results"][0]["cases"][0]["baseline_rounds_ns"].is_null());
+        drop_round_times(&mut out);
+        assert!(out["cases"][0].get("baseline_rounds_ns").is_none());
+        assert_eq!(out["cases"][0]["baseline_ns"], 200.0);
+
+        let one = json!({"head_ref": "", "cases": [{"name": "get", "base_ns": 5.0, "base_rounds_ns": [5.0]}]});
+        let rows = receipt_cases(&one).unwrap();
+        assert_eq!(rows[0]["baseline_rounds_ns"], json!([5.0]));
+    }
+
+    #[test]
     fn a_long_list_of_cases_starts_with_what_matters() {
         let mut list: Vec<Value> = (0..60)
             .map(|i| case(&format!("same{i}"), "Inconclusive", 0.0))
@@ -488,7 +561,17 @@ mod tests {
         let receipt = json!({"cases": list});
         let rows = receipt_cases(&receipt).unwrap();
         let mut out = json!({});
-        add_cases(&mut out, rows.clone(), 1200, false);
+        add_cases(&mut out, rows, 1200);
+        assert_eq!(out["cases"].as_array().unwrap().len(), 63);
+        assert_eq!(out["cases"][0]["name"], "same0", "the order of the output");
+        // The report does not keep all cases of a very long output.
+        assert_eq!(out["cases_summary"]["cases_truncated"], true);
+        assert!(out["cases_summary"].get("notice").is_none());
+
+        let all = out.clone();
+        out = json!({"results": [out]});
+        shorten_cases(&mut out);
+        let out = &out["results"][0];
         let names: Vec<&str> = out["cases"].as_array().unwrap()[..3]
             .iter()
             .map(|c| c["name"].as_str().unwrap())
@@ -501,14 +584,18 @@ mod tests {
         assert_eq!(out["cases_summary"]["no_clear_change"], 60);
         assert!(out["cases_summary"]["notice"].is_string());
 
-        let mut all = json!({});
-        add_cases(&mut all, rows, 63, true);
-        assert_eq!(all["cases"].as_array().unwrap().len(), 63);
-        assert_eq!(
-            all["cases"][0]["name"], "same0",
-            "a full list keeps the order of the output"
+        assert_eq!(out["cases_summary"]["cases_truncated"], true);
+
+        let mut short = json!({});
+        add_cases(
+            &mut short,
+            all["cases"].as_array().unwrap()[..40].to_vec(),
+            40,
         );
-        assert!(all["cases_summary"].get("notice").is_none());
+        let before = short.clone();
+        shorten_cases(&mut short);
+        assert_eq!(short, before);
+        assert_eq!(short["cases_summary"]["cases_truncated"], false);
     }
 
     #[test]
@@ -525,10 +612,11 @@ mod tests {
                  "verdict_label": "No difference"}]},
         ]});
         let mut out = json!({});
-        add_cases(&mut out, receipt_cases(&receipt).unwrap(), 2, false);
+        add_cases(&mut out, receipt_cases(&receipt).unwrap(), 2);
         let (stream, parse) = (&out["cases"][0], &out["cases"][1]);
         assert_eq!(stream["baseline_skipped"], "no streaming API");
         assert!(stream.get("only_in").is_none());
+        assert_eq!(stream.get("delta_pct"), Some(&Value::Null));
         assert_eq!(parse["metrics"][0]["verdict"], "Worse");
         assert!(parse["metrics"][0]["range"].is_null());
         assert_eq!(parse["metrics"][1]["verdict"], "No difference");
@@ -597,7 +685,7 @@ mod tests {
         short["confidence_pct"] = json!(0);
         let rows = receipt_cases(&json!({"cases": [short]})).unwrap();
         let mut out = json!({});
-        add_cases(&mut out, rows, 1, false);
+        add_cases(&mut out, rows, 1);
         assert_eq!(out["cases_summary"]["slower"], 1);
         assert_eq!(out["cases"][0]["verdict"], "Slower");
         assert!(out["cases"][0]["range"].is_null());

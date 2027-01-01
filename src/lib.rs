@@ -209,13 +209,16 @@ pub fn period_days(usage: &Value) -> Vec<&Value> {
 
 /// One value for each result that a run can have. For a run with candidates, each value has the
 /// fields of the run, and the status, the reason and the report of one candidate, which is in
-/// `candidate`. A run of one version has only itself.
+/// `candidate`. A run of one version has only itself. `versions` has the name and the ref of each
+/// side.
 pub fn result_views(job: &Value) -> Vec<Value> {
     let candidates = job["candidates"].as_array().filter(|c| !c.is_empty());
-    let Some(candidates) = candidates else {
-        return vec![job.clone()];
-    };
+    let versions = versions::of_run(job);
     let mut run = job.clone();
+    run["versions"] = json!({"baseline": versions[0].json()});
+    let Some(candidates) = candidates else {
+        return vec![run];
+    };
     run.as_object_mut().map(|run| run.remove("candidates"));
     let view = |(i, candidate): (usize, &Value)| {
         let mut view = run.clone();
@@ -224,6 +227,7 @@ pub fn result_views(job: &Value) -> Vec<Value> {
         }
         view["candidate"] = candidate.clone();
         view["candidate"]["position"] = json!(i + 1);
+        view["versions"]["candidate"] = versions[i + 1].json();
         view
     };
     candidates.iter().enumerate().map(view).collect()
@@ -295,7 +299,7 @@ pub fn is_about_benchmark(check: &Value) -> bool {
     check["about"] != "result"
 }
 
-/// The name of the candidate of a view. Empty for a run of one version.
+/// The label of the candidate of a view, for a text. Empty for a run of one version.
 pub fn candidate_name(view: &Value) -> &str {
     let text = |key: &str| {
         view["candidate"][key]
@@ -305,15 +309,15 @@ pub fn candidate_name(view: &Value) -> &str {
     text("label").or_else(|| text("ref")).unwrap_or_default()
 }
 
-/// Marks each version of a result that had changes that are not in its commit.
-pub fn add_dirty(out: &mut Value, view: &Value) {
-    let sides = [
-        ("baseline", &view["base_dirty"]),
-        ("candidate", &view["candidate"]["dirty"]),
-    ];
-    for (side, dirty) in sides {
-        if dirty == true && out[side].is_object() {
-            out[side]["dirty"] = json!(true);
+/// Gives each version of a result its `name` and its `ref`, and `dirty` when it had changes that are
+/// not in its commit.
+pub fn add_versions(out: &mut Value, view: &Value) {
+    for side in ["baseline", "candidate"] {
+        let Some(fields) = view["versions"][side].as_object() else {
+            continue;
+        };
+        if let Some(version) = out[side].as_object_mut() {
+            version.extend(fields.clone());
         }
     }
 }
@@ -336,9 +340,17 @@ pub fn report_id(view: &Value) -> Option<&str> {
 pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> String) {
     let report = |view: &Value| report_id(view).map(run_url);
     let views = result_views(job);
+    let uncommitted: Vec<String> = versions::of_run(job)
+        .into_iter()
+        .filter(|version| version.dirty)
+        .map(|version| version.name)
+        .collect();
+    if !uncommitted.is_empty() {
+        out["uncommitted_changes"] = json!(uncommitted);
+    }
     if let [view] = views.as_slice() {
-        if !candidate_name(view).is_empty() {
-            out["candidate"] = json!(candidate_name(view));
+        if let Some(name) = view["versions"]["candidate"]["name"].as_str() {
+            out["candidate"] = json!(name);
         }
         if let Some(url) = report(view) {
             out["report_url"] = json!(url);
@@ -350,11 +362,15 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
         let mut row = json!({
             "candidate_id": view["candidate"]["id"],
             "position": view["candidate"]["position"],
-            "ref": candidate_name(view),
+            "name": view["versions"]["candidate"]["name"],
+            "ref": view["versions"]["candidate"]["ref"],
             "status": view["status"],
         });
         if view["status"] == "failed" {
             row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
+        }
+        if view["candidate"]["saved_build"].is_string() {
+            row["saved_build"] = view["candidate"]["saved_build"].clone();
         }
         if let Some(url) = report(view) {
             row["report_url"] = json!(url);
@@ -389,12 +405,11 @@ pub fn several_results(
     reason: impl Fn(&str) -> String,
 ) -> Value {
     let first = rows.first().map_or(&Value::Null, |(view, _)| *view);
-    let text = |key: &str| first[key].as_str().filter(|s| !s.is_empty());
     let mut out = json!({
         "run_id": job["id"],
         "status": run_status(job),
         "repo": job["repo"],
-        "baseline": text("base_label").or_else(|| text("base_ref")),
+        "baseline": first["versions"]["baseline"]["name"],
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
     });
     compare::add_names(&mut out, job);
@@ -406,13 +421,16 @@ pub fn several_results(
         let candidate = &view["candidate"];
         let mut row = row.unwrap_or_else(|| {
             let mut row = json!({
-                "candidate": {"ref": candidate_name(view), "commit": candidate["commit_sha"]},
+                "candidate": {"commit": candidate["commit_sha"]},
                 "status": view["status"],
             });
-            add_dirty(&mut row, view);
+            add_versions(&mut row, view);
             if view["status"] != "succeeded" {
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);
+            }
+            if let Some(build) = build_json(view) {
+                row["build"] = build;
             }
             row
         });
@@ -440,25 +458,72 @@ pub fn several_results(
     out
 }
 
+/// Why a run started with an empty cache, or why a version needed a new build.
+fn cache_reason(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "new_name" => {
+            "The machine has no record of this repository name: the name is new, or its cache was deleted."
+        }
+        "not_saved" => {
+            "No earlier run with this repository name saved its cache. A run saves it at its end, but not when it stops during the build."
+        }
+        "not_available" => "The saved files could not be used.",
+        "damaged" => "The saved cache was not complete, so Verdict did not use it.",
+        "no_space" => "There was no space to keep it.",
+        "no_saved_build" => "The cache has no finished build yet.",
+        "files_changed" => "The cache has no finished build of the same files.",
+        "build_command_changed" => "The build command or a value of `--env` changed.",
+        "tools_changed" => "An update of the machine changed the installed tools.",
+        "position_changed" => {
+            "The commands use Docker, so a finished build works only at the same position in the run."
+        }
+        "expired" => "The finished build of the same files is more than 2 hours old.",
+        "build_failed" => "The last build of the same files failed.",
+        _ => return None,
+    })
+}
+
+/// The `cache_note` of a run: why it built, and how to read the build times.
+fn cache_note(view: &Value, hit: bool) -> String {
+    let reason = |word: &Value| word.as_str().and_then(cache_reason);
+    let mut note = Vec::new();
+    if let Some(why) = reason(&view["build_cache_miss"]) {
+        note.push(format!("The run started with an empty cache. {why}"));
+    } else if !hit {
+        note.push("The run started with an empty cache.".into());
+    } else {
+        let candidate = &view["candidate"];
+        for (side, word) in [
+            ("baseline", &view["base_saved_build"]),
+            ("candidate", &candidate["saved_build"]),
+        ] {
+            if let Some(why) = reason(word) {
+                note.push(format!("The {side} needed a new build. {why}"));
+            }
+        }
+    }
+    note.push("Do not compare `baseline_ms` with `candidate_ms`: a version with a saved build has 0, and a build can use files that an earlier build cached.".into());
+    note.join(" ")
+}
+
 /// The `build` object of a run in JSON output: the time of each side and the cache state.
 /// `None` when the run has no build data. Only a view of a candidate has `candidate_ms`.
+/// `cache_miss` says why the cache was empty. `baseline_saved_build` and `candidate_saved_build` are
+/// `used`, or the reason of a new build.
 pub fn build_json(view: &Value) -> Option<Value> {
     let hit = view["build_cache_hit"].as_bool();
     let candidate = &view["candidate"];
     if !view["build_base_ms"].is_number() && !candidate["build_ms"].is_number() && hit.is_none() {
         return None;
     }
-    let mut build = json!({"baseline_ms": view["build_base_ms"], "cache_hit": hit});
+    let mut build = json!({"baseline_ms": view["build_base_ms"], "cache_hit": hit, "cache_miss": view["build_cache_miss"], "baseline_saved_build": view["base_saved_build"]});
     if candidate.is_null() {
         return Some(build);
     }
     build["candidate_ms"] = candidate["build_ms"].clone();
+    build["candidate_saved_build"] = candidate["saved_build"].clone();
     if let Some(hit) = hit {
-        build["cache_note"] = json!(if hit {
-            "The run started with a saved cache of this repository. `baseline_ms` is 0 when the baseline build came from that cache."
-        } else {
-            "The run started without a saved cache. Do not compare `baseline_ms` with `candidate_ms`: the candidate can use files that the baseline build cached."
-        });
+        build["cache_note"] = json!(cache_note(view, hit));
     }
     Some(build)
 }
@@ -633,10 +698,20 @@ pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String 
 }
 
 /// The names of the hardware counts that a run can have for each round of each side.
-const ROUND_COUNTS: [&str; 4] = ["instructions", "cycles", "branch_misses", "cache_misses"];
+const ROUND_COUNTS: [&str; 7] = [
+    "instructions",
+    "cycles",
+    "branch_misses",
+    "cache_misses",
+    "disk_reads",
+    "disk_read_bytes",
+    "disk_read_ms",
+];
 
 /// Adds the hardware counts of each round to the two sides of a result, if the run has them:
-/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark.
+/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark, and its
+/// reads of the disk. `disk_read_mean_us` is the mean time of one disk read in all rounds of the side, so that
+/// two runs can be compared.
 pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value) {
     for (side, prefix) in [("baseline", "base"), ("candidate", "head")] {
         for name in ROUND_COUNTS {
@@ -646,6 +721,15 @@ pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value
             {
                 out[side][name] = serde_json::Value::Array(list.clone());
             }
+        }
+        let sum = |name: &str| -> f64 {
+            let list = verdict[format!("{prefix}_{name}")].as_array();
+            list.into_iter().flatten().filter_map(Value::as_f64).sum()
+        };
+        let reads = sum("disk_reads");
+        if reads > 0.0 {
+            let mean_us = sum("disk_read_ms") * 1000.0 / reads;
+            out[side]["disk_read_mean_us"] = json!((mean_us * 10.0).round() / 10.0);
         }
     }
 }
@@ -1192,7 +1276,7 @@ BenchA 11 ns/op
         assert_eq!(
             summary["candidates"][1],
             json!({"candidate_id": "run_1_2", "position": 2,
-            "ref": "b", "status": "failed", "status_reason": "EXIT 2"})
+            "name": "b", "ref": "b", "status": "failed", "status_reason": "EXIT 2"})
         );
         assert!(summary.get("candidate").is_none());
     }
@@ -1210,22 +1294,24 @@ BenchA 11 ns/op
     #[test]
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
-        let cold =
-            build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false, "candidate": {}}))
-                .unwrap();
-        assert!(
-            cold["cache_note"]
-                .as_str()
-                .unwrap()
-                .contains("without a saved cache")
-        );
-        let warm = build_json(&json!({"build_cache_hit": true, "candidate": {}})).unwrap();
-        assert!(
-            warm["cache_note"]
-                .as_str()
-                .unwrap()
-                .contains("with a saved cache")
-        );
+        let cold = build_json(&json!({
+            "build_base_ms": 42000, "build_cache_hit": false, "build_cache_miss": "new_name",
+            "base_saved_build": "new_name", "candidate": {"saved_build": "new_name"},
+        }))
+        .unwrap();
+        assert_eq!(cold["cache_miss"], "new_name");
+        let note = cold["cache_note"].as_str().unwrap();
+        assert!(note.starts_with("The run started with an empty cache. The machine has no record"));
+        assert!(!note.contains("needed a new build"));
+        let warm = build_json(&json!({
+            "build_cache_hit": true, "base_saved_build": "used", "candidate": {"saved_build": "expired"},
+        }))
+        .unwrap();
+        assert_eq!(warm["baseline_saved_build"], "used");
+        assert_eq!(warm["candidate_saved_build"], "expired");
+        let note = warm["cache_note"].as_str().unwrap();
+        assert!(note.starts_with("The candidate needed a new build. The finished build"));
+        assert!(!note.contains("The baseline needed"));
         assert!(
             build_json(&json!({"build_base_ms": 5}))
                 .unwrap()
@@ -1305,6 +1391,19 @@ BenchA 11 ns/op
 mod round_count_tests {
     use super::{add_round_counts, instructions_summary};
     use serde_json::json;
+
+    #[test]
+    fn a_result_has_the_mean_time_of_one_disk_read() {
+        let verdict = json!({
+            "base_disk_reads": [2000, 2000], "base_disk_read_ms": [300, 500],
+            "head_disk_reads": [0, 0], "head_disk_read_ms": [0, 0],
+        });
+        let mut out = json!({"baseline": {}, "candidate": {}});
+        add_round_counts(&mut out, &verdict);
+        assert_eq!(out["baseline"]["disk_read_mean_us"], 200.0);
+        assert_eq!(out["baseline"]["disk_reads"], json!([2000, 2000]));
+        assert!(out["candidate"].get("disk_read_mean_us").is_none());
+    }
 
     #[test]
     fn a_result_gets_the_counts_only_if_the_run_has_them() {

@@ -270,7 +270,7 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
     }
     if let Some(rows) = crate::details::receipt_cases(r) {
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
-        crate::details::add_cases(&mut out, rows, total, false);
+        crate::details::add_cases(&mut out, rows, total);
     }
     crate::details::add_cases_note(&mut out, r);
     crate::details::add_summary_and_totals(&mut out, r);
@@ -280,8 +280,8 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
 }
 
 /// The full result of one view of a run (see `crate::result_views`).
-fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
-    let [all_symbols, full_commands, all_cases] = all;
+fn result_json(view: &Value, receipt: &Value, all: [bool; 4]) -> Value {
+    let [all_symbols, full_commands, all_cases, round_times] = all;
     let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
     clean["status"] = view["status"].clone();
     crate::compare::add_names(&mut clean, view);
@@ -301,7 +301,7 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
     }
-    crate::add_dirty(&mut clean, view);
+    crate::add_versions(&mut clean, view);
     if let Some(build) = crate::build_json(view) {
         clean["build"] = build;
     }
@@ -315,14 +315,11 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     if view["status"].as_str() != Some("succeeded") {
         clean["stopped_early"] = json!(true);
     }
-    if all_cases {
-        let rows = crate::details::receipt_cases(receipt).unwrap_or_default();
-        let total = rows
-            .len()
-            .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
-        clean["cases"] = json!([]);
-        crate::details::add_cases(&mut clean, rows, total, true);
-        crate::details::add_cases_note(&mut clean, receipt);
+    if !all_cases {
+        crate::details::shorten_cases(&mut clean);
+    }
+    if !round_times {
+        crate::details::drop_round_times(&mut clean);
     }
     clean
 }
@@ -417,14 +414,10 @@ fn strip_ansi_mcp(raw: &str) -> String {
 fn sanitize_job_summary(job: &Value) -> Value {
     let run_id = job["id"].as_str().unwrap_or("");
     let charged = job["charged_microusd"].as_i64().unwrap_or(0);
-    let base = job["base_label"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| job["base_ref"].as_str().unwrap_or(""));
     let mut obj = json!({
         "run_id": run_id,
         "repo": job["repo"],
-        "baseline": base,
+        "baseline": crate::versions::of_run(job)[0].name,
         "status": crate::run_status(job),
         "cores": job["cores"],
         "rounds": job["rounds"],
@@ -621,13 +614,18 @@ fn tool_ok(payload: Value) -> CallToolResult {
     result
 }
 
-/// A failed result. A network error also has the code that `--json` gives in the CLI, so that a
-/// client can see that a later call can pass.
+/// A failed result. As `--json` in the CLI, it says if the same call can pass later and does no
+/// harm, and it has a code when Verdict was busy or could not be reached.
 fn tool_err(message: impl Into<String>) -> CallToolResult {
     let message = message.into();
-    let code = crate::retry::is_network_error(&message).then(|| json!({ "error_code": "network" }));
+    let mut facts = json!({"can_retry": crate::retry::can_retry(&message)});
+    if crate::retry::is_network_error(&message) {
+        facts["error_code"] = json!("network");
+    } else if crate::retry::is_service_error(&message) {
+        facts["error_code"] = json!("unavailable");
+    }
     let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
-    result.structured_content = code;
+    result.structured_content = Some(facts);
     result
 }
 
@@ -1059,6 +1057,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. To leave out the setup and to get the functions of each case, let the program print `{\"verdict_case\": \"name\", \"start_ns\": ..., \"end_ns\": ...}` for each measured part, in nanoseconds since 1970. Default: no profile."},
+                    "profile_rate": {"type": "integer", "minimum": 1000, "maximum": 10000, "description": "How many samples per second the profile of the functions takes. Use a higher rate when a short case has too few samples. The timed rounds stay the same, but more samples make the extra run longer, and this time costs credits. This needs `symbols` in `profile`. Default: 1000."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
@@ -1100,7 +1099,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_ids": {"type": "array", "items": {"type": "string"}, "description": "The IDs of the runs. The ID of a candidate, for example `run_9f0d39a5c5_2`, selects only that candidate. Use this or `group`."},
                     "group": {"type": "string", "description": "Compare all runs of this group, the oldest first."},
                     "baseline": {"type": "string", "description": "Show all results against this version: the ID of a run, or of a candidate in the comparison. Verdict connects two runs through the baseline that both measured."},
-                    "cases": {"type": "boolean", "default": false, "description": "Return every case. By default, a long list has only the cases with the largest clear changes."}
+                    "cases": {"type": "boolean", "default": false, "description": "Return every case. By default, a long list has only the cases with the largest clear changes, and `cases_truncated` is true."}
                 }
             }),
         ),
@@ -1156,7 +1155,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "Include every function and every marked case of the profile. By default, you get the most important ones."},
                     "full_commands": {"type": "boolean", "default": false, "description": "Do not shorten long build and benchmark commands."},
-                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases."}
+                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases, and `cases_truncated` in `cases_summary` is true."},
+                    "round_times": {"type": "boolean", "default": false, "description": "Include the time of each round for each case and version, in `baseline_rounds_ns` and `candidate_rounds_ns`. Use it when a case has two states or a wide range."}
                 },
                 "required": ["run_id"]
             }),
@@ -1209,9 +1209,16 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_cancel",
             "Cancel Benchmark Run",
-            "Cancel a run that is waiting or running.",
+            "Cancel a run that is waiting or running, or all such runs of a label or a group. Pass `run_id`, or `label`, `group` or both.",
             [false, true, true, false],
-            run_id("The ID of the run to cancel."),
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "The ID of the run to cancel."},
+                    "label": {"type": "string", "description": "Cancel all active runs with this label. With `group`, a run must have both."},
+                    "group": {"type": "string", "description": "Cancel all active runs of this group."}
+                }
+            }),
         ),
         tool_def(
             "verdict_share",
@@ -1268,7 +1275,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_image",
             "List Installed Tools",
-            "List the operating system and the tools with their versions on the benchmark machines. Read this before you write a `build` command.",
+            "List the operating system and the tools with their versions on the benchmark machines. `machine` has the memory, the size and the file system of the work disk, and the read-ahead of the disks. Read this before you write a `build` command or plan a test with much data.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1351,7 +1358,11 @@ fn filtered_log_page(
         && let Ok(job) = api.get_json::<Value>(&format!("/v1/jobs/{id}"))
     {
         let reason = crate::log_hint::empty_log_reason(&job, filter, &log);
-        page["no_output_reason"] = json!(mcp_words(&reason));
+        // The output of the customer can come after the first line, and it stays as it is.
+        page["no_output_reason"] = json!(match reason.split_once('\n') {
+            Some((reason, output)) => format!("{}\n{output}", mcp_words(reason)),
+            None => mcp_words(&reason),
+        });
     }
     page["log_limit_reached"] = json!(limit_reached);
     page["lost_bytes"] = json!(lost_bytes.unwrap_or(0));
@@ -1579,6 +1590,14 @@ fn dispatch_tool(
                 };
                 cmd.arg("--profile").arg(p);
             }
+            if let Some(v) = args.get("profile_rate") {
+                let Some(r) = v.as_u64().filter(|n| (1_000..=10_000).contains(n)) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`profile_rate` must be an integer between 1000 and 10000.".into(),
+                    ));
+                };
+                cmd.arg("--profile-rate").arg(r.to_string());
+            }
             let mut is_local = false;
             if let Some(v) = args.get("local") {
                 let Some(b) = v.as_bool() else {
@@ -1757,6 +1776,11 @@ fn dispatch_tool(
                 // Preserve structured partial / multi-candidate stdout JSON so agents NEVER lose
                 // the run ID, the cost or the good candidates when one candidate fails!
                 if let Ok(mut parsed) = serde_json::from_str::<Value>(stdout.trim()) {
+                    // A local run has no ID to read the other cases with.
+                    if !is_local {
+                        crate::details::shorten_cases(&mut parsed);
+                        crate::details::drop_round_times(&mut parsed);
+                    }
                     if let Some(obj) = parsed.as_object_mut() {
                         obj.insert("error".into(), Value::String(mcp_words(&err_msg)));
                     }
@@ -1777,6 +1801,10 @@ fn dispatch_tool(
             let mut val = serde_json::from_str::<Value>(stdout.trim()).map_err(|_| {
                 ToolDispatchErr::ToolError("The benchmark finished, but its output is not readable. Find the run with `verdict_runs`.".into())
             })?;
+            if !is_local {
+                crate::details::shorten_cases(&mut val);
+                crate::details::drop_round_times(&mut val);
+            }
             if !wait_for_done
                 && !is_local
                 && let Some(obj) = val.as_object_mut()
@@ -1864,14 +1892,15 @@ fn dispatch_tool(
                 })?,
             };
             let all_cases = args.get("cases").and_then(Value::as_bool) == Some(true);
+            let round_times = args.get("round_times").and_then(Value::as_bool) == Some(true);
+            let all = [all_symbols, full_commands, all_cases, round_times];
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{id}"))
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             let views = crate::views_of(&job, &id);
             let mut rows = Vec::with_capacity(views.len());
             for view in &views {
-                let row = view_receipt(api, view)?
-                    .map(|r| result_json(view, &r, [all_symbols, full_commands, all_cases]));
+                let row = view_receipt(api, view)?.map(|r| result_json(view, &r, all));
                 rows.push((view, row));
             }
             if rows.iter().any(|(_, row)| row.is_some()) {
@@ -1922,6 +1951,7 @@ fn dispatch_tool(
             let mut view: Value = crate::compare::compare_path(&ids, group, baseline)
                 .and_then(|path| api.get_json(&path))
                 .map_err(ToolDispatchErr::ToolError)?;
+            crate::compare::for_json(&mut view);
             if args.get("cases").and_then(Value::as_bool) != Some(true) {
                 crate::compare::shorten_cases(&mut view);
             }
@@ -2090,6 +2120,17 @@ fn dispatch_tool(
                 .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_cancel" => {
+            let text = |key: &str| args.get(key).and_then(Value::as_str);
+            let (label, group) = (text("label"), text("group"));
+            if label.is_some() || group.is_some() {
+                if args.get("run_id").is_some() {
+                    return Err(ToolDispatchErr::ToolError(
+                        "Pass `run_id`, or `label` and `group`, but not both.".into(),
+                    ));
+                }
+                return crate::compare::cancel_named(api, label, group)
+                    .map_err(ToolDispatchErr::ToolError);
+            }
             let id = run_id_arg()?;
             if let Ok(cur) = api.get_json::<Value>(&format!("/v1/jobs/{id}")) {
                 let st = cur["status"].as_str().unwrap_or("");
