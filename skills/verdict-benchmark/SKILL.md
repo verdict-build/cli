@@ -90,7 +90,7 @@ verdict bench main . --rounds 10 --detach --json   # returns run_id
 verdict wait <run_id> --json                       # prints the result
 ```
 
-A command with several candidates also has one `run_id`. To see the cases that an active run finished, use `verdict logs <run_id> --tail 5`. `verdict bench --follow` shows the output from the start. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
+A command with several candidates also has one `run_id`. To see the cases that an active run finished, use `verdict logs <run_id> --tail 5`. `verdict bench --follow` shows the output from the start. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. `verdict cancel <run_id>` stops one run, and `verdict cancel --group <NAME>` or `--label <TEXT>` stops all active runs with that name. With MCP, poll `verdict_status`, then read `verdict_results`.
 
 To find a lost run ID, use `verdict runs --json`. Filter with `verdict runs --repo <name>`. The name of `verdict bench --repo <name>` also selects the build cache: use the same name for the same project, also in worktrees, because a new name starts with an empty cache.
 
@@ -132,9 +132,9 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 | `No difference` | Contains 0%, at most 2 points wide | Stop. More rounds do not help |
 | `Inconclusive` | Contains 0%, wider | Report that there is no clear difference. To see a smaller change, use more rounds or do more work in each round |
 
-A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the version that the change is against. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.range` with its confidence, and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite".
+A negative `delta_pct` means that the candidate is faster. `baseline.name` is the version that the change is against. `name` is different for each version of a run, so use it to tell candidates apart. `ref` is only the Git ref or the path. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.range` with its confidence, and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite".
 
-- The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones, and `cases` holds the most important ones. `verdict results <run_id> --cases --json` returns all of them.
+- The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones. With `--json`, `cases` holds all of them. The answer of an MCP tool can hold only the most important ones: then `cases_summary.cases_truncated` is true, and `verdict_results` with `cases: true` returns all of them. Do not calculate a mean from a short list.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
   - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
@@ -146,7 +146,7 @@ A negative `delta_pct` means that the candidate is faster. `baseline.ref` is the
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
   - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles`, `branch_misses` and `cache_misses` are next to `instructions`. More `branch_misses` point to branches, and more `cache_misses` point to the layout of the data.
 - A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, run the comparison with several function orders: see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
-- Do not compare `build.baseline_ms` with `build.candidate_ms`. Without a saved build cache, the baseline build looks slow. With one, it can show 0.
+- Do not compare `build.baseline_ms` with `build.candidate_ms`. A version with a saved build shows 0. `build.cache_miss`, `build.baseline_saved_build` and `build.candidate_saved_build` say why a run built again, and `build.cache_note` explains it.
 
 ## Find the cause
 
@@ -179,11 +179,11 @@ verdict logs <run_id> --side "candidate 2"    # with several candidates: the one
 
 You pay for the time of a failed build or round, so do not retry without a change. An infrastructure failure is not charged: run it again.
 
-With `--json`, errors go to stderr as `{"error", "error_code"}`. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
+With `--json`, errors go to stderr as `{"error", "error_code", "can_retry"}`. `can_retry: true` means that you can start the same command again: it can pass later, and it starts no second run. With `can_retry: false`, read the error first. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
 
 - 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
 - 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse. A run that stopped early and has a report also gives this answer.
-- 4: there is no result, because the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. `error_code: "not_checked"` means that `--fail-on-regression` or `--fail-on-metric` found nothing, but a candidate has no result. After a lost connection the run is still active: check `verdict status <run_id>`. `error_code: "network"` means that the CLI could not reach Verdict, also after about one minute of new tries. The code did not fail. Check `verdict runs` before you start the run again.
+- 4: there is no result, because the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. `error_code: "not_checked"` means that `--fail-on-regression` or `--fail-on-metric` found nothing, but a candidate has no result. After a lost connection the run is still active: check `verdict status <run_id>`. `error_code: "network"` means that the CLI could not reach Verdict, also after about one minute of new tries. `error_code: "unavailable"` means that Verdict was busy or failed, also after new tries. In both cases the code did not fail.
 - 5: the time of `verdict wait --timeout` is over. Nothing failed, and the run continues.
 
 In all cases, stdout has the results that exist.
