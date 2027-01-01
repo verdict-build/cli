@@ -4,6 +4,10 @@ One line for each version, newest first. The line says what a user or an agent c
 not possible before. The CLI shows it one time after an update, and the release has the same text.
 The build fails when the version in `Cargo.toml` has no line here.
 
+## 0.23.0
+
+Each sync of a file, such as `fsync`, takes the same fixed time in all versions, so a slow moment of a disk does not hide a change in your code. `--fsync 1ms` sets another time, and the result shows it.
+
 ## 0.22.0
 
 A profile with marked parts shows the processor counters of each case: instructions, cycles, branch misses and cache misses. They say why one case got slower.
