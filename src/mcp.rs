@@ -240,6 +240,8 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
         },
         // `verdict_image` lists the tools of this image.
         "image_version": hw["image_version"],
+        // The time of each sync call in the rounds. `null`: a run from before this setting.
+        "fsync": hw["fsync"],
         "baseline": {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],
@@ -421,6 +423,7 @@ fn sanitize_job_summary(job: &Value) -> Value {
         "status": crate::run_status(job),
         "cores": job["cores"],
         "rounds": job["rounds"],
+        "fsync": job["fsync"],
         "cost_usd": microusd_to_usd(charged),
         "created_at": job["created_at"],
     });
@@ -1056,6 +1059,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "rounds": {"type": "integer", "minimum": 1, "maximum": 500, "description": "How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. Each number of rounds gives a result. More rounds give a more exact one, and they cost more. Default: from `verdict.toml`, or 10."},
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
+                    "fsync": {"type": "string", "description": "How long each sync of a file takes in the rounds, for example `100us` or `1ms`. This is for `fsync` and all other ways to sync. All versions get the same time. Use the same value for runs that you compare. Default: a short fixed time, in `fsync` of the result."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. To leave out the setup and to get the functions of each case, let the program print `{\"verdict_case\": \"name\", \"start_ns\": ..., \"end_ns\": ...}` for each measured part, in nanoseconds since 1970. Default: no profile."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
@@ -1569,6 +1573,14 @@ fn dispatch_tool(
                     ));
                 };
                 cmd.arg("--cores").arg(c.to_string());
+            }
+            if let Some(v) = args.get("fsync") {
+                let Some(time) = v.as_str() else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`fsync` must be a text, for example `100us`.".into(),
+                    ));
+                };
+                cmd.arg(format!("--fsync={time}"));
             }
             if let Some(v) = args.get("max_usd") {
                 let Some(m) = v

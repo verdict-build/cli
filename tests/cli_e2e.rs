@@ -1720,6 +1720,12 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     let (err, jobs) = bench(TOKEN_PRO, &["--candidates", "rapidjson", "--max-usd", "1"]);
     assert_eq!(labels(&jobs), "simdjson rapidjson", "{err}");
     assert_eq!(jobs[0]["max_microusd"], 1_000_000);
+    // Without the option, the API chooses the time of a sync.
+    assert!(jobs[0]["fsync"].is_null());
+
+    let (err, jobs) = bench(TOKEN_PRO, &["--fsync", "1ms"]);
+    assert_eq!(jobs[0]["fsync"], "1ms", "{err}");
+    assert!(err.contains(" · fsync: 1ms"), "{err}");
 
     // Versions in the command win over the file.
     let (err, jobs) = bench(TOKEN_PRO, &["main", "opt"]);

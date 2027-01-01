@@ -385,13 +385,14 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
 }
 
 /// The fields of a result that are the same for all candidates of a run.
-const RUN_FIELDS: [&str; 8] = [
+const RUN_FIELDS: [&str; 9] = [
     "label",
     "group",
     "bench_cmd",
     "build_cmd",
     "hardware",
     "image_version",
+    "fsync",
     "created_at",
     "logs_truncated",
 ];
