@@ -197,6 +197,11 @@ pub fn add_marks(profiling: &mut Value, receipt: &Value, all: bool) {
         let mut row = json!({"name": case["name"], "functions": functions.collect::<Vec<_>>()});
         for (side, key) in sides {
             row["samples"][side] = case[format!("{key}_samples")].clone();
+            // `instructions`, `cycles`, `branch_misses` and `cache_misses`, if the run has them.
+            let counts = &case[format!("{key}_counts")];
+            if counts.is_object() {
+                row["counters"][side] = counts.clone();
+            }
         }
         add_times(&mut row, total(case), one);
         row
@@ -282,7 +287,8 @@ mod tests {
             "profile_cases": [
                 {"name": "scan", "base_samples": 90, "head_samples": null, "call_tree": [
                     call("memcpy", "library", 0, 9.0, 0.0), call("[k] fault", "kernel", 1, 5.0, 0.0)]},
-                {"name": "get", "base_samples": 300, "head_samples": 200, "call_tree": [
+                {"name": "get", "base_samples": 300, "head_samples": 200,
+                 "base_counts": {"instructions": 10, "cycles": 20, "branch_misses": 1, "cache_misses": 2}, "call_tree": [
                     call("main", "library", 0, 30.0, 20.0),
                     call("kv.Get", "project", 1, 28.0, 18.0),
                     call("memcmp", "library", 2, 10.0, 1.0),
@@ -303,6 +309,7 @@ mod tests {
             profiling["cases"][0],
             json!({
                 "name": "get", "samples": {"baseline": 300, "candidate": 200},
+                "counters": {"baseline": {"instructions": 10, "cycles": 20, "branch_misses": 1, "cache_misses": 2}},
                 "baseline_ms": 30.0, "candidate_ms": 20.0,
                 "functions": [
                     {"symbol": "kv.Get", "baseline_ms": 20.0, "candidate_ms": 11.0},
