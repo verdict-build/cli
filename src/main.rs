@@ -1267,6 +1267,9 @@ fn sanitize_run_json(j: &Value) -> Value {
     if let Some(pos) = j["queue_position"].as_u64() {
         obj["queue_position"] = json!(pos);
     }
+    if let Some(run) = j["waits_for_build"].as_str() {
+        obj["waits_for_build"] = json!(run);
+    }
     if let Some(reason) = j["status_reason"].as_str().filter(|s| !s.is_empty()) {
         obj["status_reason"] = Value::String(friendly_stop_reason(reason));
     }
@@ -3337,6 +3340,7 @@ fn run(cli: Cli) -> Result<(), String> {
                             "ref": packed.ref_in_bundle,
                             "label": side.label(),
                             "commit_sha": packed.commit_sha,
+                            "tree_sha": packed.tree_sha,
                             "dirty": packed.dirty,
                             "named": named,
                             "repository": repository,
@@ -3795,8 +3799,16 @@ fn run(cli: Cli) -> Result<(), String> {
                             if st == "queued" {
                                 let q_elapsed = fmt_elapsed(queue_start.elapsed());
                                 let pos = cur["queue_position"].as_u64();
-                                let key = format!("queued:{pos:?}");
+                                let build = verdict_cli::build_wait(cur);
+                                let key = format!("queued:{pos:?}:{build:?}");
                                 let (tl, ntl) = match pos {
+                                    _ if build.is_some() => {
+                                        let why = build.unwrap_or_default();
+                                        (
+                                            format!("{spin} Queued      {why} · {q_elapsed}"),
+                                            format!("▸ Queued      {why}"),
+                                        )
+                                    }
                                     Some(p) => (
                                         format!(
                                             "{spin} Queued      position in queue: {p} · {q_elapsed}"
@@ -3957,6 +3969,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         "Run {run_id} waits for its code upload. Run `verdict wait {run_id}` to get the result."
                     ),
                     "queued" => match job["queue_position"].as_u64() {
+                        _ if verdict_cli::build_wait(&job).is_some() => format!(
+                            "Run {run_id} is queued. {}. Run `verdict wait {run_id}` to get the result.",
+                            verdict_cli::build_wait(&job).unwrap_or_default()
+                        ),
                         Some(pos) => format!(
                             "Run {run_id} is queued (position {pos}). Run `verdict wait {run_id}` to get the result."
                         ),
@@ -4168,7 +4184,10 @@ fn run(cli: Cli) -> Result<(), String> {
             outln!("Run:    {run_id}");
             outln!("Status: {st}");
             if let Some(pos) = job["queue_position"].as_u64() {
-                outln!("Queue:  #{pos}");
+                match verdict_cli::build_wait(&job) {
+                    Some(why) => outln!("Queue:  #{pos} · {why}"),
+                    None => outln!("Queue:  #{pos}"),
+                }
             }
             if let Some(msg) = job["progress"]["message"]
                 .as_str()
@@ -4580,6 +4599,10 @@ fn run(cli: Cli) -> Result<(), String> {
                                 let sp = SPIN[tick % SPIN.len()];
                                 let el_s = fmt_elapsed(el);
                                 match cur_job["queue_position"].as_u64() {
+                                    _ if verdict_cli::build_wait(&cur_job).is_some() => format!(
+                                        "{sp} Queued · {} · {el_s} · [q/d] detach",
+                                        verdict_cli::build_wait(&cur_job).unwrap_or_default()
+                                    ),
                                     Some(p) => format!(
                                         "{sp} Queued · position #{p} · {el_s} · [q/d] detach"
                                     ),

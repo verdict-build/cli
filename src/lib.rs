@@ -465,7 +465,7 @@ fn cache_reason(word: &str) -> Option<&'static str> {
             "The machine has no record of this repository name: the name is new, or its cache was deleted."
         }
         "not_saved" => {
-            "No earlier run with this repository name saved its cache. A run saves it at its end, but not when it stops during the build."
+            "No earlier run with this repository name saved its cache. A run saves it after its builds, but not when it stops during the build."
         }
         "not_available" => "The saved files could not be used.",
         "damaged" => "The saved cache was not complete, so Verdict did not use it.",
@@ -483,6 +483,12 @@ fn cache_reason(word: &str) -> Option<&'static str> {
     })
 }
 
+/// Why a queued run does not start: another run of the account makes the builds that it needs.
+pub fn build_wait(job: &Value) -> Option<String> {
+    let run = job["waits_for_build"].as_str()?;
+    Some(format!("Waits for the build of {run}"))
+}
+
 /// The `cache_note` of a run: why it built, and how to read the build times.
 fn cache_note(view: &Value, hit: bool) -> String {
     let reason = |word: &Value| word.as_str().and_then(cache_reason);
@@ -497,7 +503,11 @@ fn cache_note(view: &Value, hit: bool) -> String {
             ("baseline", &view["base_saved_build"]),
             ("candidate", &candidate["saved_build"]),
         ] {
-            if let Some(why) = reason(word) {
+            if word == "shared" {
+                note.push(format!(
+                    "The {side} used the build of an equal version in this run."
+                ));
+            } else if let Some(why) = reason(word) {
                 note.push(format!("The {side} needed a new build. {why}"));
             }
         }
@@ -509,7 +519,7 @@ fn cache_note(view: &Value, hit: bool) -> String {
 /// The `build` object of a run in JSON output: the time of each side and the cache state.
 /// `None` when the run has no build data. Only a view of a candidate has `candidate_ms`.
 /// `cache_miss` says why the cache was empty. `baseline_saved_build` and `candidate_saved_build` are
-/// `used`, or the reason of a new build.
+/// `used`, `shared` (the build of an equal version in this run), or the reason of a new build.
 pub fn build_json(view: &Value) -> Option<Value> {
     let hit = view["build_cache_hit"].as_bool();
     let candidate = &view["candidate"];
@@ -1292,6 +1302,13 @@ BenchA 11 ns/op
     }
 
     #[test]
+    fn a_queued_run_says_which_build_it_waits_for() {
+        let text = build_wait(&json!({"status": "queued", "waits_for_build": "run_0a1b2c3d4e"}));
+        assert_eq!(text.unwrap(), "Waits for the build of run_0a1b2c3d4e");
+        assert_eq!(build_wait(&json!({"waits_for_build": null})), None);
+    }
+
+    #[test]
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
         let cold = build_json(&json!({
@@ -1312,6 +1329,12 @@ BenchA 11 ns/op
         let note = warm["cache_note"].as_str().unwrap();
         assert!(note.starts_with("The candidate needed a new build. The finished build"));
         assert!(!note.contains("The baseline needed"));
+        let equal = build_json(&json!({
+            "build_cache_hit": true, "base_saved_build": "files_changed", "candidate": {"saved_build": "shared"},
+        }))
+        .unwrap();
+        let note = equal["cache_note"].as_str().unwrap();
+        assert!(note.contains("The candidate used the build of an equal version in this run."));
         assert!(
             build_json(&json!({"build_base_ms": 5}))
                 .unwrap()
