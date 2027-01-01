@@ -165,6 +165,9 @@ enum Cmd {
         /// How many samples per second the profile of the functions takes, from 1000 to 10000. Use a higher rate when a short case has too few samples. The timed rounds stay the same, but more samples make the extra run longer, and you pay for this time. This needs `--profile symbols`. Default: 1000.
         #[arg(help_heading = "Measurement", long, value_name = "SAMPLES", value_parser = clap::value_parser!(u32).range(1_000..=10_000))]
         profile_rate: Option<u32>,
+        /// How long each sync of a file takes in the rounds, for example `100us` or `1ms`. This is for `fsync` and all other ways to sync. All versions get the same time, so a slow moment of a disk does not change the result. See https://verdict.build/docs/isolation#time-of-a-sync.
+        #[arg(help_heading = "Measurement", long, value_name = "TIME")]
+        fsync: Option<String>,
         /// Build everything again, without the build cache.
         #[arg(help_heading = "Measurement", long)]
         no_build_cache: bool,
@@ -1258,6 +1261,7 @@ fn sanitize_run_json(j: &Value) -> Value {
         "status": run_status(j),
         "cores": j["cores"],
         "rounds": j["rounds"],
+        "fsync": j["fsync"],
         "cost_usd": cost_usd,
         "created_at": j["created_at"],
     });
@@ -2488,6 +2492,7 @@ fn run(cli: Cli) -> Result<(), String> {
             timeout,
             profile,
             profile_rate,
+            fsync,
             max_usd,
             share,
             local,
@@ -2727,6 +2732,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     ("`--group`", group.is_some()),
                     ("`--profile`", profile.is_some()),
                     ("`--profile-rate`", profile_rate.is_some()),
+                    ("`--fsync`", fsync.is_some()),
                     ("`--max-usd`", max_usd.is_some()),
                     ("`--log-retention`", log_retention.is_some()),
                     ("`--no-logs`", *no_logs),
@@ -2919,7 +2925,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     format!(" vs {} candidates", candidate_targets.len())
                 };
-                // A local run has no profile and no cost.
+                // A local run has no profile, no sync time and no cost.
+                let sync_desc = fsync
+                    .as_deref()
+                    .filter(|_| !*local)
+                    .map(|time| format!(" · fsync: {time}"))
+                    .unwrap_or_default();
                 let prof_desc = profile
                     .as_deref()
                     .filter(|_| !*local)
@@ -2947,12 +2958,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     .unwrap_or_default();
                 let local_desc = if *local { " · local" } else { "" };
                 let cfg_line = format!(
-                    "✓ Config      {}{} · {}{}{}{}{}",
+                    "✓ Config      {}{} · {}{}{}{}{}{}",
                     base_target.label(),
                     target_desc,
                     fmt_cores(cfg.cores),
                     rounds_desc,
                     prof_desc,
+                    sync_desc,
                     cap_desc,
                     local_desc
                 );
@@ -3378,6 +3390,8 @@ fn run(cli: Cli) -> Result<(), String> {
                             "log_retention_sec": effective_log_retention_sec,
                             "profile_level": profile_wire,
                             "profile_rate": profile_rate.unwrap_or(1_000),
+                            // `null`: the default of Verdict.
+                            "fsync": fsync,
                             "max_microusd": max_microusd,
                             "await_bundle": true,
                             "build_cache": cfg.build_cache && !*no_build_cache,
@@ -5420,6 +5434,8 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         },
         // `verdict image <version>` lists the tools of this image.
         "image_version": hw["image_version"],
+        // The time of each sync call in the rounds. `null`: a run from before this setting.
+        "fsync": hw["fsync"],
         "baseline": {
             "ref": r["base_ref"],
             "median_ms": v["base_median_ms"],

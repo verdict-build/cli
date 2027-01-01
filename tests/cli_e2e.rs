@@ -1721,6 +1721,8 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     assert_eq!(labels(&jobs), "simdjson rapidjson", "{err}");
     assert_eq!(jobs[0]["max_microusd"], 1_000_000);
     assert_eq!(jobs[0]["profile_rate"], 1_000);
+    // Without the option, the API chooses the time of a sync.
+    assert!(jobs[0]["fsync"].is_null());
 
     // The user sees the extra run before the start. A rate without that run is refused.
     let (err, jobs) = bench(
@@ -1743,6 +1745,10 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
         "{err}"
     );
     assert!(jobs.is_empty());
+
+    let (err, jobs) = bench(TOKEN_PRO, &["--fsync", "1ms"]);
+    assert_eq!(jobs[0]["fsync"], "1ms", "{err}");
+    assert!(err.contains(" · fsync: 1ms"), "{err}");
 
     // Versions in the command win over the file.
     let (err, jobs) = bench(TOKEN_PRO, &["main", "opt"]);
