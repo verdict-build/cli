@@ -164,7 +164,7 @@ Add `--profile runtime,symbols` to a comparison.
   - `profiling.covered_pct` is the part of the CPU time that the profile covers. If it is 100, no sample is in a marked part, and the check `profile_marks` says why.
   - If a short case has too few samples, add `--profile-rate 10000`. The default is 1000 samples per second. The timed rounds do not change, but the extra run takes longer and costs more.
   - The marks change only the profile. The time of a round is still the time of the complete command.
-  - Verdict counts CPU instructions only for a complete round. For the instructions of one case, run that case alone.
+  - `counters` of a case, when present, has its `instructions`, `cycles`, `branch_misses` and `cache_misses` for each version. They come from the run of the profile, so they include the small work of the profiler, and they are not in the timed rounds. Verdict reads the counters about every millisecond: let the parts of a case take 20 ms or more in total, and prefer a few long parts to many short ones.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
 - Draw no conclusion from a function with only a few milliseconds.
 - `strace` is installed. To count system calls, run `verdict bench main --rounds 1 --bench "strace -f -c <command>"` and read the log. Do not use the times of that run.
