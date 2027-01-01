@@ -633,10 +633,10 @@ pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String 
 }
 
 /// The names of the hardware counts that a run can have for each round of each side.
-const ROUND_COUNTS: [&str; 3] = ["instructions", "cycles", "branch_misses"];
+const ROUND_COUNTS: [&str; 4] = ["instructions", "cycles", "branch_misses", "cache_misses"];
 
 /// Adds the hardware counts of each round to the two sides of a result, if the run has them:
-/// the instructions, the CPU cycles and the branch misses that the benchmark ran.
+/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark.
 pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value) {
     for (side, prefix) in [("baseline", "base"), ("candidate", "head")] {
         for name in ROUND_COUNTS {
@@ -1312,6 +1312,7 @@ mod round_count_tests {
             "base_instructions": [30_000_000_000u64, 30_020_000_000u64, 30_010_000_000u64],
             "head_instructions": [29_100_000_000u64, 29_100_000_000u64, 29_100_000_000u64],
             "base_cycles": [],
+            "head_cache_misses": [70, 71, 72],
         });
         let mut out = json!({"baseline": {"ref": "a"}, "candidate": {"ref": "b"}});
         add_round_counts(&mut out, &verdict);
@@ -1322,6 +1323,7 @@ mod round_count_tests {
         );
         assert!(out["baseline"].get("cycles").is_none());
         assert!(out["candidate"].get("branch_misses").is_none());
+        assert_eq!(out["candidate"]["cache_misses"], json!([70, 71, 72]));
         assert_eq!(
             instructions_summary(&verdict).as_deref(),
             Some("30.01 billion → 29.10 billion (-3.03%)")
