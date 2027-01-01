@@ -4,47 +4,122 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::bundle::PackedVersion;
+use serde_json::{Value, json};
 
-const UNCOMMITTED: &str = " + uncommitted changes";
+use crate::bundle::PackedVersion;
 
 /// The labels of the baseline (`names[0]`) and of the candidates. No two labels are the same.
 ///
 /// A candidate with the same commit and files as the baseline is a control: its change shows the
-/// noise of the benchmark. It gets the name of the baseline, for example `main (control)`. With
-/// `keep_names`, it keeps its own name, because the user chose that name in `verdict.toml`.
-pub fn version_labels(
-    names: &[&str],
-    versions: &[&PackedVersion],
-    keep_names: bool,
-) -> Vec<String> {
-    let shown = |i: usize| {
-        let changes = if versions[i].dirty { UNCOMMITTED } else { "" };
-        format!("{}{changes}", names[i])
-    };
+/// noise of the benchmark. Its label says so, for example `main (control)`.
+pub fn version_labels(names: &[&str], versions: &[&PackedVersion]) -> Vec<String> {
     let mut labels: Vec<String> = Vec::with_capacity(names.len());
-    let mut controls = 0;
-    for i in 0..names.len() {
-        let mut label = shown(i);
-        if i > 0 && is_control(versions[0], versions[i]) {
-            controls += 1;
-            if !keep_names {
-                label = shown(0);
-            }
-            label += &match controls {
-                1 => " (control)".to_string(),
-                n => format!(" (control {n})"),
-            };
-        }
-        let mut unique = label.clone();
-        let mut n = 1;
-        while labels.contains(&unique) {
-            n += 1;
-            unique = format!("{label} ({n})");
-        }
-        labels.push(unique);
+    for (i, name) in names.iter().enumerate() {
+        let control = i > 0 && is_control(versions[0], versions[i]);
+        let numbered = |n: usize| match (control, n) {
+            (true, 1) => format!("{name} (control)"),
+            (true, n) => format!("{name} (control {n})"),
+            (false, 1) => name.to_string(),
+            (false, n) => format!("{name} ({n})"),
+        };
+        let free = (1..).map(numbered).find(|label| !labels.contains(label));
+        labels.extend(free);
     }
     labels
+}
+
+/// A version of a run as the JSON shows it.
+pub struct Version {
+    pub label: String,
+    /// The name that the user gave. Only a name that two versions share keeps its mark, such as
+    /// `main (control)`. No two versions of a run have the same name.
+    pub name: String,
+    /// The Git ref or the path, without a mark.
+    pub reference: String,
+    /// The version had changes that are not in its commit.
+    pub dirty: bool,
+}
+
+impl Version {
+    /// The fields `name` and `ref`, and `dirty` when it is true.
+    pub fn json(&self) -> Value {
+        let mut out = json!({"name": self.name, "ref": self.reference});
+        if self.dirty {
+            out["dirty"] = json!(true);
+        }
+        out
+    }
+}
+
+/// The versions of a run, or of one result of a run. The baseline is the first one.
+pub fn of_run(job: &Value) -> Vec<Version> {
+    let first = |keys: [&Value; 2]| {
+        let mut texts = keys.into_iter().filter_map(Value::as_str);
+        texts
+            .find(|text| !text.is_empty())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut found = vec![(
+        first([&job["base_label"], &job["base_ref"]]),
+        job["base_dirty"] == true,
+    )];
+    let one = job["candidate"].is_object().then_some(&job["candidate"]);
+    let candidates = job["candidates"].as_array().into_iter().flatten();
+    found.extend(
+        candidates
+            .chain(one)
+            .map(|c| (first([&c["label"], &c["ref"]]), c["dirty"] == true)),
+    );
+    let labels: Vec<String> = found.iter().map(|(label, _)| label.clone()).collect();
+    let mut versions: Vec<Version> = Vec::with_capacity(found.len());
+    for (label, dirty) in found {
+        let plain = without_mark(&label, &labels);
+        let taken = labels.iter().any(|l| l == plain) || versions.iter().any(|v| v.name == plain);
+        versions.push(Version {
+            name: if taken { label.clone() } else { plain.into() },
+            // All versions of `verdict.toml` are the files of the working tree.
+            reference: if job["base_named"] == true {
+                "."
+            } else {
+                plain
+            }
+            .into(),
+            label,
+            dirty,
+        });
+    }
+    versions
+}
+
+/// A label without the mark of `version_labels`. A path can also end with a number in brackets, so
+/// that one is a mark only if another version has the rest of the label.
+pub fn without_mark<'a>(label: &'a str, labels: &[String]) -> &'a str {
+    let Some((plain, mark)) = label.strip_suffix(')').and_then(|l| l.rsplit_once(" (")) else {
+        return label;
+    };
+    let number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let control = mark == "control" || mark.strip_prefix("control ").is_some_and(number);
+    if control || (number(mark) && labels.iter().any(|l| l == plain)) {
+        plain
+    } else {
+        label
+    }
+}
+
+/// Which versions of a run had uncommitted changes, in one text for the run.
+pub fn uncommitted_text(job: &Value) -> Option<String> {
+    let versions = of_run(job);
+    let dirty: Vec<String> = versions
+        .iter()
+        .filter(|v| v.dirty)
+        .map(|v| format!("`{}`", v.label))
+        .collect();
+    match dirty.len() {
+        0 => None,
+        n if n > 1 && n == versions.len() => Some("changes in all versions".into()),
+        _ => Some(format!("changes in {}", dirty.join(", "))),
+    }
 }
 
 /// True if the candidate has the same commit and the same files as the baseline.
@@ -112,10 +187,7 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// Shortens a label for a table to about `max` characters. The marks at its end stay, because two
 /// versions can differ only in them.
 pub fn short_label(label: &str, max: usize) -> String {
-    let end = label.find(UNCOMMITTED).or_else(|| {
-        let at = label.rfind(" (")?;
-        label.ends_with(')').then_some(at)
-    });
+    let end = label.rfind(" (").filter(|_| label.ends_with(')'));
     let (name, marks) = label.split_at(end.unwrap_or(label.len()));
     shorten(name, max) + marks
 }
@@ -149,51 +221,84 @@ mod tests {
         }
     }
 
-    fn labels(list: &[(&str, &PackedVersion)], keep_names: bool) -> Vec<String> {
+    fn labels(list: &[(&str, &PackedVersion)]) -> Vec<String> {
         let (names, versions): (Vec<&str>, Vec<&PackedVersion>) = list.iter().copied().unzip();
-        version_labels(&names, &versions, keep_names)
+        version_labels(&names, &versions)
     }
 
     #[test]
     fn each_version_has_its_own_label() {
         let (main, feat) = (version("a", "1", false), version("b", "2", false));
         assert_eq!(
-            labels(
-                &[
-                    ("main", &main),
-                    ("main", &main),
-                    ("feat", &feat),
-                    ("feat", &feat),
-                    ("HEAD", &main),
-                ],
-                false
-            ),
+            labels(&[
+                ("main", &main),
+                ("main", &main),
+                ("main", &main),
+                ("feat", &feat),
+                ("feat", &feat),
+                ("HEAD", &main),
+            ]),
             [
                 "main",
                 "main (control)",
+                "main (control 2)",
                 "feat",
                 "feat (2)",
-                "main (control 2)"
+                "HEAD (control)"
             ]
         );
         // The same commit with other files is not a control.
         let changed = version("a", "3", true);
-        let other = version("a", "4", true);
+        assert_eq!(labels(&[("kv", &main), ("kv", &changed)]), ["kv", "kv (2)"]);
+    }
+
+    fn run(labels: &[&str], dirty: &[usize]) -> Value {
+        let row = |i: usize| json!({"label": labels[i], "dirty": dirty.contains(&i)});
+        json!({"base_label": labels[0], "base_dirty": dirty.contains(&0),
+            "candidates": (1..labels.len()).map(row).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn each_version_has_a_unique_name_and_a_plain_ref() {
+        let both = |job: &Value| -> Vec<(String, String)> {
+            let versions = of_run(job).into_iter();
+            versions.map(|v| (v.name, v.reference)).collect()
+        };
+        let pair = |name: &str, reference: &str| (name.to_string(), reference.to_string());
+        let labels = [
+            "main",
+            "main (control)",
+            "feat",
+            "feat (2)",
+            "HEAD (control)",
+            "/tmp/kv (3)",
+        ];
         assert_eq!(
-            labels(&[("kv", &main), ("kv", &changed), ("kv", &other)], false),
+            both(&run(&labels, &[])),
             [
-                "kv",
-                "kv + uncommitted changes",
-                "kv + uncommitted changes (2)"
+                pair("main", "main"),
+                pair("main (control)", "main"),
+                pair("feat", "feat"),
+                pair("feat (2)", "feat"),
+                pair("HEAD", "HEAD"),
+                pair("/tmp/kv (3)", "/tmp/kv (3)"),
             ]
         );
+        let mut named = run(&["fast", "copy (control)"], &[]);
+        named["base_named"] = json!(true);
+        assert_eq!(both(&named), [pair("fast", "."), pair("copy", ".")]);
+    }
+
+    #[test]
+    fn the_uncommitted_changes_are_one_text_for_the_run() {
+        let text = |dirty: &[usize]| uncommitted_text(&run(&["main", ".", "feat"], dirty));
+        assert_eq!(text(&[]), None);
+        assert_eq!(text(&[1]).unwrap(), "changes in `.`");
+        assert_eq!(text(&[0, 2]).unwrap(), "changes in `main`, `feat`");
+        assert_eq!(text(&[0, 1, 2]).unwrap(), "changes in all versions");
         assert_eq!(
-            labels(&[(".", &changed), (".", &changed)], false)[1],
-            ". + uncommitted changes (control)"
-        );
-        assert_eq!(
-            labels(&[("fast", &main), ("copy", &main)], true),
-            ["fast", "copy (control)"]
+            uncommitted_text(&run(&["."], &[0])).unwrap(),
+            "changes in `.`"
         );
     }
 
@@ -202,8 +307,8 @@ mod tests {
         let long = "a-very-long-branch-name-for-a-table";
         assert_eq!(short_label("main (control)", 4), "main (control)");
         assert_eq!(
-            short_label(&format!("{long} + uncommitted changes (control 2)"), 10),
-            "a-very-lo… + uncommitted changes (control 2)"
+            short_label(&format!("{long} (control 2)"), 10),
+            "a-very-lo… (control 2)"
         );
         assert_eq!(short_label(&format!("{long} (2)"), 10), "a-very-lo… (2)");
         assert_eq!(short_label(&format!("x/{long}"), 10), "…r-a-table");

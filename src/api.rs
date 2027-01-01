@@ -139,7 +139,7 @@ fn service_text(body: &str) -> Option<String> {
 }
 
 /// What an error of the HTTP library means for the retry policy.
-fn failure(method: &str, err: ureq::Error) -> Failure {
+fn failure(err: ureq::Error) -> Failure {
     match err {
         ureq::Error::Status(401, _) => Failure::Final(
             "Not signed in, or the token is not valid. Run `verdict login`, or check `VERDICT_TOKEN` if you set it.".into(),
@@ -150,8 +150,11 @@ fn failure(method: &str, err: ureq::Error) -> Failure {
                 .and_then(|seconds| seconds.trim().parse().ok())
                 .map(Duration::from_secs);
             let body = resp.into_string().unwrap_or_default();
-            // A read or an upload can also pass after an internal error of the service.
-            let busy = matches!(code, 429 | 502 | 503 | 504) || (code == 500 && method != "POST");
+            // The retry policy repeats only a request that does no harm the second time. The
+            // service can also say that a refused request can pass, such as a cut upload.
+            let said = serde_json::from_str::<serde_json::Value>(&body)
+                .is_ok_and(|answer| answer["can_retry"] == true);
+            let busy = said || matches!(code, 429 | 500 | 502 | 503 | 504);
             if !busy {
                 return Failure::Final(status_message(code, &body));
             }
@@ -317,7 +320,7 @@ impl ApiClient {
                     }
                     v
                 }
-                Err(e) => return Err(failure("POST", e)),
+                Err(e) => return Err(failure(e)),
             };
             Ok(match waitlist_text(&v) {
                 Some(text) => DevicePoll::Waitlisted(text),
@@ -338,7 +341,7 @@ impl ApiClient {
             self.build_request(&agent, "GET", path)
                 .set("Accept", "text/plain")
                 .call()
-                .map_err(|e| failure("GET", e))
+                .map_err(failure)
         })
     }
 
@@ -359,9 +362,7 @@ impl ApiClient {
         if let Some(timeout) = timeout {
             req = req.timeout(timeout);
         }
-        req.call()
-            .map_err(|e| failure("GET", e))
-            .and_then(read_json)
+        req.call().map_err(failure).and_then(read_json)
     }
 
     /// GET JSON for a status poll: it keeps the connection open for the next poll.
@@ -401,7 +402,7 @@ impl ApiClient {
                 .set("Content-Type", "application/json")
                 .set("Accept", "application/json")
                 .send_bytes(&payload)
-                .map_err(|e| failure("POST", e))
+                .map_err(failure)
                 .and_then(read_json)
         })
     }
@@ -495,7 +496,7 @@ impl ApiClient {
                 .set("Content-Type", "application/octet-stream")
                 .send_bytes(body)
                 .map(|_| ())
-                .map_err(|e| failure("PUT", e))
+                .map_err(failure)
         })
     }
 
@@ -511,7 +512,7 @@ impl ApiClient {
                 .set("Content-Type", "application/json")
                 .set("Accept", "application/json")
                 .send_bytes(&payload)
-                .map_err(|e| failure("PATCH", e))
+                .map_err(failure)
                 .and_then(read_json)
         })
     }
@@ -522,7 +523,7 @@ impl ApiClient {
             self.build_request(&agent, "DELETE", path)
                 .set("Accept", "application/json")
                 .call()
-                .map_err(|e| failure("DELETE", e))
+                .map_err(failure)
                 .and_then(read_json)
         })
     }
