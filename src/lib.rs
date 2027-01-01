@@ -698,10 +698,20 @@ pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String 
 }
 
 /// The names of the hardware counts that a run can have for each round of each side.
-const ROUND_COUNTS: [&str; 4] = ["instructions", "cycles", "branch_misses", "cache_misses"];
+const ROUND_COUNTS: [&str; 7] = [
+    "instructions",
+    "cycles",
+    "branch_misses",
+    "cache_misses",
+    "disk_reads",
+    "disk_read_bytes",
+    "disk_read_ms",
+];
 
 /// Adds the hardware counts of each round to the two sides of a result, if the run has them:
-/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark.
+/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark, and its
+/// reads of the disk. `disk_read_mean_us` is the mean time of one disk read in all rounds of the side, so that
+/// two runs can be compared.
 pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value) {
     for (side, prefix) in [("baseline", "base"), ("candidate", "head")] {
         for name in ROUND_COUNTS {
@@ -711,6 +721,15 @@ pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value
             {
                 out[side][name] = serde_json::Value::Array(list.clone());
             }
+        }
+        let sum = |name: &str| -> f64 {
+            let list = verdict[format!("{prefix}_{name}")].as_array();
+            list.into_iter().flatten().filter_map(Value::as_f64).sum()
+        };
+        let reads = sum("disk_reads");
+        if reads > 0.0 {
+            let mean_us = sum("disk_read_ms") * 1000.0 / reads;
+            out[side]["disk_read_mean_us"] = json!((mean_us * 10.0).round() / 10.0);
         }
     }
 }
@@ -1372,6 +1391,19 @@ BenchA 11 ns/op
 mod round_count_tests {
     use super::{add_round_counts, instructions_summary};
     use serde_json::json;
+
+    #[test]
+    fn a_result_has_the_mean_time_of_one_disk_read() {
+        let verdict = json!({
+            "base_disk_reads": [2000, 2000], "base_disk_read_ms": [300, 500],
+            "head_disk_reads": [0, 0], "head_disk_read_ms": [0, 0],
+        });
+        let mut out = json!({"baseline": {}, "candidate": {}});
+        add_round_counts(&mut out, &verdict);
+        assert_eq!(out["baseline"]["disk_read_mean_us"], 200.0);
+        assert_eq!(out["baseline"]["disk_reads"], json!([2000, 2000]));
+        assert!(out["candidate"].get("disk_read_mean_us").is_none());
+    }
 
     #[test]
     fn a_result_gets_the_counts_only_if_the_run_has_them() {

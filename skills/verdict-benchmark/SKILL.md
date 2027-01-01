@@ -27,7 +27,7 @@ Rules for the two commands:
 - Set `cores` to the smallest number that the program uses. Each core costs credits during the whole run, also in the build.
 - Both run with `bash -c` from the root of the checkout, without `set -e`. Start each script with `set -euo pipefail`, or a failed step can pass unseen. With `pipefail`, a command that writes to `head` can fail with exit code 141: write the output to a file first.
 - The checkout (`/work`) and `/tmp` are on ext4. `fsync` does real filesystem work there, but the storage is usually faster than a normal SSD. In `/dev/shm`, `fsync` does nothing. A storage benchmark can give another result on another filesystem, so name ext4 when you report it.
-- Do not assume tool versions. `verdict image --json` lists the operating system and the tools with their versions.
+- Do not assume tool versions. `verdict image --json` lists the operating system and the tools with their versions. Its `machine` has the memory, the size and the file system of the work disk, and the read-ahead of the disks: read it before you plan a test with much data.
 
 ## Run a comparison
 
@@ -122,7 +122,7 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 
 1. `status` must be `succeeded` or `partial`. If not, go to "Handle a failure". `partial` means that one or more candidates failed and the others have a result: `status` and `status_reason` of each candidate say which. A failed candidate shows as `failed` in `verdict status` at once, while the others continue.
 2. Report the result. Each number of rounds gives an answer, and `comparison.range.confidence_pct` is its real confidence. With one round, `comparison.range` is `null`: report the change without a range.
-3. Then read `checks`. Each entry is advice, with a `detail` and a `fix`. Advice never changes the result, so do not hold the result back and do not call it wrong. Tell the user about each entry after the result, in a few words. If `about` is `benchmark`, ask if you should improve the benchmark. If `about` is `result`, the entry tells you something about the result: report it, and do not ask.
+3. Then read `checks`. Each entry is advice, with a `detail` and a `fix`. `versions` names the versions that have the problem: when your own version is not in it, say so. Advice never changes the result, so do not hold the result back and do not call it wrong. Tell the user about each entry after the result, in a few words. If `about` is `benchmark`, ask if you should improve the benchmark. If `about` is `result`, the entry tells you something about the result: report it, and do not ask.
 4. `comparison.verdict` gives the action:
 
 | Verdict | Range | Action |
@@ -135,6 +135,7 @@ Read the JSON in this order. With several candidates, the fields of the run (`ru
 A negative `delta_pct` means that the candidate is faster. `baseline.name` is the version that the change is against. `name` is different for each version of a run, so use it to tell candidates apart. `ref` is only the Git ref or the path. The user can choose another baseline on the website, and then each command returns the result against that one. Report `delta_pct`, the range in `comparison.range` with its confidence, and `report_url`. If `comparison.summary` is present, use this sentence. It has the names of both versions, for example "bbolt is 12.0% faster than kvlite".
 
 - The verdict is for the whole process. In a suite, a gain in one case can hide a loss in another. When `bench` prints several cases, `cases_summary` counts the faster and slower ones. With `--json`, `cases` holds all of them. The answer of an MCP tool can hold only the most important ones: then `cases_summary.cases_truncated` is true, and `verdict_results` with `cases: true` returns all of them. Do not calculate a mean from a short list.
+  - `baseline_rounds_ns` and `candidate_rounds_ns` of a case hold the time of each round, from round 1 on. `null` is a round without the case. `verdict_results` gives them with `round_times: true`. Read them when `checks` has `two_states`: a case that is slow only in some rounds can show a real fault of the program.
   - Verdict reads the output of the common benchmark tools of Go, Rust, C++, Python, JavaScript, Java, .NET, Ruby and PHP, and of hyperfine.
   - For any other program, print one line for each case: `{"verdict_case": "parse/large", "ns": 512.5}`. You can also use `us`, `ms` or `s`.
   - Such a line can have more values than the time: `{"verdict_case": "parse/large", "ns": 512.5, "metrics": {"peak_memory": {"value": 1048576, "unit": "B", "better": "lower"}}}`. Each metric gets its own range and a verdict (`Better` or `Worse`). The verdict of the run stays on time. When a change trades speed for memory or size, report both.
@@ -145,7 +146,8 @@ A negative `delta_pct` means that the candidate is faster. `baseline.name` is th
 - `baseline.instructions` and `candidate.instructions`, when present, hold the number of CPU instructions of each round. The machine does not change this number.
   - If the rounds of one version differ by 2% or more, `checks` has `work_varies`: the benchmark does not do the same work each time. Fix the seed, the input and the number of iterations to detect smaller changes.
   - If the time changed and the instructions did not, the code does the same work at a different speed. `cycles`, `branch_misses` and `cache_misses` are next to `instructions`. More `branch_misses` point to branches, and more `cache_misses` point to the layout of the data.
-- A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, run the comparison with several function orders: see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
+- `disk_read_mean_us` of each side, when present, is the mean time of one disk read. If it differs between two runs, the disk had another speed: do not compare the times of these two runs. `checks` has `disk_slower` when some rounds of one run had a slower disk.
+- A short case can move by some percent when its own code did not change, because an edit gives other functions new addresses in the program. A control does not show this: it is the same program. Before you report such a change, look at `instructions` and make the case longer. For Go, use another function order in each round, with the variable `VERDICT_ROUND` that `bench` gets (1 in the first round): see "Order of the functions" in `verdict skill print verdict-benchmark-quality references/go.md`.
 - Do not compare `build.baseline_ms` with `build.candidate_ms`. A version with a saved build shows 0. `build.cache_miss`, `build.baseline_saved_build` and `build.candidate_saved_build` say why a run built again, and `build.cache_note` explains it.
 
 ## Find the cause
