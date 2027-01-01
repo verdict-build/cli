@@ -428,10 +428,17 @@ enum Cmd {
         #[arg(long, value_name = "TOKEN")]
         revoke: Option<String>,
     },
-    /// Cancel a run that is waiting or running.
+    /// Cancel a run that is waiting or running, or all such runs of a label or a group.
     Cancel {
         /// Run ID, for example `run_9f0d39a5c5`.
-        run_id: String,
+        #[arg(required_unless_present_any = ["label", "group"], conflicts_with_all = ["label", "group"])]
+        run_id: Option<String>,
+        /// Cancel all active runs with this label. With `--group`, a run must have both.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Cancel all active runs of this group.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
     },
     /// Open a report or the dashboard in your browser.
     Open {
@@ -1738,7 +1745,34 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Cancel { run_id } => {
+        Cmd::Cancel {
+            run_id: None,
+            label,
+            group,
+        } => {
+            let api = resolve_client(&cli)?;
+            let done =
+                verdict_cli::compare::cancel_named(&api, label.as_deref(), group.as_deref())?;
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&done).unwrap());
+                return Ok(());
+            }
+            let runs = verdict_cli::compare::list(&done, "runs");
+            for run in runs {
+                let text = |key: &str| run[key].as_str().unwrap_or("-");
+                outln!("Run {}: {}", text("run_id"), text("status"));
+            }
+            match runs.len() {
+                0 => outln!("No run with this name is active."),
+                1 => outln!("Cancelled 1 run."),
+                n => outln!("Cancelled {n} runs."),
+            }
+            Ok(())
+        }
+        Cmd::Cancel {
+            run_id: Some(run_id),
+            ..
+        } => {
             if !run_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -3742,19 +3776,23 @@ fn run(cli: Cli) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(8));
                 };
 
-                let results = fetch_results(&api, &final_job, &job_id).map_err(|e| {
+                let finished = |e: String| {
                     format!(
                         "{e} The run is finished. Get its result with `verdict results {job_id}`."
                     )
-                })?;
+                };
+                let results = fetch_results(&api, &final_job, &job_id).map_err(finished)?;
                 let has_report = results.iter().any(|(_, receipt)| receipt.is_some());
                 let share = match share_wire.filter(|_| has_report) {
-                    Some(level) => Some(create_share(
-                        &api,
-                        &final_job,
-                        &job_id,
-                        &json!({"disclosure_level": level, "label": "cli"}),
-                    )?),
+                    Some(level) => Some(
+                        create_share(
+                            &api,
+                            &final_job,
+                            &job_id,
+                            &json!({"disclosure_level": level, "label": "cli"}),
+                        )
+                        .map_err(finished)?,
+                    ),
                     None => None,
                 };
                 // The result is complete without the files, so an error here does not fail the run.
@@ -7060,6 +7098,7 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 /// - `4` (`stopped_early` / `infra_error` / `connection_lost` / `network`): the code of the customer
 ///   did not fail, but there is no result: the run stopped early, or Verdict could not be reached.
 ///   `connection_lost` means that a run is active and continues
+/// - `4` (`unavailable`): Verdict was busy or failed, also after new tries
 /// - `4` (`not_checked`): `--fail-on-regression` or `--fail-on-metric` found no regression, but a
 ///   candidate has no result
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
@@ -7090,6 +7129,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "run_failed")
     } else if retry::is_network_error(e) {
         (4, "network")
+    } else if retry::is_service_error(e) {
+        (4, "unavailable")
     } else {
         (1, "error")
     }
@@ -7208,8 +7249,12 @@ fn main() -> ExitCode {
             if as_json {
                 errln!(
                     "{}",
-                    serde_json::to_string(&json!({"error": text, "error_code": kind}))
-                        .unwrap_or_default()
+                    json!({
+                        "error": text,
+                        "error_code": kind,
+                        // To wait again is always safe.
+                        "can_retry": kind == "wait_timeout" || retry::can_retry(&e),
+                    })
                 );
             } else if notice.is_some() {
                 errln!("{}", text);
