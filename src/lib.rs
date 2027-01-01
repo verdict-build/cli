@@ -209,13 +209,16 @@ pub fn period_days(usage: &Value) -> Vec<&Value> {
 
 /// One value for each result that a run can have. For a run with candidates, each value has the
 /// fields of the run, and the status, the reason and the report of one candidate, which is in
-/// `candidate`. A run of one version has only itself.
+/// `candidate`. A run of one version has only itself. `versions` has the name and the ref of each
+/// side.
 pub fn result_views(job: &Value) -> Vec<Value> {
     let candidates = job["candidates"].as_array().filter(|c| !c.is_empty());
-    let Some(candidates) = candidates else {
-        return vec![job.clone()];
-    };
+    let versions = versions::of_run(job);
     let mut run = job.clone();
+    run["versions"] = json!({"baseline": versions[0].json()});
+    let Some(candidates) = candidates else {
+        return vec![run];
+    };
     run.as_object_mut().map(|run| run.remove("candidates"));
     let view = |(i, candidate): (usize, &Value)| {
         let mut view = run.clone();
@@ -224,6 +227,7 @@ pub fn result_views(job: &Value) -> Vec<Value> {
         }
         view["candidate"] = candidate.clone();
         view["candidate"]["position"] = json!(i + 1);
+        view["versions"]["candidate"] = versions[i + 1].json();
         view
     };
     candidates.iter().enumerate().map(view).collect()
@@ -295,7 +299,7 @@ pub fn is_about_benchmark(check: &Value) -> bool {
     check["about"] != "result"
 }
 
-/// The name of the candidate of a view. Empty for a run of one version.
+/// The label of the candidate of a view, for a text. Empty for a run of one version.
 pub fn candidate_name(view: &Value) -> &str {
     let text = |key: &str| {
         view["candidate"][key]
@@ -305,15 +309,15 @@ pub fn candidate_name(view: &Value) -> &str {
     text("label").or_else(|| text("ref")).unwrap_or_default()
 }
 
-/// Marks each version of a result that had changes that are not in its commit.
-pub fn add_dirty(out: &mut Value, view: &Value) {
-    let sides = [
-        ("baseline", &view["base_dirty"]),
-        ("candidate", &view["candidate"]["dirty"]),
-    ];
-    for (side, dirty) in sides {
-        if dirty == true && out[side].is_object() {
-            out[side]["dirty"] = json!(true);
+/// Gives each version of a result its `name` and its `ref`, and `dirty` when it had changes that are
+/// not in its commit.
+pub fn add_versions(out: &mut Value, view: &Value) {
+    for side in ["baseline", "candidate"] {
+        let Some(fields) = view["versions"][side].as_object() else {
+            continue;
+        };
+        if let Some(version) = out[side].as_object_mut() {
+            version.extend(fields.clone());
         }
     }
 }
@@ -336,9 +340,17 @@ pub fn report_id(view: &Value) -> Option<&str> {
 pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> String) {
     let report = |view: &Value| report_id(view).map(run_url);
     let views = result_views(job);
+    let uncommitted: Vec<String> = versions::of_run(job)
+        .into_iter()
+        .filter(|version| version.dirty)
+        .map(|version| version.name)
+        .collect();
+    if !uncommitted.is_empty() {
+        out["uncommitted_changes"] = json!(uncommitted);
+    }
     if let [view] = views.as_slice() {
-        if !candidate_name(view).is_empty() {
-            out["candidate"] = json!(candidate_name(view));
+        if let Some(name) = view["versions"]["candidate"]["name"].as_str() {
+            out["candidate"] = json!(name);
         }
         if let Some(url) = report(view) {
             out["report_url"] = json!(url);
@@ -350,7 +362,8 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
         let mut row = json!({
             "candidate_id": view["candidate"]["id"],
             "position": view["candidate"]["position"],
-            "ref": candidate_name(view),
+            "name": view["versions"]["candidate"]["name"],
+            "ref": view["versions"]["candidate"]["ref"],
             "status": view["status"],
         });
         if view["status"] == "failed" {
@@ -392,12 +405,11 @@ pub fn several_results(
     reason: impl Fn(&str) -> String,
 ) -> Value {
     let first = rows.first().map_or(&Value::Null, |(view, _)| *view);
-    let text = |key: &str| first[key].as_str().filter(|s| !s.is_empty());
     let mut out = json!({
         "run_id": job["id"],
         "status": run_status(job),
         "repo": job["repo"],
-        "baseline": text("base_label").or_else(|| text("base_ref")),
+        "baseline": first["versions"]["baseline"]["name"],
         "cost_usd": job["charged_microusd"].as_i64().unwrap_or(0) as f64 / 1_000_000.0,
     });
     compare::add_names(&mut out, job);
@@ -409,10 +421,10 @@ pub fn several_results(
         let candidate = &view["candidate"];
         let mut row = row.unwrap_or_else(|| {
             let mut row = json!({
-                "candidate": {"ref": candidate_name(view), "commit": candidate["commit_sha"]},
+                "candidate": {"commit": candidate["commit_sha"]},
                 "status": view["status"],
             });
-            add_dirty(&mut row, view);
+            add_versions(&mut row, view);
             if view["status"] != "succeeded" {
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);
@@ -1243,7 +1255,7 @@ BenchA 11 ns/op
         assert_eq!(
             summary["candidates"][1],
             json!({"candidate_id": "run_1_2", "position": 2,
-            "ref": "b", "status": "failed", "status_reason": "EXIT 2"})
+            "name": "b", "ref": "b", "status": "failed", "status_reason": "EXIT 2"})
         );
         assert!(summary.get("candidate").is_none());
     }

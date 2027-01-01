@@ -32,7 +32,7 @@ pub fn empty_log_reason(job: &Value, filter: &LogFilter, log: &str) -> String {
             ..only()
         })
     {
-        return no_phase(job, phase, &headers, active, &step);
+        return no_phase(job, phase, log, active, &step);
     }
     let candidates = job["candidates"].as_array().map_or(0, Vec::len);
     let side = filter.side.as_deref().and_then(|side| log_side(side).ok());
@@ -85,10 +85,17 @@ pub fn empty_log_reason(job: &Value, filter: &LogFilter, log: &str) -> String {
     if let Some(view) = position.and_then(|n| views.get(n - 1))
         && view["status"] == "failed"
     {
-        return format!(
-            "`{}` failed before this part of the run. Use only `--side` to read all of its output.",
-            crate::candidate_name(view)
-        );
+        let name = crate::candidate_name(view);
+        let own = LogFilter {
+            side: filter.side.clone(),
+            ..only()
+        };
+        return match failed_part(log, &own) {
+            Some(part) => format!("`{name}` has no such output, because {}", part.text()),
+            None => format!(
+                "`{name}` failed before this part of the run. Use only `--side` to read all of its output."
+            ),
+        };
     }
     match active {
         true => format!("There is no such output yet.{step}"),
@@ -96,25 +103,81 @@ pub fn empty_log_reason(job: &Value, filter: &LogFilter, log: &str) -> String {
     }
 }
 
+/// How many lines of a failed part the reason shows.
+const SHOWN_LINES: usize = 10;
+
+/// The part of the log of a command that failed.
+struct FailedPart<'a> {
+    /// For example `build (candidate 2)`.
+    title: &'a str,
+    lines: Vec<&'a str>,
+}
+
+/// The first failed part that `filter` selects.
+fn failed_part<'a>(log: &'a str, filter: &LogFilter) -> Option<FailedPart<'a>> {
+    let mut lines = log.lines();
+    let title = lines.by_ref().find_map(|line| {
+        let header = section_header(line).filter(|header| filter.header_matches(header))?;
+        header.trim().strip_suffix(" FAILED")
+    })?;
+    let lines = lines
+        .take_while(|line| section_header(line).is_none())
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    Some(FailedPart { title, lines })
+}
+
+impl FailedPart<'_> {
+    /// The end of a sentence, and then the last lines of the output. The sentence has no line feed.
+    fn text(&self) -> String {
+        let title = self.title;
+        let phase = match title.split(' ').next().unwrap_or_default() {
+            "round" => "bench",
+            other => other,
+        };
+        let from = self.lines.len().saturating_sub(SHOWN_LINES);
+        match &self.lines[from..] {
+            [] => format!("this part failed: {title}. It printed nothing."),
+            last => format!(
+                "this part failed: {title}. Read its complete output with `--phase {phase}`. Its last lines:\n{}",
+                last.join("\n")
+            ),
+        }
+    }
+}
+
 /// The log has no section of this phase.
-fn no_phase(job: &Value, phase: &str, headers: &[&str], active: bool, step: &str) -> String {
-    let build_failed = headers
-        .iter()
-        .any(|header| header.starts_with("build") && header.ends_with(" FAILED"));
+fn no_phase(job: &Value, phase: &str, log: &str, active: bool, step: &str) -> String {
+    let failed = failed_part(log, &LogFilter::default()).filter(|_| job["status"] == "failed");
     match phase.trim().to_ascii_lowercase().as_str() {
         "build" if job["build_cmd"] == "" => "This run has no build command.".into(),
         "build" if active => format!("The build has no output yet.{step}"),
-        "build" => "The log has no output of a build. See the steps of the run with `--events`.".into(),
-        "unpack" => "The log has output of this phase only when Verdict could not unpack the files.".into(),
+        "build" if let Some(part) = &failed => {
+            format!("The build did not start, because {}", part.text())
+        }
+        "build" => {
+            "The log has no output of a build. See the steps of the run with `--events`.".into()
+        }
+        "unpack" => {
+            "The log has output of this phase only when Verdict could not unpack the files.".into()
+        }
         "profile" if profile_label(&job["profile_level"]).is_none() => {
-            "This run did not ask for a profile. Start a run with `--profile runtime` to get one.".into()
+            "This run did not ask for a profile. Start a run with `--profile runtime` to get one."
+                .into()
         }
         "profile" if active => {
             format!("The profile comes after the last round, so it has no output yet.{step}")
         }
+        "profile" if let Some(part) = &failed => {
+            format!("The run has no profile, because {}", part.text())
+        }
         "profile" => "The run ended without a profile. See its steps with `--events`.".into(),
-        _ if active => format!("The benchmark has not started yet.{step} Read the output of the build with `--phase build`."),
-        _ if build_failed => "The benchmark did not start, because the build failed. Read the output of the build with `--phase build`.".into(),
+        _ if active => format!(
+            "The benchmark has not started yet.{step} Read the output of the build with `--phase build`."
+        ),
+        _ if let Some(part) = &failed => {
+            format!("The benchmark did not start, because {}", part.text())
+        }
         _ => "The run ended before the benchmark started. See its steps with `--events`.".into(),
     }
 }
@@ -157,7 +220,7 @@ mod tests {
                 &failed,
                 filter("bench", "", 0, ""),
                 BUILD_FAILED,
-                "because the build failed",
+                "because this part failed: build (candidate). Read its complete output with `--phase build`. Its last lines:\nerror",
             ),
             (
                 &running,
@@ -176,7 +239,7 @@ mod tests {
                 &mixed,
                 filter("bench", "candidate 2", 0, ""),
                 TWO,
-                "`opt` failed before",
+                "`opt` has no such output, because this part failed: build (candidate 2).",
             ),
             (
                 &mixed,
