@@ -1059,6 +1059,7 @@ fn tool_definitions() -> Vec<Tool> {
                     "cores": {"type": "integer", "minimum": 1, "maximum": 64, "description": "How many physical cores each run gets. Use the smallest number that the program uses, because each core costs credits during the whole run. Default: from `verdict.toml`, or 1."},
                     "max_usd": {"type": "number", "exclusiveMinimum": 0, "maximum": 100000, "description": "The most that this call can cost, in US dollars. Default: `max_usd` in `verdict.toml`, or no limit."},
                     "profile": {"type": "string", "enum": ["runtime", "symbols", "runtime,symbols"], "description": "Find out where the time goes. `runtime` shows CPU and waiting time. `symbols` also shows each function. It runs the benchmark one more time for each version, and this time costs the same as the time of the rounds. To leave out the setup and to get the functions of each case, let the program print `{\"verdict_case\": \"name\", \"start_ns\": ..., \"end_ns\": ...}` for each measured part, in nanoseconds since 1970. Default: no profile."},
+                    "profile_rate": {"type": "integer", "minimum": 1000, "maximum": 10000, "description": "How many samples per second the profile of the functions takes. Use a higher rate when a short case has too few samples. The timed rounds stay the same, but more samples make the extra run longer, and this time costs credits. This needs `symbols` in `profile`. Default: 1000."},
                     "local": {"type": "boolean", "description": "Run on this computer, to check that the commands work. Nothing is uploaded and it costs nothing. Use `rounds: 1`, and do not use the times to compare speed. The call returns when the run is finished, even with `wait: false`."},
                     "no_logs": {"type": "boolean", "description": "Do not save the log."},
                     "log_retention": {"type": "string", "description": "How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: set by the plan."},
@@ -1578,6 +1579,14 @@ fn dispatch_tool(
                     ));
                 };
                 cmd.arg("--profile").arg(p);
+            }
+            if let Some(v) = args.get("profile_rate") {
+                let Some(r) = v.as_u64().filter(|n| (1_000..=10_000).contains(n)) else {
+                    return Err(ToolDispatchErr::ToolError(
+                        "`profile_rate` must be an integer between 1000 and 10000.".into(),
+                    ));
+                };
+                cmd.arg("--profile-rate").arg(r.to_string());
             }
             let mut is_local = false;
             if let Some(v) = args.get("local") {

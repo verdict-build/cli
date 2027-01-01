@@ -1697,6 +1697,29 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     let (err, jobs) = bench(TOKEN_PRO, &["--candidates", "rapidjson", "--max-usd", "1"]);
     assert_eq!(labels(&jobs), "simdjson rapidjson", "{err}");
     assert_eq!(jobs[0]["max_microusd"], 1_000_000);
+    assert_eq!(jobs[0]["profile_rate"], 1_000);
+
+    // The user sees the extra run before the start. A rate without that run is refused.
+    let (err, jobs) = bench(
+        TOKEN_PRO,
+        &["--profile", "symbols", "--profile-rate", "10000"],
+    );
+    assert_eq!(jobs[0]["profile_rate"], 10_000, "{err}");
+    assert!(
+        err.contains(
+            "profile: symbols at 10000 samples per second (1 more paid run of each version)"
+        ),
+        "{err}"
+    );
+    let (err, jobs) = bench(
+        TOKEN_PRO,
+        &["--profile", "runtime", "--profile-rate", "5000"],
+    );
+    assert!(
+        err.contains("`--profile-rate` needs the profile of the functions"),
+        "{err}"
+    );
+    assert!(jobs.is_empty());
 
     // Versions in the command win over the file.
     let (err, jobs) = bench(TOKEN_PRO, &["main", "opt"]);
