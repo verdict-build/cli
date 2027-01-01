@@ -525,6 +525,19 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
                 "cases_total": 2, "case_counts": {"total": 2, "faster": 1, "slower": 0, "mixed": true}
             }),
         ),
+        ("GET", "/v1/jobs/run_suite") => (
+            200,
+            json!({"id": "run_suite", "status": "succeeded", "base_label": "a",
+                "candidates": [{"id": "run_suite", "ref": "b", "label": "b", "status": "succeeded", "has_report": true}]}),
+        ),
+        ("GET", "/v1/receipts/run_suite") => {
+            let case = |i: usize| json!({"name": format!("case{i}"), "base_ns": 100.0, "head_ns": 99.0, "rounds": 10, "delta_pct": -1.0, "verdict_label": "Faster"});
+            (
+                200,
+                json!({"run_id": "run_suite", "base_ref": "a", "head_ref": "b", "hardware": {}, "verdict": {"verdict_label": "Faster", "delta_pct": -1.0},
+                    "cases": (0..77).map(case).collect::<Vec<_>>(), "cases_total": 77}),
+            )
+        }
         ("GET", "/v1/jobs/run_one") => (
             200,
             json!({"id": "run_one", "status": "succeeded", "charged_microusd": 1250, "has_report": true, "created_at": 0,
@@ -1422,7 +1435,7 @@ fn one_version_runs_without_a_comparison() {
     assert_eq!(json["baseline"]["range"]["confidence_pct"], 99);
     assert_eq!(
         json["cases_summary"],
-        serde_json::json!({"total": 1, "shown": 1})
+        serde_json::json!({"total": 1, "shown": 1, "cases_truncated": false})
     );
     assert_eq!(json["next_step"]["action"], "report_result");
     let raw = json.to_string();
@@ -1568,6 +1581,7 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         (&json!("run_many"), &json!("run_many_2"))
     );
     assert_eq!(big["candidate"]["ref"], "big");
+    assert_eq!(big["candidate"]["name"], "big");
 
     let wait = run(&["wait", "run_many", "--json"]);
     assert_eq!(wait.status.code(), Some(1), "one candidate failed");
@@ -1641,8 +1655,7 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .collect();
         (stderr_of(&out), jobs)
     };
-    // One command is always one run. The names of its versions, the baseline first. The file
-    // `verdict.toml` of this test is not committed, so each label also says that.
+    // One command is always one run. The names of its versions, the baseline first.
     let labels = |jobs: &[Value]| -> String {
         assert_eq!(jobs.len(), 1);
         let candidates = jobs[0]["candidates"].as_array().unwrap();
@@ -1651,7 +1664,6 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
             .chain(names)
             .collect::<Vec<_>>()
             .join(" ")
-            .replace(" + uncommitted changes", "")
     };
 
     // Without a baseline in the file, the command must name a version.
@@ -1731,11 +1743,10 @@ fn verdict_toml_names_the_baseline_and_the_candidates() {
     let calls = [call(1, json!({"candidates": ["yyjson"]}))];
     let replies = mcp_exchange(api, TOKEN_PRO, &calls);
     let queued = tool_json(&replies[&1]);
-    assert_eq!(
-        queued["baseline"], "simdjson + uncommitted changes",
-        "{queued}"
-    );
-    assert_eq!(queued["candidate"], "yyjson + uncommitted changes");
+    assert_eq!(queued["baseline"], "simdjson", "{queued}");
+    assert_eq!(queued["candidate"], "yyjson");
+    // `verdict.toml` of this test is not committed.
+    assert_eq!(queued["uncommitted_changes"], json!(["simdjson", "yyjson"]));
 
     let get = |key: &str| {
         stdout_of(&run_verdict(api, TOKEN_PRO, &repo, &["config", "get", key]))
@@ -2583,6 +2594,33 @@ fn mcp_filters_logs_and_reads_cases_like_the_cli() {
         text.contains("faster to 0.7% slower) · faster in 1 of 2 cases"),
         "{text}"
     );
+    // The JSON has each case, and a short answer of a tool says that it is short.
+    for command in ["results", "wait"] {
+        let args = [command, "run_suite", "--json"];
+        let out = stdout_of(&run_verdict(api, TOKEN, Path::new("/"), &args));
+        let out: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(out["cases"].as_array().unwrap().len(), 77, "{command}");
+        assert_eq!(out["cases_summary"]["cases_truncated"], false);
+    }
+    let results = |id: u64, all: bool| {
+        let args = json!({"run_id": "run_suite", "cases": all});
+        (
+            id,
+            "tools/call",
+            json!({"name": "verdict_results", "arguments": args}),
+        )
+    };
+    let replies = mcp_exchange(api, TOKEN, &[results(1, false), results(2, true)]);
+    for (id, shown) in [(1, 40), (2, 77)] {
+        let out = tool_json(&replies[&id]);
+        assert_eq!(out["cases"].as_array().unwrap().len(), shown);
+        let summary = &out["cases_summary"];
+        assert_eq!(summary["cases_truncated"], shown < 77);
+        assert_eq!(
+            (&summary["total"], &summary["shown"]),
+            (&json!(77), &json!(shown))
+        );
+    }
     let out = run_verdict(
         api,
         TOKEN,
@@ -2905,7 +2943,13 @@ fn compare_shows_runs_side_by_side() {
 
     let view: Value =
         serde_json::from_slice(&run(&["compare", "run_a", "run_b_2", "--json"]).stdout).unwrap();
-    assert_eq!(view, mock_compare());
+    let mut full = mock_compare();
+    verdict_cli::compare::for_json(&mut full);
+    assert_eq!(view, full);
+    assert_eq!(
+        (&view["cases_total"], &view["cases_truncated"]),
+        (&json!(25), &json!(false))
+    );
     let csv = run(&["compare", "--group", "fast scan", "--csv"]);
     assert!(stdout_of(&csv).starts_with("case,unit,arena baseline,arena,arena change_pct,"));
     assert_eq!(stdout_of(&csv).lines().count(), 27);
@@ -2967,7 +3011,10 @@ fn mcp_labels_groups_and_compares_runs() {
         (&short["cases"][0]["name"], &short["cases_total"]),
         (&json!("case25"), &json!(25))
     );
-    assert_eq!(tool_json(&replies[&2]), mock_compare());
+    assert_eq!(short["cases_truncated"], true);
+    let mut full = mock_compare();
+    verdict_cli::compare::for_json(&mut full);
+    assert_eq!(tool_json(&replies[&2]), full);
     assert_eq!(replies[&3]["result"]["isError"], true);
     assert_eq!(tool_json(&replies[&4])["groups"][0]["runs"], 3);
     let labelled = tool_json(&replies[&5]);

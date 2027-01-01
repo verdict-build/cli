@@ -320,7 +320,7 @@ enum Cmd {
         /// With `--json`, do not shorten long build and benchmark commands.
         #[arg(long)]
         full_commands: bool,
-        /// Show every benchmark case in the output. Without this option, a long list shows only the most important cases.
+        /// Show every benchmark case in the output. Without this option, a long list shows only the most important cases. `--json` always has every case.
         #[arg(long)]
         cases: bool,
         /// Print a table of all cases and metrics as CSV, with columns for each candidate. Times are in nanoseconds.
@@ -1193,14 +1193,10 @@ fn sanitize_run_json(j: &Value) -> Value {
     let run_id = j["id"].as_str().unwrap_or("");
     let charged = j["charged_microusd"].as_i64().unwrap_or(0);
     let cost_usd = microusd_to_json_usd(charged);
-    let base = j["base_label"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| j["base_ref"].as_str().unwrap_or(""));
     let mut obj = json!({
         "run_id": run_id,
         "repo": j["repo"],
-        "baseline": base,
+        "baseline": verdict_cli::versions::of_run(j)[0].name,
         "status": run_status(j),
         "cores": j["cores"],
         "rounds": j["rounds"],
@@ -1667,11 +1663,12 @@ fn run(cli: Cli) -> Result<(), String> {
             let path =
                 verdict_cli::compare::compare_path(run_ids, group.as_deref(), baseline.as_deref())?;
             let api = resolve_client(&cli)?;
-            let view: Value = api.get_json(&path)?;
+            let mut view: Value = api.get_json(&path)?;
             if *csv {
                 outln!("{}", verdict_cli::compare::csv(&view));
                 errp!("{}", compare_table::remarks(&view));
             } else if cli.json {
+                verdict_cli::compare::for_json(&mut view);
                 outln!("{}", serde_json::to_string_pretty(&view).unwrap());
             } else {
                 outp!("{}", compare_table::comparison(&view, terminal_size().0));
@@ -2945,7 +2942,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .chain(&candidate_targets)
                 .map(Side::label)
                 .collect();
-            let labels = version_labels(&names, &packed, from_file.is_some());
+            let labels = version_labels(&names, &packed);
             for (side, label) in std::iter::once(&mut base_target)
                 .chain(&mut candidate_targets)
                 .zip(labels)
@@ -3146,6 +3143,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     "base_label": base_target.label(),
                     "base_commit_sha": art.base.commit_sha,
                     "base_dirty": art.base.dirty,
+                    "base_named": from_file.is_some(),
                     "build_cmd": cfg.build,
                     "build_base_ms": outcome.build_base_ms,
                     "build_cache_hit": Value::Null,
@@ -3349,11 +3347,19 @@ fn run(cli: Cli) -> Result<(), String> {
                 if *detach {
                     let several = candidate_targets.len() > 1;
                     if *as_json {
+                        // The names as in the JSON of each other command.
+                        let run = json!({
+                            "base_label": base_target.label(),
+                            "base_dirty": art.base.dirty,
+                            "candidates": candidates,
+                        });
+                        let versions = verdict_cli::versions::of_run(&run);
+                        let names: Vec<&str> = versions.iter().map(|v| v.name.as_str()).collect();
                         let mut out = json!({
                             "run_id": job_id,
                             "status": "queued",
                             "repo": repo_name,
-                            "baseline": base_target.label(),
+                            "baseline": names[0],
                             "cores": cfg.cores,
                             "rounds": effective_rounds,
                             "report_access": "private",
@@ -3365,12 +3371,15 @@ fn run(cli: Cli) -> Result<(), String> {
                             out["bundle"]["lfs_pointers"] = json!(art.lfs_pointers);
                         }
                         verdict_cli::compare::add_names(&mut out, &accepted);
-                        match candidate_targets.as_slice() {
+                        match &names[1..] {
                             [] => {}
-                            [one] => out["candidate"] = json!(one.label()),
-                            more => {
-                                out["candidates"] = more.iter().map(Side::label).collect();
-                            }
+                            [one] => out["candidate"] = json!(one),
+                            more => out["candidates"] = json!(more),
+                        }
+                        let uncommitted = versions.iter().filter(|v| v.dirty);
+                        let uncommitted: Vec<&str> = uncommitted.map(|v| v.name.as_str()).collect();
+                        if !uncommitted.is_empty() {
+                            out["uncommitted_changes"] = json!(uncommitted);
                         }
                         if several {
                             out["comparison_url"] = json!(run_url(&job_id));
@@ -3764,7 +3773,7 @@ fn run(cli: Cli) -> Result<(), String> {
             };
 
             if *as_json {
-                let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
+                let mut out = run_json(&job, &results, *all_symbols, *full_commands);
                 out["local"] = json!(*local);
                 out["bundle"] = json!({
                     "bytes": art.bytes,
@@ -3820,7 +3829,9 @@ fn run(cli: Cli) -> Result<(), String> {
             csv,
         } => {
             if *csv && cli.json {
-                return Err("`--csv` does not work with `--json`. Use `--cases --json` to get all cases as JSON.".into());
+                return Err(
+                    "`--csv` does not work with `--json`. `--json` also has all cases.".into(),
+                );
             }
             if !is_valid_run_id(run_id) {
                 return Err("Invalid run ID.".into());
@@ -3864,7 +3875,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 return run_outcome(&job, &results, NO_GATE);
             }
             if cli.json {
-                let out = run_json(&job, &results, *all_symbols, *full_commands, *cases);
+                let out = run_json(&job, &results, *all_symbols, *full_commands);
                 outln!("{}", serde_json::to_string_pretty(&out).unwrap());
                 return run_outcome(&job, &results, NO_GATE);
             }
@@ -4156,7 +4167,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let results = fetch_results(&api, job, rid)?;
                 outcome = outcome.and_then(|()| run_outcome(job, &results, NO_GATE));
                 if cli.json {
-                    results_json.push(run_json(job, &results, *all_symbols, *full_commands, false));
+                    results_json.push(run_json(job, &results, *all_symbols, *full_commands));
                     continue;
                 }
                 if run_ids.len() > 1 {
@@ -5177,7 +5188,7 @@ fn build_enriched_result_json(
         {
             obj.insert("commit".into(), Value::String(sha.to_string()));
         }
-        verdict_cli::add_dirty(&mut clean, job);
+        verdict_cli::add_versions(&mut clean, job);
         if let Some(sha) = job["candidate"]["commit_sha"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -5302,7 +5313,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     }
     if let Some(rows) = verdict_cli::details::receipt_cases(r) {
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
-        verdict_cli::details::add_cases(&mut out, rows, total, false);
+        verdict_cli::details::add_cases(&mut out, rows, total);
     }
     verdict_cli::details::add_cases_note(&mut out, r);
     verdict_cli::details::add_summary_and_totals(&mut out, r);
@@ -6697,24 +6708,9 @@ fn create_share(api: &ApiClient, job: &Value, id: &str, body: &Value) -> Result<
 }
 
 /// The JSON result of a run, the same for `verdict bench`, `verdict results` and `verdict wait`.
-fn run_json(
-    job: &Value,
-    results: &[RunResult],
-    all_symbols: bool,
-    full_commands: bool,
-    cases: bool,
-) -> Value {
+fn run_json(job: &Value, results: &[RunResult], all_symbols: bool, full_commands: bool) -> Value {
     let result = |view: &Value, receipt: &Value| {
-        let mut out = build_enriched_result_json(receipt, Some(view), all_symbols, full_commands);
-        if cases && let Some(rows) = verdict_cli::details::receipt_cases(receipt) {
-            let total = rows
-                .len()
-                .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
-            out["cases"] = json!([]);
-            verdict_cli::details::add_cases(&mut out, rows, total, true);
-            verdict_cli::details::add_cases_note(&mut out, receipt);
-        }
-        out
+        build_enriched_result_json(receipt, Some(view), all_symbols, full_commands)
     };
     match results {
         [(view, Some(receipt))] => {
@@ -6749,8 +6745,11 @@ fn run_json(
     }
 }
 
-/// The rows with the label and the group of a run, when it has them.
+/// The rows with the uncommitted changes, the label and the group of a run, when it has them.
 fn print_names(job: &Value, col_w: usize) {
+    if let Some(text) = verdict_cli::versions::uncommitted_text(job) {
+        outln!("{:<col_w$}{text}", "Uncommitted");
+    }
     for (key, title) in [("label", "Label"), ("group", "Group")] {
         if let Some(text) = job[key].as_str() {
             outln!("{title:<col_w$}{text}");
