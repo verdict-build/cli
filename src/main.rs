@@ -29,10 +29,7 @@ use verdict_cli::retry::{self, Retry};
 use verdict_cli::update::{self, UpdateOptions};
 use verdict_cli::versions::{is_control, short_label, shorten, version_labels};
 use verdict_cli::whats_new;
-use verdict_cli::{
-    MIN_ROUNDS, PROFILE_MISSING, errln, errp, few_rounds_warning, is_about_benchmark, is_advice,
-    is_final, outln, outp, run_status, run_url,
-};
+use verdict_cli::{PROFILE_MISSING, errln, errp, is_final, outln, outp, run_status, run_url};
 
 const CLI_VERSION: &str = concat!(
     env!("CARGO_PKG_VERSION"),
@@ -146,7 +143,7 @@ enum Cmd {
             value_name = "PATH"
         )]
         artifacts: Vec<String>,
-        /// Add up the times of some cases, for example `restart=close,open`. The result then has the change of the total with its 99% range. A `*` in the name of a case is any text. You can use this option more than once. It replaces the total of `verdict.toml` with the same name.
+        /// Add up the times of some cases, for example `restart=close,open`. The result then has the change of the total with its range. A `*` in the name of a case is any text. You can use this option more than once. It replaces the total of `verdict.toml` with the same name.
         #[arg(help_heading = "Result", long = "total", value_name = "NAME=CASE,CASE")]
         totals: Vec<String>,
         /// Set an environment variable for the build and the benchmark. All versions get the same value. You can use this option more than once. Do not use it for secrets, because the report shows the value.
@@ -156,7 +153,7 @@ enum Cmd {
             value_name = "KEY=VALUE"
         )]
         env: Vec<String>,
-        /// How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. A result needs at least 8 rounds. More rounds can show a smaller change, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
+        /// How many times to run each version. Each round runs every version once, and the order of the versions changes in each round. Each number of rounds gives a result. More rounds give a more exact one, and they cost more. Default: `rounds` in `verdict.toml`, or 10.
         #[arg(help_heading = "Measurement", long)]
         rounds: Option<u32>,
         /// How many physical cores each run gets. Use the smallest number that your program uses, because you pay for each core during the whole run. Default: `cores` in `verdict.toml`, or 1.
@@ -195,10 +192,10 @@ enum Cmd {
         /// Create a public link to the report. To include a profile, add `runtime` or `runtime,symbols`.
         #[arg(help_heading = "Result", long, num_args = 0..=1, default_missing_value = "none")]
         share: Option<String>,
-        /// Exit with code 3 if a candidate is slower with 99% confidence. This needs a candidate and at least 8 rounds.
+        /// Exit with code 3 if a candidate is slower. This needs a candidate. More rounds give fewer wrong alarms.
         #[arg(help_heading = "Result", long)]
         fail_on_regression: bool,
-        /// Exit with code 3 if this metric of a case is worse with 99% confidence, for example `peak_memory`. This needs a candidate and at least 8 rounds. You can use this option more than once.
+        /// Exit with code 3 if this metric of a case is worse, for example `peak_memory`. This needs a candidate. More rounds give fewer wrong alarms. You can use this option more than once.
         #[arg(help_heading = "Result", long, value_name = "METRIC")]
         fail_on_metric: Vec<String>,
         /// How long to keep the log, for example `24h` or `7d`. `never` keeps it forever and `0` saves no log. Default: `log_retention` in `verdict.toml`, or the default of your plan.
@@ -2569,16 +2566,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 (true, None) => 1,
                 _ => cfg.rounds,
             };
-            let gate = match (*fail_on_regression, fail_on_metric.is_empty()) {
-                (true, _) => Some("--fail-on-regression"),
-                (false, false) => Some("--fail-on-metric"),
-                (false, true) => None,
-            };
-            if let Some(gate) = gate.filter(|_| effective_rounds < MIN_ROUNDS) {
-                return Err(format!(
-                    "`{gate}` needs at least {MIN_ROUNDS} rounds, not {effective_rounds}. Pass `--rounds 10`."
-                ));
-            }
+            let has_gate = *fail_on_regression || !fail_on_metric.is_empty();
             let effective_timeout = cfg.timeout.unwrap_or(0);
             if effective_timeout > 604_800 {
                 return Err(format!(
@@ -2610,6 +2598,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some(s) => Some(parse_profile_spec(s, true)?),
                 None => None,
             };
+            if *local && share_wire.is_some() {
+                return Err(
+                    "`--share` does not work with `--local`: a local run is not saved. Remove one of them."
+                        .into(),
+                );
+            }
             // Fail fast BEFORE packaging or billing if `--share` requests profiling not collected by `--profile`.
             if let Some(sw) = share_wire {
                 let rank = |lvl: &str| match lvl {
@@ -2635,12 +2629,27 @@ fn run(cli: Cli) -> Result<(), String> {
             if *detach && *local {
                 return Err("`--detach` does not work with `--local`.".into());
             }
-            if *local && (label.is_some() || group.is_some()) && !*as_json && !cli.quiet {
-                errln!(
-                    "▸ Note        A local run is not saved, so `--label` and `--group` have no effect."
-                );
+            if *local && !*as_json && !cli.quiet {
+                let unused: Vec<&str> = [
+                    ("`--label`", label.is_some()),
+                    ("`--group`", group.is_some()),
+                    ("`--profile`", profile.is_some()),
+                    ("`--max-usd`", max_usd.is_some()),
+                    ("`--log-retention`", log_retention.is_some()),
+                    ("`--no-logs`", *no_logs),
+                    ("`--no-build-cache`", *no_build_cache),
+                ]
+                .into_iter()
+                .filter_map(|(option, used)| used.then_some(option))
+                .collect();
+                if !unused.is_empty() {
+                    errln!(
+                        "▸ Note        These options have no effect on a local run: {}.",
+                        unused.join(", ")
+                    );
+                }
             }
-            if *detach && (gate.is_some() || share_wire.is_some()) {
+            if *detach && (has_gate || share_wire.is_some()) {
                 return Err(
                     "`--detach` does not work with `--fail-on-regression`, `--fail-on-metric` or `--share`. Remove `--detach`, or run `verdict results` or `verdict share` when the run is finished."
                         .into(),
@@ -2652,7 +2661,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 Some((_, chosen)) => chosen.is_empty(),
                 None => candidates.is_empty(),
             };
-            if one_version && gate.is_some() {
+            if one_version && has_gate {
                 return Err(
                     "`--fail-on-regression` and `--fail-on-metric` compare two versions. Add a candidate, for example `verdict bench main .`."
                         .into(),
@@ -2708,14 +2717,32 @@ fn run(cli: Cli) -> Result<(), String> {
                     );
                     errln!("{}", line);
                 }
-                // Fail fast on the plan candidate limit before packaging the bundles. The limit
-                // comes from the server's plan list; the server also enforces it.
-                if candidate_count > 1
-                    && let Ok(plans) = api.get_json::<Value>("/v1/plans")
-                    && let Some(max) = plans["plans"]
-                        .as_array()
-                        .and_then(|ps| ps.iter().find(|p| p["id"].as_str() == Some(plan)))
-                        .and_then(|p| p["max_candidates"].as_u64())
+                // Fail fast on the limits of the plan before packaging the bundles. The limits
+                // come from the server's plan list; the server also enforces them.
+                let limits = api
+                    .get_json::<Value>("/v1/plans")
+                    .ok()
+                    .and_then(|plans| {
+                        let mut plans = plans["plans"].as_array()?.iter();
+                        plans.find(|p| p["id"].as_str() == Some(plan)).cloned()
+                    })
+                    .unwrap_or_default();
+                if let Some(most) = limits["max_run_duration_sec"].as_u64() {
+                    let minutes = most as f64 / 60.0;
+                    if effective_timeout > most {
+                        return Err(format!(
+                            "The {} plan stops a run after {minutes} minutes. Use a `timeout` of {most} seconds or less, or no `timeout`.",
+                            title_plan(plan)
+                        ));
+                    }
+                    if effective_timeout == 0 && interactive {
+                        errln!(
+                            "▸ Note        A run on the {} plan can take {minutes} minutes at most.",
+                            title_plan(plan)
+                        );
+                    }
+                }
+                if let Some(max) = limits["max_candidates"].as_u64()
                     && candidate_count as u64 > max
                 {
                     return Err(format!(
@@ -2799,8 +2826,10 @@ fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     format!(" vs {} candidates", candidate_targets.len())
                 };
+                // A local run has no profile and no cost.
                 let prof_desc = profile
                     .as_deref()
+                    .filter(|_| !*local)
                     .map(|p| format!(" · profile: {p}"))
                     .unwrap_or_default();
                 let rounds_desc = if effective_rounds == 1 {
@@ -2809,6 +2838,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     format!(" · {effective_rounds} rounds")
                 };
                 let cap_desc = max_microusd
+                    .filter(|_| !*local)
                     .map(|limit| format!(" · max {}", fmt_usd(limit as i64)))
                     .unwrap_or_default();
                 let local_desc = if *local { " · local" } else { "" };
@@ -2859,9 +2889,17 @@ fn run(cli: Cli) -> Result<(), String> {
                     let line = if *local {
                         "⚠ Note        A local run does not keep the files of `artifacts`.".into()
                     } else {
-                        format!("✓ Files       keeps {}", cfg.artifacts.join(", "))
+                        format!(
+                            "✓ Files       keeps {} (2 GiB at most after compression)",
+                            cfg.artifacts.join(", ")
+                        )
                     };
                     errln!("{}", line);
+                }
+                if effective_log_retention_sec == Some(0) && !*local {
+                    errln!(
+                        "▸ Note        Verdict reads the cases from the log. Without a log, the report has the total time and no cases."
+                    );
                 }
                 if *local && !cfg.totals.is_empty() {
                     errln!(
@@ -2872,16 +2910,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     let tip_line = format!("⚠ Tip         {tip}");
                     errln!("{}", tip_line);
                 }
-            }
-
-            // A local run only checks the commands, so it needs no result.
-            let few_rounds = few_rounds_warning(effective_rounds, one_version).filter(|_| !*local);
-            if let Some(warning) = &few_rounds
-                && !cli.quiet
-                // The JSON of `--detach` comes at once, and it has the warning.
-                && !(*as_json && *detach)
-            {
-                errln!("⚠ Rounds      {warning}");
             }
 
             // Fail fast: read each version and pack the code before the run starts.
@@ -2975,6 +3003,10 @@ fn run(cli: Cli) -> Result<(), String> {
                         base_target.label()
                     );
                 }
+            }
+
+            if !*as_json && let Some(note) = lfs_note(&art.lfs_pointers) {
+                errln!("▸ Note        {note}");
             }
 
             let (job, results, share, kept) = if *local {
@@ -3302,6 +3334,12 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 if interactive {
                     errln!("✓ Accepted    {job_id}");
+                    if let Some(limit) = lower_cap(max_microusd, &accepted["max_microusd"]) {
+                        errln!(
+                            "▸ Note        The limit of your token is {0}, so this run can cost {0} at most.",
+                            fmt_usd(limit)
+                        );
+                    }
                     if let Some(names) = compare_table::names_line(&accepted) {
                         errln!("▸ Run         {names}");
                     }
@@ -3323,8 +3361,8 @@ fn run(cli: Cli) -> Result<(), String> {
                         if !art.skipped_submodules.is_empty() {
                             out["bundle"] = json!({"skipped_submodules": art.skipped_submodules});
                         }
-                        if let Some(warning) = few_rounds {
-                            out["warning"] = json!(warning);
+                        if !art.lfs_pointers.is_empty() {
+                            out["bundle"]["lfs_pointers"] = json!(art.lfs_pointers);
                         }
                         verdict_cli::compare::add_names(&mut out, &accepted);
                         match candidate_targets.as_slice() {
@@ -3728,9 +3766,6 @@ fn run(cli: Cli) -> Result<(), String> {
             if *as_json {
                 let mut out = run_json(&job, &results, *all_symbols, *full_commands, false);
                 out["local"] = json!(*local);
-                if let Some(warning) = few_rounds {
-                    out["warning"] = json!(warning);
-                }
                 out["bundle"] = json!({
                     "bytes": art.bytes,
                     "included_files": art.included_files,
@@ -3739,6 +3774,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 });
                 if !art.skipped_submodules.is_empty() {
                     out["bundle"]["skipped_submodules"] = json!(art.skipped_submodules);
+                }
+                if !art.lfs_pointers.is_empty() {
+                    out["bundle"]["lfs_pointers"] = json!(art.lfs_pointers);
                 }
                 if let Some(link) = &share {
                     out["share"] = json!({"token": link["token"], "share_url": link["share_url"]});
@@ -3754,6 +3792,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 outln!("{}", serde_json::to_string_pretty(&out).unwrap());
             } else {
                 print_run(&job, &results, share.as_ref(), true);
+                print_cases_notes(&results);
                 if let Some(kept) = &kept {
                     outln!();
                     match kept {
@@ -3765,12 +3804,13 @@ fn run(cli: Cli) -> Result<(), String> {
                     }
                 }
             }
-            run_outcome(&job, &results, || {
+            let check = || {
                 let versions = results
                     .iter()
                     .map(|(view, receipt)| (receipt.as_ref(), verdict_cli::candidate_name(view)));
                 check_gate(versions, *fail_on_regression, fail_on_metric)
-            })
+            };
+            run_outcome(&job, &results, has_gate.then_some(check))
         }
         Cmd::Results {
             run_id,
@@ -3821,12 +3861,12 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             if *csv {
                 print_csv(&results)?;
-                return run_outcome(&job, &results, || Ok(()));
+                return run_outcome(&job, &results, NO_GATE);
             }
             if cli.json {
                 let out = run_json(&job, &results, *all_symbols, *full_commands, *cases);
                 outln!("{}", serde_json::to_string_pretty(&out).unwrap());
-                return run_outcome(&job, &results, || Ok(()));
+                return run_outcome(&job, &results, NO_GATE);
             }
             print_run(&job, &results, None, true);
             let several = results.len() > 1;
@@ -3849,10 +3889,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 let than = verdict_cli::winner::than(names.as_ref());
                 print_cases(&rows, *cases, &than);
             }
+            print_cases_notes(&results);
             if hidden_cases {
                 outln!("\nTo see each benchmark case, run `verdict results {run_id} --cases`.");
             }
-            run_outcome(&job, &results, || Ok(()))
+            run_outcome(&job, &results, NO_GATE)
         }
         Cmd::Share {
             run_id,
@@ -4113,7 +4154,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let job = final_jobs[i].as_ref().unwrap();
                 let st = run_status(job);
                 let results = fetch_results(&api, job, rid)?;
-                outcome = outcome.and_then(|()| run_outcome(job, &results, || Ok(())));
+                outcome = outcome.and_then(|()| run_outcome(job, &results, NO_GATE));
                 if cli.json {
                     results_json.push(run_json(job, &results, *all_symbols, *full_commands, false));
                     continue;
@@ -4123,6 +4164,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
                 if results.iter().any(|(_, receipt)| receipt.is_some()) {
                     print_run(job, &results, None, true);
+                    print_cases_notes(&results);
                 } else {
                     let reason = friendly_stop_reason(job["status_reason"].as_str().unwrap_or(st));
                     outln!("Run {rid} ended with status `{st}`: {reason}");
@@ -5159,10 +5201,6 @@ fn build_enriched_result_json(
         }
         if job["status"].as_str() != Some("succeeded") {
             clean["stopped_early"] = json!(true);
-            if let Some(comp) = clean.get_mut("comparison").and_then(Value::as_object_mut) {
-                comp.insert("verdict".into(), Value::Null);
-                comp.remove("summary");
-            }
         }
         add_profile_missing_check(&mut clean, raw_receipt, &job["profile_level"]);
         verdict_cli::details::set_next_step(&mut clean, raw_receipt);
@@ -5195,7 +5233,6 @@ fn add_profile_missing_check(clean: &mut Value, receipt: &Value, profile_level: 
     checks.push(json!({
         "id": PROFILE_MISSING,
         "about": "benchmark",
-        "level": "advice",
         "criterion": 8,
         "title": "The profile is missing.",
         "detail": if missing.len() == 2 {
@@ -5219,31 +5256,6 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
     let hw = &r["hardware"];
     let completed = v["completed_rounds"].as_u64().unwrap_or(1);
     let total = v["total_rounds"].as_u64().unwrap_or(completed.max(1));
-    // Require at least 8 paired rounds before reporting a 99% confidence range or statistical verdict
-    // (two-sided paired sign test needs n >= 8 to reach p < 0.01).
-    let has_ci = completed >= 8;
-    let confidence_99 = if has_ci {
-        let low = v["ci99_low_pct"].as_f64().map(|x| x.max(-99.99));
-        let high = v["ci99_high_pct"].as_f64().map(|x| x.max(-99.99));
-        json!({
-            "low_pct": low,
-            "high_pct": high,
-            "p_value": v["p_value"],
-        })
-    } else {
-        Value::Null
-    };
-    let verdict_field = if !has_ci {
-        json!("Inconclusive")
-    } else if v["verdict_label"].is_string() {
-        json!(verdict_cli::verdict_word(
-            v["verdict_label"].as_str().unwrap_or_default(),
-            v["ci99_low_pct"].as_f64().unwrap_or(f64::MIN),
-            v["ci99_high_pct"].as_f64().unwrap_or(f64::MAX),
-        ))
-    } else {
-        Value::Null
-    };
     let mut profiling = verdict_cli::format_profiling_json(
         &r["categories"],
         &r["symbols"],
@@ -5278,8 +5290,8 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         "comparison": {
             "speedup_ratio": v["speedup_ratio"],
             "delta_pct": v["delta_pct"],
-            "confidence_99": confidence_99,
-            "verdict": verdict_field,
+            "range": verdict_cli::details::range_json(v),
+            "verdict": v["verdict_label"],
         },
         "profiling": profiling,
         "checks": bench_checks(r),
@@ -5292,6 +5304,7 @@ fn format_clean_result_json_opts(r: &Value, all_symbols: bool, full_commands: bo
         let total = r["cases_total"].as_u64().unwrap_or(0) as usize;
         verdict_cli::details::add_cases(&mut out, rows, total, false);
     }
+    verdict_cli::details::add_cases_note(&mut out, r);
     verdict_cli::details::add_summary_and_totals(&mut out, r);
     verdict_cli::details::show_one_version(&mut out, r);
     verdict_cli::details::set_next_step(&mut out, r);
@@ -5317,12 +5330,12 @@ fn check_gate<'a>(
         return Ok(());
     }
     Err(format!(
-        "Performance regression detected, with 99% confidence: {}.",
+        "Performance regression detected: {}.",
         found.join(", ")
     ))
 }
 
-/// The weak-benchmark checks of a receipt. An empty list when the server found none.
+/// The benchmark checks of a receipt. An empty list when the server found none.
 fn bench_checks(r: &Value) -> Value {
     match r["checks"].as_array() {
         Some(list) => Value::Array(list.clone()),
@@ -5330,71 +5343,39 @@ fn bench_checks(r: &Value) -> Value {
     }
 }
 
-/// The warning lines for a receipt with benchmark checks. Empty when there are none.
-/// Problems come first. Advice does not make the timing wrong, so it is not part of that warning.
-fn weak_benchmark_lines(r: &Value) -> Vec<String> {
-    let checks = r["checks"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let text = |c: &Value, key: &str| c[key].as_str().unwrap_or_default().trim().to_string();
-    let (advice, problems): (Vec<&Value>, Vec<&Value>) = checks
-        .iter()
-        .filter(|c| !text(c, "title").is_empty())
-        .partition(|c| is_advice(c));
-    let (advice, notes): (Vec<&Value>, Vec<&Value>) =
-        advice.into_iter().partition(|c| is_about_benchmark(c));
-    let items = |list: &[&Value], action: &str| -> Vec<String> {
-        let mut lines = Vec::new();
-        for c in list {
-            let detail = text(c, "detail");
-            lines.push(
-                format!("  • {} {detail}", text(c, "title"))
-                    .trim_end()
-                    .to_string(),
-            );
-            let fix = text(c, "fix");
-            if !fix.is_empty() {
-                lines.push(format!("    {action}: {fix}"));
-            }
-        }
-        lines
+/// The total time has cases that only one version ran. The summary says it next to the total.
+fn one_side(r: &Value) -> Option<&str> {
+    let mut checks = r["checks"].as_array()?.iter();
+    checks.find(|c| c["id"] == "cases_one_side")?["title"].as_str()
+}
+
+/// The advice for a receipt, below its result: one line for each check. Empty when there is none.
+/// Advice never changes the result.
+fn advice_lines(r: &Value) -> Vec<String> {
+    let checks = r["checks"].as_array().into_iter().flatten();
+    let line = |c: &Value| {
+        let parts: Vec<&str> = ["title", "detail", "fix"]
+            .iter()
+            .filter(|key| **key != "title" || c["id"] != "cases_one_side")
+            .filter_map(|key| Some(c[*key].as_str()?.trim()))
+            .filter(|text| !text.is_empty())
+            .collect();
+        (!parts.is_empty()).then(|| format!("  • {}", parts.join(" ")))
     };
-    let mut lines = Vec::new();
-    if !problems.is_empty() {
-        let count = if problems.len() == 1 {
-            "1 problem".to_string()
-        } else {
-            format!("{} problems", problems.len())
-        };
-        let title = if problems.len() == 1 {
-            "issue"
-        } else {
-            "issues"
-        };
-        lines.push(format!("⚠ Benchmark {title} detected"));
-        lines.push(if problems.iter().all(|c| c["id"] == "cases_one_side") {
-            "  The total is not a fair comparison. Use the result of each case.".to_string()
-        } else {
-            format!("  {count} can make this result wrong.")
-        });
-        lines.extend(items(&problems, "How to fix"));
-    }
-    if !advice.is_empty() {
-        lines.push("Benchmark advice. These points do not change the measured times.".to_string());
-        lines.extend(items(&advice, "How to fix"));
-    }
+    let mut lines: Vec<String> = checks.filter_map(line).collect();
     if !lines.is_empty() {
-        lines.push(
-            "  To fix this with your coding agent, copy the agent prompt from the report. About each issue: https://verdict.build/docs/checks"
-                .to_string(),
-        );
-    }
-    if !notes.is_empty() {
-        lines.push("Notes about this result.".to_string());
-        lines.extend(items(&notes, "What to do"));
+        lines.insert(0, "Advice (https://verdict.build/docs/checks)".into());
     }
     lines
+}
+
+fn print_advice(lines: &[String]) {
+    if !lines.is_empty() {
+        outln!();
+    }
+    for line in lines {
+        outln!("{line}");
+    }
 }
 
 fn fmt_cores(n: u32) -> String {
@@ -5480,63 +5461,72 @@ fn run_result(job: &Value) -> String {
     let Some(delta) = r["delta_pct"].as_f64() else {
         return job["status"].as_str().unwrap_or("-").to_string();
     };
-    // The question mark says that the benchmark has a problem, so the change can be wrong.
-    let doubt = if r["problems"].as_u64().unwrap_or(0) > 0 {
-        " ?"
-    } else {
-        ""
+    let than = verdict_cli::winner::than(verdict_cli::winner::names(r).as_ref());
+    // Only a clear change has a number.
+    let total = match r["verdict_label"].as_str() {
+        Some("Faster" | "Slower") => format!("{}{than}", fmt_delta_word(delta)),
+        Some("No difference") => "no difference".into(),
+        _ => "no clear difference".into(),
     };
     let counts = &r["case_counts"];
-    if verdict_cli::suite::is_mixed(counts) {
-        return format!(
-            "{} faster, {} slower{doubt}",
+    match verdict_cli::suite::is_mixed(counts) {
+        true => format!(
+            "{total} (cases: {} faster, {} slower)",
             counts["faster"], counts["slower"]
-        );
+        ),
+        false => total,
     }
-    let names = verdict_cli::winner::names(r);
-    // Only a clear change has a number.
-    let short = r["completed_rounds"].as_u64().is_some_and(|n| n < 8);
-    if short || !matches!(r["verdict_label"].as_str(), Some("Faster" | "Slower")) {
-        return "no clear difference".into();
-    }
-    let than = verdict_cli::winner::than(names.as_ref());
-    format!("{}{than}{doubt}", fmt_delta_word(delta))
 }
 
-/// `than` is the end of "12.0% faster", see `verdict_cli::winner`.
+/// The result in words. `range` is the JSON of `verdict_cli::details::range_json`. `than` is the end of
+/// "12.0% faster", see `verdict_cli::winner`.
 fn fmt_result_summary(
     label: &str,
     ratio: f64,
     delta_pct: f64,
-    ci_lo: f64,
-    ci_hi: f64,
-    completed_rounds: u64,
+    range: &Value,
     than: &str,
 ) -> String {
-    if completed_rounds < 8 {
-        return "No clear difference".into();
-    }
-    let ci_lo = ci_lo.max(-99.99);
-    let ci_hi = ci_hi.max(-99.99);
-    match label {
-        "Faster" => format!(
-            "{:.1}% faster{than} ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% faster)",
-            -delta_pct, -ci_hi, -ci_lo
+    let end = |key: &str| range[key].as_f64().unwrap_or(0.0);
+    let (low, high) = (end("low_pct"), end("high_pct"));
+    let sure = range["confidence_pct"]
+        .as_f64()
+        .map(|pct| format!("{pct}% confidence: "));
+    let with = |ends: String| sure.as_ref().map(|sure| format!("{sure}{ends}"));
+    let (text, notes) = match label {
+        "Faster" => (
+            format!("{:.1}% faster{than}", -delta_pct),
+            [
+                Some(format!("{ratio:.2}x")),
+                with(format!("{:.1}% to {:.1}% faster", -high, -low)),
+            ],
         ),
-        "Slower" => format!(
-            "{:.1}% slower{than} ({ratio:.2}x · 99% confidence: {:.1}% to {:.1}% slower)",
-            delta_pct, ci_lo, ci_hi
+        "Slower" => (
+            format!("{delta_pct:.1}% slower{than}"),
+            [
+                Some(format!("{ratio:.2}x")),
+                with(format!("{low:.1}% to {high:.1}% slower")),
+            ],
         ),
-        _ if verdict_cli::verdict_word(label, ci_lo, ci_hi) == "No difference" => format!(
-            "No difference (99% confidence: {} to {})",
-            fmt_delta_word(ci_lo),
-            fmt_delta_word(ci_hi)
+        _ => (
+            match label {
+                "No difference" => label.into(),
+                _ => "No clear difference".to_string(),
+            },
+            [
+                None,
+                with(format!(
+                    "{} to {}",
+                    fmt_delta_word(low),
+                    fmt_delta_word(high)
+                )),
+            ],
         ),
-        _ => format!(
-            "No clear difference (99% confidence: {} to {})",
-            fmt_delta_word(ci_lo),
-            fmt_delta_word(ci_hi)
-        ),
+    };
+    let notes: Vec<String> = notes.into_iter().flatten().collect();
+    match notes.is_empty() {
+        true => text,
+        false => format!("{text} ({})", notes.join(" · ")),
     }
 }
 
@@ -5654,22 +5644,14 @@ fn detect_bench_command_tip(bench_cmd: &str) -> Option<&'static str> {
     None
 }
 
-fn confidence_tip(label: &str, ci_lo: f64, ci_hi: f64, completed_rounds: u64) -> Option<String> {
-    if label != "Faster" && label != "Slower" {
-        if completed_rounds < 8 {
-            return Some(
-                "More rounds can show a smaller change. Run again with `--rounds 10`.".into(),
-            );
-        }
-        let width = (ci_hi - ci_lo).abs();
-        if width > 2.0 {
-            let suggested = (completed_rounds.saturating_mul(2)).min(50);
-            return Some(format!(
-                "The 99% interval is wide. Run again with `--rounds {suggested}`."
-            ));
-        }
-    }
-    None
+/// A small tip for a wide range without a direction. `range`: see `fmt_result_summary`.
+fn confidence_tip(label: &str, range: &Value, completed_rounds: u64) -> Option<String> {
+    let width = range["high_pct"].as_f64()? - range["low_pct"].as_f64()?;
+    let unclear = !matches!(label, "Faster" | "Slower") && width > 2.0;
+    let suggested = completed_rounds.saturating_mul(2).min(50);
+    (unclear && suggested > completed_rounds).then(|| {
+        format!("More rounds make the range smaller. Run again with `--rounds {suggested}`.")
+    })
 }
 
 /// Safe-Rust RAII cbreak terminal guard for single-keypress interactive controls (e.g. `f` to
@@ -6199,7 +6181,10 @@ fn one_version_summary(verdict: &Value) -> String {
     let ms = |key: &str| verdict[key].as_f64().map(fmt_duration_ms);
     let median = ms("base_median_ms").unwrap_or_default();
     match (ms("median_ci99_low_ms"), ms("median_ci99_high_ms")) {
-        (Some(low), Some(high)) => format!("{median} (99% confidence: {low} to {high})"),
+        (Some(low), Some(high)) => match verdict_cli::confidence_pct(verdict) {
+            Some(pct) => format!("{median} ({pct}% confidence: {low} to {high})"),
+            None => median,
+        },
         _ => median,
     }
 }
@@ -6255,20 +6240,13 @@ fn print_human_run_summary(
         .max(11)
         + 3;
     let mut footnote: Option<String> = None;
+    let advice = receipt.map(advice_lines).unwrap_or_default();
     if let Some(r) = receipt {
-        let weak = weak_benchmark_lines(r);
-        for line in &weak {
-            outln!("{}", line);
-        }
-        if !weak.is_empty() {
-            outln!();
-        }
         let v = &r["verdict"];
         let label = v["verdict_label"].as_str().unwrap_or("Done");
         let ratio = v["speedup_ratio"].as_f64().unwrap_or(1.0);
         let delta = v["delta_pct"].as_f64().unwrap_or(0.0);
-        let ci_lo = v["ci99_low_pct"].as_f64().unwrap_or(0.0).max(-99.99);
-        let ci_hi = v["ci99_high_pct"].as_f64().unwrap_or(0.0).max(-99.99);
+        let range = verdict_cli::details::range_json(v);
         let base_ms = v["base_median_ms"].as_f64().unwrap_or(0.0);
         let head_ms = v["head_median_ms"].as_f64().unwrap_or(0.0);
         let completed_r = v["completed_rounds"].as_u64().unwrap_or(0);
@@ -6283,11 +6261,9 @@ fn print_human_run_summary(
                     .into(),
             ),
             Some("user_cancelled" | "cancelled") => None,
-            // More rounds do not fix a weak benchmark: the warning above says what does.
-            _ if !weak.is_empty() => None,
-            _ if one && completed_r >= 8 => None,
-            _ if one => Some("Run again with `--rounds 10` to get the 99% range.".into()),
-            _ => confidence_tip(label, ci_lo, ci_hi, completed_r),
+            // The advice below the result can already ask for more rounds.
+            _ if one || !advice.is_empty() => None,
+            _ => confidence_tip(label, &range, completed_r),
         };
         let mark = if footnote.is_some() { "*" } else { "" };
         outln!(
@@ -6300,17 +6276,17 @@ fn print_human_run_summary(
                 let names = winner::names(r);
                 let than = winner::than(names.as_ref());
                 let subject = winner::subject(names.as_ref());
-                let total =
-                    fmt_result_summary(label, ratio, delta, ci_lo, ci_hi, completed_r, &than);
-                let clear = matches!(label, "Faster" | "Slower") && completed_r >= 8;
-                let mixed = verdict_cli::suite::is_mixed(&r["case_counts"]);
-                let total = match clear && !mixed {
+                let total = fmt_result_summary(label, ratio, delta, &range, &than);
+                let total = match matches!(label, "Faster" | "Slower") {
                     true => format!("{subject}{total}"),
                     false => total,
                 };
                 verdict_cli::suite::result_text(&r["case_counts"], &total, names.as_ref(), &subject)
             }
         );
+        if let Some(text) = one_side(r) {
+            outln!("{:<col_w$}{text}", "");
+        }
         if !verdict_cli::suite::is_mixed(&r["case_counts"])
             && let Some(cases) = verdict_cli::suite::counts_text(
                 &r["case_counts"],
@@ -6450,6 +6426,7 @@ fn print_human_run_summary(
             outln!("{:<col_w$}run `verdict logs {run_id}`", "Logs");
         }
     }
+    print_advice(&advice);
     if let Some(tip) = footnote {
         outln!("\n* {tip}");
     }
@@ -6479,16 +6456,10 @@ fn total_lines(total: &Value, than: &str) -> Vec<String> {
 /// The change of a case or of a total in words.
 fn row_change(row: &Value, than: &str) -> String {
     fmt_result_summary(
-        // Cases carry the customer verdict: map it back to the label of the summary.
-        match row["verdict"].as_str() {
-            Some(v @ ("Faster" | "Slower")) => v,
-            _ => "Inconclusive",
-        },
+        row["verdict"].as_str().unwrap_or_default(),
         row["speedup_ratio"].as_f64().unwrap_or(1.0),
         row["delta_pct"].as_f64().unwrap_or(0.0),
-        row["confidence_99"]["low_pct"].as_f64().unwrap_or(0.0),
-        row["confidence_99"]["high_pct"].as_f64().unwrap_or(0.0),
-        row["rounds"].as_u64().unwrap_or(0),
+        &row["range"],
         than,
     )
 }
@@ -6639,30 +6610,63 @@ fn new_failures(job: &Value, seen: &mut Vec<usize>) -> Vec<String> {
     lines
 }
 
+/// A command without `--fail-on-regression` and `--fail-on-metric`.
+const NO_GATE: Option<fn() -> Result<(), String>> = None;
+
 /// The error of a command that shows the result of a run. `verdict bench`, `verdict results` and
 /// `verdict wait` give the same exit code for the same run. The gate of `verdict bench` is
 /// `gate`: a regression is more important than a failed candidate.
+///
+/// A run that stopped at a limit and has a report gives its answer, as each other run.
 fn run_outcome(
     job: &Value,
     results: &[RunResult],
-    gate: impl FnOnce() -> Result<(), String>,
+    gate: Option<impl FnOnce() -> Result<(), String>>,
 ) -> Result<(), String> {
     // With several candidates, a run succeeds when one of them has a result.
     let run = match results {
         [(view, _)] => view,
         _ => job,
     };
-    if run["status"] != "succeeded" {
+    if results.iter().all(|(_, receipt)| receipt.is_none()) && run["status"] != "succeeded" {
         return Err(run_failure(run));
     }
-    gate()?;
-    if results
-        .iter()
-        .any(|(view, _)| view["status"] != "succeeded")
-    {
-        return Err("One or more candidates failed.".into());
+    let has_gate = gate.is_some();
+    if let Some(gate) = gate {
+        gate()?;
     }
-    Ok(())
+    let ended_early: Vec<&RunResult> = results
+        .iter()
+        .filter(|(view, _)| view["status"] != "succeeded")
+        .collect();
+    let no_result: Vec<String> = ended_early
+        .iter()
+        .filter(|(_, receipt)| receipt.is_none())
+        .map(|(view, _)| {
+            let reason = friendly_stop_reason(view["status_reason"].as_str().unwrap_or("failed"));
+            format!("`{}` ({reason})", verdict_cli::candidate_name(view))
+        })
+        .collect();
+    if has_gate && !no_result.is_empty() {
+        return Err(format!("{NOT_ALL_CHECKED} {}.", no_result.join(", ")));
+    }
+    let code_failed = |(view, _): &&&RunResult| !is_stop(view["status_reason"].as_str());
+    match (results, ended_early.iter().find(code_failed)) {
+        ([_], Some(_)) => Err(run_failure(run)),
+        (_, Some(_)) => Err("One or more candidates failed.".into()),
+        (_, None) if !no_result.is_empty() => Err(format!(
+            "Run stopped early: these candidates have no result: {}.",
+            no_result.join(", ")
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// True if a limit, a person or an infrastructure issue ended the run, and not a command that
+/// failed.
+fn is_stop(reason: Option<&str>) -> bool {
+    let reason = reason.unwrap_or_default();
+    is_early_stop(reason) || is_infra(reason) || reason.starts_with("Timed out after")
 }
 
 /// The results that `id` names, with their reports.
@@ -6708,6 +6712,7 @@ fn run_json(
                 .max(receipt["cases_total"].as_u64().unwrap_or(0) as usize);
             out["cases"] = json!([]);
             verdict_cli::details::add_cases(&mut out, rows, total, true);
+            verdict_cli::details::add_cases_note(&mut out, receipt);
         }
         out
     };
@@ -6798,26 +6803,18 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
         return;
     }
     let run_id = job["id"].as_str();
-    // Each problem of the benchmark once, although each candidate has its own list.
+    // Each check once, although each candidate has its own list.
     let mut checks: Vec<Value> = Vec::new();
     for check in results
         .iter()
         .filter_map(|(_, receipt)| receipt.as_ref()?["checks"].as_array())
         .flatten()
     {
-        match checks.iter_mut().find(|c| c["id"] == check["id"]) {
-            Some(seen) if is_advice(seen) && !is_advice(check) => *seen = check.clone(),
-            Some(_) => {}
-            None => checks.push(check.clone()),
+        if !checks.iter().any(|c| c["id"] == check["id"]) {
+            checks.push(check.clone());
         }
     }
-    let weak = weak_benchmark_lines(&json!({"checks": checks}));
-    for line in &weak {
-        outln!("{}", line);
-    }
-    if !weak.is_empty() {
-        outln!();
-    }
+    let advice = advice_lines(&json!({"checks": checks}));
 
     let mut sorted: Vec<&RunResult> = results.iter().collect();
     let delta = |(_, receipt): &RunResult| {
@@ -6843,9 +6840,9 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             let num = |key: &str| v[key].as_f64().unwrap_or(0.0);
             let label = v["verdict_label"].as_str().unwrap_or("Done");
             let rounds = v["completed_rounds"].as_u64().unwrap_or(0);
-            let (low, high) = (num("ci99_low_pct"), num("ci99_high_pct"));
-            if weak.is_empty() {
-                tip = tip.or_else(|| confidence_tip(label, low, high, rounds));
+            let range = verdict_cli::details::range_json(v);
+            if advice.is_empty() {
+                tip = tip.or_else(|| confidence_tip(label, &range, rounds));
             }
             if let Some(reason) = v["partial_reason"].as_str() {
                 partial = Some((rounds, v["total_rounds"].as_u64().unwrap_or(0), reason));
@@ -6855,13 +6852,12 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
                 label,
                 num("speedup_ratio"),
                 num("delta_pct"),
-                low,
-                high,
-                rounds,
+                &range,
                 &verdict_cli::winner::than(names.as_ref()),
             );
             let summary =
                 verdict_cli::suite::result_text(&r["case_counts"], &summary, names.as_ref(), "");
+            let summary = one_side(r).map_or(summary.clone(), |text| format!("{summary} · {text}"));
             let times = format!(
                 "{} → {}",
                 fmt_duration_ms(num("base_median_ms")),
@@ -6909,33 +6905,41 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
             outln!("{:<col_w$}run `verdict logs {id}`", "Logs");
         }
     }
+    print_advice(&advice);
     if let Some(tip) = tip {
         outln!("\n* {tip}");
     }
 }
 
-/// The error of `verdict bench` for a run without a result.
-fn run_failure(run: &Value) -> String {
-    let raw_reason = run["status_reason"].as_str().unwrap_or("failed");
-    let run_id = run["id"].as_str().unwrap_or("");
-    let is_infra = raw_reason == "worker_lost"
-        || raw_reason.starts_with("create tmpfs workspace")
-        || raw_reason.starts_with("infra_error")
-        || (raw_reason.contains("git fetch") && raw_reason.contains("from bundle failed"));
-    if is_infra {
-        return "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
-            .into();
-    }
-    let friendly = friendly_stop_reason(raw_reason);
-    if matches!(
-        raw_reason,
+fn is_infra(reason: &str) -> bool {
+    reason == "worker_lost"
+        || reason.starts_with("create tmpfs workspace")
+        || reason.starts_with("infra_error")
+        || (reason.contains("git fetch") && reason.contains("from bundle failed"))
+}
+
+fn is_early_stop(reason: &str) -> bool {
+    matches!(
+        reason,
         "spend_cap_reached"
             | "out_of_credits"
             | "user_cancelled"
             | "cancelled"
             | "upload_failed"
             | "free_timeout"
-    ) {
+    )
+}
+
+/// The error of a run without a result, or of a run with a command that failed.
+fn run_failure(run: &Value) -> String {
+    let raw_reason = run["status_reason"].as_str().unwrap_or("failed");
+    let run_id = run["id"].as_str().unwrap_or("");
+    if is_infra(raw_reason) {
+        return "The run was interrupted by an infrastructure issue. You were not charged. Run it again."
+            .into();
+    }
+    let friendly = friendly_stop_reason(raw_reason);
+    if is_early_stop(raw_reason) {
         return format!("Run stopped early: {friendly}");
     }
     if !run_id.is_empty() && run["log_retention_sec"].as_i64() != Some(0) {
@@ -7023,12 +7027,8 @@ fn print_csv(results: &[RunResult]) -> Result<(), String> {
                 );
             }
         }
-        let total = r["cases_total"].as_u64().unwrap_or(0);
-        if total > rows(r) {
-            errln!(
-                "The table has {} of the {total} cases of `{name}`: the report does not keep more. The log has all of them.",
-                rows(r)
-            );
+        if let Some(note) = cases_note(r) {
+            errln!("Cases of `{name}`: {note}");
         }
     }
     Ok(())
@@ -7056,10 +7056,12 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 
 /// Classify CLI errors into distinct exit codes and machine-readable JSON `error_code` values:
 /// - `2` (`usage`): a flag has a value that is not valid
-/// - `3` (`regression`): `--fail-on-regression` detected a 99%-confidence slowdown
+/// - `3` (`regression`): `--fail-on-regression` detected a slowdown
 /// - `4` (`stopped_early` / `infra_error` / `connection_lost` / `network`): the code of the customer
 ///   did not fail, but there is no result: the run stopped early, or Verdict could not be reached.
 ///   `connection_lost` means that a run is active and continues
+/// - `4` (`not_checked`): `--fail-on-regression` or `--fail-on-metric` found no regression, but a
+///   candidate has no result
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
 /// - `1` (`run_failed` / `auth_error` / `error`): build/bench failure, auth, or config error
 /// - `1` (`waitlisted`): the sign-in ended on the waitlist
@@ -7078,6 +7080,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (4, "connection_lost")
     } else if e.starts_with("Run stopped early:") {
         (4, "stopped_early")
+    } else if e.starts_with(NOT_ALL_CHECKED) {
+        (4, "not_checked")
     } else if e.starts_with(WAIT_IS_OVER) {
         (5, "wait_timeout")
     } else if e.starts_with("Not signed in") || e.starts_with("Invalid API token") {
@@ -7090,6 +7094,67 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "error")
     }
 }
+
+/// What the run gets for files of Git LFS, and how to give it the real files.
+fn lfs_note(pointers: &[String]) -> Option<String> {
+    let first = pointers.first()?;
+    let mut names = pointers
+        .iter()
+        .take(3)
+        .map(|name| strip_terminal_escapes(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if pointers.len() > 3 {
+        names.push_str(&format!(" and {} more", pointers.len() - 3));
+    }
+    // A file in the root has no folder, so the mount names the file.
+    let place = first
+        .rsplit_once('/')
+        .map_or(first.as_str(), |(dir, _)| dir);
+    let place = strip_terminal_escapes(place);
+    Some(format!(
+        "The run gets the Git LFS pointer of these files, without their content: {names}. To give it the content, run `git lfs pull` and add a mount, for example `--mount {place}:{place}` in the root of the repository."
+    ))
+}
+
+/// The sentence of the report about the cases, metrics and lines that it does not keep.
+fn cases_note(receipt: &Value) -> Option<String> {
+    receipt["cases_note"].as_str().map(strip_terminal_escapes)
+}
+
+/// The notes about the cases. Candidates with the same note have one line.
+fn print_cases_notes(results: &[RunResult]) {
+    let mut found: Vec<(String, Vec<String>)> = Vec::new();
+    for (view, receipt) in results {
+        let Some(note) = receipt.as_ref().and_then(cases_note) else {
+            continue;
+        };
+        let name = format!("`{}`", verdict_cli::candidate_name(view));
+        match found.iter_mut().find(|(seen, _)| *seen == note) {
+            Some((_, names)) => names.push(name),
+            None => found.push((note, vec![name])),
+        }
+    }
+    for (note, names) in found {
+        match results.len() {
+            1 => outln!("\nCases: {note}"),
+            _ => outln!("\nCases of {}: {note}", names.join(", ")),
+        }
+    }
+}
+
+/// The spending limit of the token, when it applies to the run: the customer asked for a higher
+/// limit, or for none.
+fn lower_cap(asked: Option<u64>, accepted: &Value) -> Option<i64> {
+    let accepted = accepted.as_i64()?;
+    asked
+        .is_none_or(|asked| accepted < asked as i64)
+        .then_some(accepted)
+}
+
+/// The start of the error of a gate that found no regression, but did not see each candidate.
+const NOT_ALL_CHECKED: &str =
+    "No regression found, but the check is not complete. These candidates have no result:";
 
 /// The start of the error of `verdict wait --timeout`. Nothing failed, so it has its own exit code.
 const WAIT_IS_OVER: &str = "The time to wait is over.";
@@ -7157,12 +7222,115 @@ fn main() -> ExitCode {
 }
 
 #[cfg(test)]
-mod weak_benchmark_tests {
+mod result_tests {
     use super::{
-        bench_checks, build_enriched_result_json, classify_cli_error, format_clean_result_json,
-        sanitize_run_json, weak_benchmark_lines,
+        advice_lines, bench_checks, build_enriched_result_json, classify_cli_error,
+        fmt_result_summary, format_clean_result_json, sanitize_run_json,
     };
     use serde_json::{Value, json};
+
+    fn row(name: &str, status: &str, reason: &str, verdict: Option<&str>) -> super::RunResult {
+        let view = json!({"id": "run_1", "status": status, "status_reason": reason,
+            "candidate": {"id": name, "ref": name, "label": name}});
+        let receipt = verdict.map(|label| {
+            json!({"run_id": name, "base_ref": "main", "head_ref": name, "cases": [],
+                "verdict": {"verdict_label": label, "completed_rounds": 9, "total_rounds": 10, "delta_pct": 12.0}})
+        });
+        (view, receipt)
+    }
+
+    /// The exit code of a run with these candidates, with and without `--fail-on-regression`.
+    fn codes(results: &[super::RunResult]) -> (u8, u8) {
+        let any = results.iter().any(|(_, r)| r.is_some());
+        let job = json!({"id": "run_1", "status": if any { "succeeded" } else { "failed" },
+            "status_reason": results[0].0["status_reason"]});
+        let gate = || {
+            let versions = results
+                .iter()
+                .map(|(view, receipt)| (receipt.as_ref(), verdict_cli::candidate_name(view)));
+            super::check_gate(versions, true, &[])
+        };
+        let code = |r: Result<(), String>| r.err().map_or(0, |e| super::classify_cli_error(&e).0);
+        (
+            code(super::run_outcome(&job, results, super::NO_GATE)),
+            code(super::run_outcome(&job, results, Some(gate))),
+        )
+    }
+
+    #[test]
+    fn a_stopped_run_with_a_report_gives_the_answer_of_the_gate() {
+        for reason in [
+            "spend_cap_reached",
+            "out_of_credits",
+            "free_timeout",
+            "worker_lost",
+            "Timed out after 60 s",
+        ] {
+            let one = |verdict| [row("a", "failed", reason, verdict)];
+            assert_eq!(codes(&one(Some("Slower"))), (0, 3), "{reason}");
+            assert_eq!(codes(&one(Some("Faster"))), (0, 0), "{reason}");
+        }
+        assert_eq!(
+            codes(&[row("a", "failed", "spend_cap_reached", None)]),
+            (4, 4)
+        );
+        // The command of the customer failed: the regression comes first.
+        assert_eq!(
+            codes(&[row("a", "failed", "bench failed", Some("Slower"))]),
+            (1, 3)
+        );
+        assert_eq!(
+            codes(&[row("a", "failed", "bench failed", Some("Faster"))]),
+            (1, 1)
+        );
+        assert_eq!(codes(&[row("a", "failed", "bench failed", None)]), (1, 1));
+    }
+
+    #[test]
+    fn a_gate_says_which_candidates_it_did_not_check() {
+        let ok = |verdict| row("a", "succeeded", "", Some(verdict));
+        let broken = || row("b", "failed", "build failed", None);
+        let stopped = || row("b", "failed", "spend_cap_reached", None);
+        assert_eq!(codes(&[ok("Slower"), broken()]), (1, 3));
+        assert_eq!(codes(&[ok("Faster"), broken()]), (1, 4));
+        assert_eq!(codes(&[ok("Faster"), stopped()]), (4, 4));
+        assert_eq!(
+            codes(&[
+                ok("Faster"),
+                row("b", "failed", "out_of_credits", Some("Faster"))
+            ]),
+            (0, 0)
+        );
+        let results = [ok("Faster"), broken()];
+        let gate = Some(|| Ok(()));
+        let error =
+            super::run_outcome(&json!({"status": "succeeded"}), &results, gate).unwrap_err();
+        assert!(error.contains("`b` (build failed)"), "{error}");
+        assert_eq!(super::classify_cli_error(&error), (4, "not_checked"));
+    }
+
+    #[test]
+    fn the_limit_of_the_token_shows_when_it_applies() {
+        assert_eq!(
+            super::lower_cap(Some(5_000_000), &json!(1_000_000)),
+            Some(1_000_000)
+        );
+        assert_eq!(super::lower_cap(Some(1_000_000), &json!(1_000_000)), None);
+        assert_eq!(super::lower_cap(Some(1_000_000), &json!(null)), None);
+        assert_eq!(super::lower_cap(None, &json!(1_000_000)), Some(1_000_000));
+        assert_eq!(super::lower_cap(None, &json!(null)), None);
+    }
+
+    #[test]
+    fn a_note_says_what_the_run_gets_for_git_lfs_files() {
+        assert_eq!(super::lfs_note(&[]), None);
+        let names: Vec<String> = (0..5).map(|n| format!("test/data/{n}.bin")).collect();
+        let note = super::lfs_note(&names).unwrap();
+        assert!(note.contains("test/data/2.bin and 2 more."), "{note}");
+        assert!(note.contains("`--mount test/data:test/data`"), "{note}");
+        let note = super::lfs_note(&["model.bin".into()]).unwrap();
+        assert!(note.contains("`--mount model.bin:model.bin`"), "{note}");
+    }
 
     #[test]
     fn wrong_log_filters_are_usage_errors() {
@@ -7232,88 +7400,81 @@ mod weak_benchmark_tests {
     }
 
     #[test]
-    fn a_missing_profile_does_not_question_the_timing() {
-        let missing =
-            json!({"id": "profile_missing", "title": "No profile.", "detail": "D.", "fix": "F."});
+    fn each_check_is_one_line_of_advice() {
+        let receipt = json!({"verdict": {}, "hardware": {}, "checks": [
+            {"id": "cases_one_side", "title": "The total includes cases that only one version ran.", "detail": "Only a ran `x`.", "fix": "F."},
+            {"id": "cold_start", "title": "Round 1 took much longer.", "detail": "D.", "fix": "F."},
+            {"id": "future_check", "title": "Something new.", "detail": "", "fix": ""},
+            {"title": " "}
+        ]});
+        // The title of the first one is next to the total.
         assert_eq!(
-            weak_benchmark_lines(&json!({"checks": [missing]})),
+            advice_lines(&receipt),
             [
-                "Benchmark advice. These points do not change the measured times.",
-                "  • No profile. D.",
-                "    How to fix: F.",
-                "  To fix this with your coding agent, copy the agent prompt from the report. About each issue: https://verdict.build/docs/checks",
+                "Advice (https://verdict.build/docs/checks)",
+                "  • Only a ran `x`. F.",
+                "  • Round 1 took much longer. D. F.",
+                "  • Something new.",
             ]
         );
-        let lines = weak_benchmark_lines(
-            &json!({"checks": [missing, {"id": "cold_start", "title": "Cold."}]}),
+        assert_eq!(
+            super::one_side(&receipt),
+            Some("The total includes cases that only one version ran.")
         );
-        assert!(lines[1].contains("1 problem"));
-        assert_eq!(lines[lines.len() - 3], "  • No profile. D.");
+        let none = json!({"verdict": {}, "hardware": {}});
+        assert!(advice_lines(&none).is_empty());
+        assert_eq!(bench_checks(&none), json!([]));
+        assert!(advice_lines(&json!({"checks": []})).is_empty());
     }
 
     #[test]
-    fn the_level_decides_if_a_check_questions_the_result() {
-        let check = |level: Value| json!({"id": "work_varies", "level": level, "title": "T.", "detail": "D.", "fix": "F."});
-        let first = |checks: Value| weak_benchmark_lines(&json!({"checks": checks}))[0].clone();
-        assert!(first(json!([check(json!("advice"))])).starts_with("Benchmark advice"));
-        assert!(first(json!([check(json!("problem"))])).starts_with("⚠ Benchmark issue detected"));
-        // An API without levels, or with a level that this CLI does not know, gets the strong warning.
-        assert!(first(json!([check(Value::Null)])).starts_with("⚠ Benchmark issue detected"));
-        assert!(first(json!([check(json!("new"))])).starts_with("⚠ Benchmark issue detected"));
-        let both = weak_benchmark_lines(
-            &json!({"checks": [check(json!("advice")), check(json!("problem"))]}),
-        );
-        assert!(both[0].starts_with("⚠") && both[1].contains("1 problem"));
-        assert!(both.iter().any(|l| l.starts_with("Benchmark advice")));
-        assert_eq!(
-            both.iter()
-                .filter(|l| l.contains("copy the agent prompt"))
-                .count(),
-            1
-        );
+    fn no_check_changes_the_result() {
+        let result = |checks: Value| {
+            let verdict = json!({"completed_rounds": 6, "total_rounds": 6, "verdict_label": "Faster", "delta_pct": -4.4,
+                "ci99_low_pct": -4.9, "ci99_high_pct": -2.2, "confidence_pct": 96.9});
+            let receipt = json!({"verdict": verdict, "hardware": {}, "checks": checks});
+            let out = format_clean_result_json(&receipt);
+            (
+                out["comparison"].clone(),
+                out["next_step"]["action"].clone(),
+            )
+        };
+        let clean = result(json!([]));
+        assert_eq!(clean.0["verdict"], "Faster");
+        assert_eq!(clean.0["range"]["confidence_pct"], 96.9);
+        assert_eq!(clean.1, "report_result");
+        for id in [
+            "cases_one_side",
+            "cold_start",
+            "noisy_rounds",
+            "short_rounds",
+            "few_rounds",
+        ] {
+            assert_eq!(result(json!([{"id": id, "title": "T."}])), clean, "{id}");
+        }
     }
 
     #[test]
-    fn checks_become_a_warning_and_a_json_field() {
-        let receipt = json!({
-            "run_id": "run_0123456789",
-            "verdict": {"completed_rounds": 10, "total_rounds": 10},
-            "hardware": {},
-            "checks": [
-                {"id": "cold_start", "criterion": 4, "title": "Round 1 is a cold start.",
-                 "detail": "Round 1 of abc took 84.5 s.", "fix": "Move one-time work into the build command."},
-                {"id": "future_check", "title": "Something new.", "detail": "", "fix": ""}
-            ]
-        });
-        let lines = weak_benchmark_lines(&receipt);
-        assert_eq!(lines[0], "⚠ Benchmark issues detected");
-        assert_eq!(lines[1], "  2 problems can make this result wrong.");
+    fn a_result_has_its_real_confidence() {
+        let range = |low: f64, high: f64, pct: f64| json!({"low_pct": low, "high_pct": high, "confidence_pct": pct});
+        let text = |label: &str, delta: f64, range: Value| {
+            fmt_result_summary(label, 1.05, delta, &range, "")
+        };
         assert_eq!(
-            lines[2],
-            "  • Round 1 is a cold start. Round 1 of abc took 84.5 s."
+            text("Faster", -4.4, range(-4.9, -2.2, 96.9)),
+            "4.4% faster (1.05x · 96.9% confidence: 2.2% to 4.9% faster)"
         );
         assert_eq!(
-            lines[3],
-            "    How to fix: Move one-time work into the build command."
+            text("Slower", 4.4, range(2.2, 4.9, 99.0)),
+            "4.4% slower (1.05x · 99% confidence: 2.2% to 4.9% slower)"
         );
-        assert_eq!(lines[4], "  • Something new.");
-        assert!(lines[5].contains("copy the agent prompt"));
+        // One round has a change and no range.
+        assert_eq!(text("Faster", -4.4, Value::Null), "4.4% faster (1.05x)");
+        assert_eq!(text("No difference", 0.0, Value::Null), "No difference");
         assert_eq!(
-            format_clean_result_json(&receipt)["checks"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
+            text("Inconclusive", 0.4, range(-2.0, 3.0, 50.0)),
+            "No clear difference (50% confidence: 2.0% faster to 3.0% slower)"
         );
-    }
-
-    #[test]
-    fn no_checks_means_no_warning_and_an_empty_list() {
-        let old_server = json!({"verdict": {}, "hardware": {}});
-        assert!(weak_benchmark_lines(&old_server).is_empty());
-        assert_eq!(bench_checks(&old_server), json!([]));
-        assert!(weak_benchmark_lines(&json!({"checks": []})).is_empty());
-        assert!(weak_benchmark_lines(&json!({"checks": [{"title": " "}]})).is_empty());
     }
 }
 
@@ -7323,14 +7484,19 @@ mod inline_log_tests {
 
     #[test]
     fn the_run_list_shows_the_change_or_the_status() {
-        let job = |label: &str, delta: f64, problems: u64| {
+        let job = |label: &str, delta: f64, mixed: bool| {
             super::run_result(&serde_json::json!({"status": "succeeded", "result": {
-                "verdict_label": label, "delta_pct": delta, "problems": problems
+                "verdict_label": label, "delta_pct": delta, "completed_rounds": 1,
+                "case_counts": {"total": 9, "faster": 5, "slower": 2, "mixed": mixed}
             }}))
         };
-        assert_eq!(job("Faster", -45.12, 0), "45.1% faster");
-        assert_eq!(job("Faster", -45.12, 1), "45.1% faster ?");
-        assert_eq!(job("Inconclusive", 0.4, 0), "no clear difference");
+        assert_eq!(job("Faster", -45.12, false), "45.1% faster");
+        assert_eq!(
+            job("Faster", -45.12, true),
+            "45.1% faster (cases: 5 faster, 2 slower)"
+        );
+        assert_eq!(job("Inconclusive", 0.4, false), "no clear difference");
+        assert_eq!(job("No difference", 0.4, false), "no difference");
         assert_eq!(
             super::run_result(&serde_json::json!({"status": "failed", "result": null})),
             "failed"

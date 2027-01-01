@@ -58,6 +58,20 @@ pub fn receipt_totals(receipt: &Value) -> Vec<Value> {
     totals.map(row).collect()
 }
 
+/// The range of a change with its real confidence. `null` without a range, as with one round.
+pub fn range_json(v: &Value) -> Value {
+    if crate::confidence_pct(v).is_none() {
+        return Value::Null;
+    }
+    let end = |key: &str| v[key].as_f64().map(|x| x.max(-99.99));
+    json!({
+        "low_pct": end("ci99_low_pct"),
+        "high_pct": end("ci99_high_pct"),
+        "confidence_pct": v["confidence_pct"],
+        "p_value": v["p_value"],
+    })
+}
+
 fn is_clear(verdict: &Value) -> bool {
     verdict == "Faster" || verdict == "Slower"
 }
@@ -73,8 +87,9 @@ pub fn add_summary_and_totals(out: &mut Value, receipt: &Value) {
         let delta = out["comparison"]["delta_pct"].as_f64().unwrap_or(0.0);
         let clear = is_clear(&out["comparison"]["verdict"]);
         let total = clear.then(|| crate::winner::sentence(&names, delta));
-        if let Some(text) = mixed.or(total) {
-            out["comparison"]["summary"] = json!(text);
+        let text: Vec<String> = total.into_iter().chain(mixed).collect();
+        if !text.is_empty() {
+            out["comparison"]["summary"] = json!(text.join(" · "));
         }
     }
     let totals = receipt_totals(receipt);
@@ -100,7 +115,7 @@ fn one_version_case(case: &Value) -> Value {
     row
 }
 
-/// Changes a result with one version: it has no candidate and no comparison, and the 99% range of
+/// Changes a result with one version: it has no candidate and no comparison, and the range of
 /// its median.
 pub fn show_one_version(out: &mut Value, receipt: &Value) {
     if !crate::is_one_version(receipt) {
@@ -111,14 +126,9 @@ pub fn show_one_version(out: &mut Value, receipt: &Value) {
         out.remove("comparison");
     }
     let verdict = &receipt["verdict"];
-    let (low, high) = (
-        &verdict["median_ci99_low_ms"],
-        &verdict["median_ci99_high_ms"],
-    );
-    out["baseline"]["confidence_99"] = match low.is_number() {
-        true => json!({"low_ms": low, "high_ms": high}),
-        false => Value::Null,
-    };
+    out["baseline"]["range"] = crate::confidence_pct(verdict).map_or(Value::Null, |_| {
+        json!({"low_ms": verdict["median_ci99_low_ms"], "high_ms": verdict["median_ci99_high_ms"], "confidence_pct": verdict["confidence_pct"]})
+    });
     for origin in ["project", "library", "kernel", "unknown"] {
         let row = out.pointer_mut(&format!("/profiling/time_by_origin/{origin}"));
         if let Some(row) = row.and_then(Value::as_object_mut) {
@@ -153,23 +163,8 @@ fn case_row(case: &Value) -> Value {
     };
     row["speedup_ratio"] = json!(b / h);
     row["delta_pct"] = case["delta_pct"].clone();
-    let enough_rounds = case["rounds"].as_u64().unwrap_or(0) >= 8;
-    let (low, high) = (
-        case["ci99_low_pct"].as_f64(),
-        case["ci99_high_pct"].as_f64(),
-    );
-    row["confidence_99"] = match enough_rounds {
-        true => json!({"low_pct": low, "high_pct": high, "p_value": case["p_value"]}),
-        false => Value::Null,
-    };
-    row["verdict"] = match enough_rounds {
-        true => json!(crate::verdict_word(
-            case["verdict_label"].as_str().unwrap_or_default(),
-            low.unwrap_or(f64::MIN),
-            high.unwrap_or(f64::MAX),
-        )),
-        false => json!("Inconclusive"),
-    };
+    row["range"] = range_json(case);
+    row["verdict"] = case["verdict_label"].clone();
     row
 }
 
@@ -179,8 +174,6 @@ pub fn is_skipped(row: &Value) -> bool {
 }
 
 fn metric_row(metric: &Value) -> Value {
-    let enough_rounds = metric["rounds"].as_u64().unwrap_or(0) >= 8;
-    let (low, high) = (&metric["ci99_low_pct"], &metric["ci99_high_pct"]);
     json!({
         "name": metric["name"],
         "unit": metric["unit"],
@@ -189,15 +182,8 @@ fn metric_row(metric: &Value) -> Value {
         "candidate": metric["head"],
         "rounds": metric["rounds"],
         "delta_pct": metric["delta_pct"],
-        "confidence_99": match enough_rounds && low.is_number() {
-            true => json!({"low_pct": low, "high_pct": high, "p_value": metric["p_value"]}),
-            false => Value::Null,
-        },
-        "verdict": crate::verdict_word(
-            metric["verdict_label"].as_str().unwrap_or("Inconclusive"),
-            low.as_f64().unwrap_or(f64::MIN),
-            high.as_f64().unwrap_or(f64::MAX),
-        ),
+        "range": range_json(metric),
+        "verdict": metric["verdict_label"],
     })
 }
 
@@ -209,7 +195,10 @@ pub fn regressions(
     time: bool,
     metrics: &[String],
 ) -> Result<Vec<String>, String> {
-    let enough = |rounds: &Value| rounds.as_u64().unwrap_or(0) >= 8;
+    // The gate works with each number of rounds, and says how sure the answer is.
+    let sure = |v: &Value| {
+        crate::confidence_pct(v).map_or_else(String::new, |pct| format!(" ({pct}% confidence)"))
+    };
     let cases = receipt["cases"]
         .as_array()
         .map(Vec::as_slice)
@@ -225,16 +214,22 @@ pub fn regressions(
         .all(|c| skipped(c, "base_skipped") == skipped(c, "head_skipped"));
     let verdict = &receipt["verdict"];
     if time && same_work {
-        if enough(&verdict["completed_rounds"]) && verdict["verdict_label"] == "Slower" {
+        if verdict["verdict_label"] == "Slower" {
             let pct = verdict["delta_pct"].as_f64().unwrap_or(0.0);
-            found.push(format!("`{label}` is {pct:.1}% slower{than}"));
+            found.push(format!(
+                "`{label}` is {pct:.1}% slower{than}{}",
+                sure(verdict)
+            ));
         }
     } else if time {
         for case in cases {
-            if enough(&case["rounds"]) && case["verdict_label"] == "Slower" {
+            if case["verdict_label"] == "Slower" {
                 let name = case["name"].as_str().unwrap_or_default();
                 let pct = case["delta_pct"].as_f64().unwrap_or(0.0);
-                found.push(format!("`{label}` is {pct:.1}% slower{than} in `{name}`"));
+                found.push(format!(
+                    "`{label}` is {pct:.1}% slower{than} in `{name}`{}",
+                    sure(case)
+                ));
             }
         }
     }
@@ -244,21 +239,35 @@ pub fn regressions(
             let list = case["metrics"].as_array().into_iter().flatten();
             for metric in list.filter(|m| m["name"] == wanted.as_str()) {
                 known = true;
-                if enough(&metric["rounds"]) && metric["verdict_label"] == "Worse" {
+                if metric["verdict_label"] == "Worse" {
                     let name = case["name"].as_str().unwrap_or_default();
                     let change = metric["delta_pct"]
                         .as_f64()
                         .map(|pct| format!(" ({pct:+.1}%)"))
                         .unwrap_or_default();
                     found.push(format!(
-                        "`{wanted}` of `{label}` is worse in `{name}`{change}"
+                        "`{wanted}` of `{label}` is worse in `{name}`{change}{}",
+                        sure(metric)
                     ));
                 }
             }
         }
         if !known {
+            let names: std::collections::BTreeSet<&str> = cases
+                .iter()
+                .filter_map(|case| case["metrics"].as_array())
+                .flatten()
+                .filter_map(|metric| metric["name"].as_str())
+                .collect();
+            let exist = match names.is_empty() {
+                true => "The report has no metrics.".to_string(),
+                false => {
+                    let names: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+                    format!("The metrics of the report are: {}.", names.join(", "))
+                }
+            };
             return Err(format!(
-                "`--fail-on-metric {wanted}`: no case of `{label}` has this metric. Print it in the `metrics` of a `verdict_case` line."
+                "`--fail-on-metric {wanted}`: no case of `{label}` has this metric. {exist} Print it in the `metrics` of a `verdict_case` line."
             ));
         }
     }
@@ -304,7 +313,7 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
         let count = |word: &str| metrics.iter().filter(|m| m["verdict"] == word).count();
         summary["metrics"] = json!({"better": count("Better"), "worse": count("Worse")});
     }
-    if shown < total {
+    if shown < rows.len() {
         let order = match one_version {
             true => "",
             false => {
@@ -338,6 +347,16 @@ pub fn add_cases(out: &mut Value, rows: Vec<Value>, total: usize, all: bool) {
     }
     out["cases_summary"] = summary;
     out["cases"] = Value::Array(rows);
+}
+
+/// Adds the sentence about the cases, metrics and lines that the report does not keep.
+pub fn add_cases_note(out: &mut Value, receipt: &Value) {
+    if receipt["cases_note"].is_string() {
+        if !out["cases_summary"].is_object() {
+            out["cases_summary"] = json!({"total": 0, "shown": 0});
+        }
+        out["cases_summary"]["note"] = receipt["cases_note"].clone();
+    }
 }
 
 /// How many samples the profile of each version has. Empty when the server does not know it.
@@ -407,72 +426,43 @@ pub fn add_origins(profiling: &mut Value, receipt: &Value, all: bool) {
 /// one clear step more often than a list of findings. Call it when all checks are in `out`.
 pub fn set_next_step(out: &mut Value, receipt: &Value) {
     let checks = out["checks"].as_array().cloned().unwrap_or_default();
-    let titles = |advice: bool| -> Vec<String> {
-        let of_level = checks
-            .iter()
-            .filter(|c| crate::is_about_benchmark(c) && crate::is_advice(c) == advice);
-        of_level
-            .filter_map(|c| c["title"].as_str().map(str::to_string))
-            .collect()
+    // The action is always to report the result. Advice never changes it, so it comes after it.
+    let advice: Vec<&str> = checks
+        .iter()
+        .filter(|c| crate::is_about_benchmark(c))
+        .filter_map(|c| c["title"].as_str())
+        .collect();
+    let one = out.get("candidate").is_none();
+    let (subject, range) = match one {
+        true => ("the median time", &out["baseline"]["range"]),
+        false => ("the change", &out["comparison"]["range"]),
     };
-    let (problems, advice) = (titles(false), titles(true));
-    let notes = checks.iter().any(|c| !crate::is_about_benchmark(c));
-    let completed = out["rounds"]["completed"].as_u64().unwrap_or(0);
-    out["next_step"] = if !problems.is_empty() {
-        json!({
-            "action": "fix_benchmark",
-            "reason": "The result can be wrong. Do not report it as a fact.",
-            "ask_user": format!(
-                "The benchmark has a problem, so this result can be wrong. {} Do you want me to fix the benchmark and run it again?",
-                problems.join(" ")
-            ),
-        })
-    } else if completed < 8 {
-        json!({
-            "action": "run_more_rounds",
-            "reason": "This run has no 99% range, because it is short. More rounds can show a smaller change. Run the same command with `rounds` set to 10.",
-        })
-    } else if let Some(check) = checks.iter().find(|c| c["id"] == "more_rounds") {
-        // The check has the number of rounds for the noise of this run.
-        json!({
-            "action": "run_more_rounds",
-            "reason": format!("This result has no clear direction. {}", check["detail"].as_str().unwrap_or_default()),
-        })
-    } else if !advice.is_empty() {
-        json!({
-            "action": "report_result",
-            "reason": "The measured times are valid. Report them together with the advice in `checks`.",
-            "ask_user": format!(
-                "The measured times are valid, but the benchmark can tell more. {} Do you want me to improve it?",
-                advice.join(" ")
-            ),
-        })
-    } else if notes {
-        json!({
-            "action": "report_result",
-            "reason": "The measured times are valid. Report them together with the notes in `checks`. The benchmark needs no change.",
-        })
-    } else if out.get("candidate").is_none() {
-        json!({
-            "action": "report_result",
-            "reason": "Verdict found no problem in this run. Report the median time, its 99% range and the report link. To find out if a change is faster, run both versions in one command. Do not compare the times of two runs.",
-        })
-    } else {
-        json!({
-            "action": "report_result",
-            "reason": "Verdict found no problem in this run. Report the change, the 99% range and the report link.",
-        })
-    };
-    // A suite whose total time hides its cases: the counts are the result.
+    let range = if range.is_null() { "" } else { ", its range" };
+    let mut reason = format!("Report {subject}{range} and the report link.");
+    if one {
+        reason.push_str(" To find out if a change is faster, run both versions in one command. Do not compare the times of two runs.");
+    }
+    if !checks.is_empty() {
+        reason.push_str(
+            " Then tell your user about the points in `checks`. They do not change the result.",
+        );
+    }
+    out["next_step"] = json!({"action": "report_result", "reason": reason});
+    if !advice.is_empty() {
+        out["next_step"]["ask_user"] = json!(format!(
+            "The benchmark can be better. {} Do you want me to improve it?",
+            advice.join(" ")
+        ));
+    }
+    // The cases of this suite do not agree with its total time, so the counts go with it.
     let counts = &receipt["case_counts"];
     let names = crate::winner::names(receipt);
     if let Some(text) =
         crate::suite::counts_text(counts, names.as_ref()).filter(|_| crate::suite::is_mixed(counts))
-        && out["next_step"]["action"] == "report_result"
     {
         let reason = out["next_step"]["reason"].as_str().unwrap_or_default();
         out["next_step"]["reason"] = json!(format!(
-            "{} is {text}. Report these numbers first, because the total time hides them. {reason}",
+            "{} is {text}. Report these numbers next to the total time. {reason}",
             names.map_or("The candidate".into(), |n| n.candidate)
         ));
     }
@@ -484,7 +474,7 @@ mod tests {
 
     fn case(name: &str, label: &str, delta: f64) -> Value {
         json!({"name": name, "base_ns": 200.0, "head_ns": 100.0, "rounds": 10, "delta_pct": delta,
-            "ci99_low_pct": delta - 5.0, "ci99_high_pct": delta + 5.0, "p_value": 0.002, "verdict_label": label})
+            "ci99_low_pct": delta - 5.0, "ci99_high_pct": delta + 5.0, "confidence_pct": 99, "p_value": 0.002, "verdict_label": label})
     }
 
     #[test]
@@ -526,13 +516,13 @@ mod tests {
         let receipt = json!({"cases": [
             {"name": "stream", "head_ns": 7.0, "rounds": 0, "base_skipped": "no streaming API"},
             {"name": "parse", "base_ns": 5.0, "head_ns": 5.0, "rounds": 10, "delta_pct": 0.0,
-             "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "p_value": 1.0, "verdict_label": "Inconclusive",
+             "ci99_low_pct": -0.1, "ci99_high_pct": 0.1, "confidence_pct": 99, "p_value": 1.0, "verdict_label": "No difference",
              "metrics": [
                 {"name": "allocs", "unit": "", "better": "lower", "base": 0.0, "head": 3.0,
                  "rounds": 10, "p_value": 0.002, "verdict_label": "Worse"},
                 {"name": "size", "unit": "B", "better": "lower", "base": 9.0, "head": 9.0, "rounds": 10,
-                 "delta_pct": 0.0, "ci99_low_pct": 0.0, "ci99_high_pct": 0.0, "p_value": 1.0,
-                 "verdict_label": "Inconclusive"}]},
+                 "delta_pct": 0.0, "ci99_low_pct": 0.0, "ci99_high_pct": 0.0, "confidence_pct": 99, "p_value": 1.0,
+                 "verdict_label": "No difference"}]},
         ]});
         let mut out = json!({});
         add_cases(&mut out, receipt_cases(&receipt).unwrap(), 2, false);
@@ -540,7 +530,7 @@ mod tests {
         assert_eq!(stream["baseline_skipped"], "no streaming API");
         assert!(stream.get("only_in").is_none());
         assert_eq!(parse["metrics"][0]["verdict"], "Worse");
-        assert!(parse["metrics"][0]["confidence_99"].is_null());
+        assert!(parse["metrics"][0]["range"].is_null());
         assert_eq!(parse["metrics"][1]["verdict"], "No difference");
         let summary = &out["cases_summary"];
         assert_eq!(
@@ -558,14 +548,14 @@ mod tests {
         };
         let receipt = |cases: Value| {
             json!({"cases": cases,
-            "verdict": {"completed_rounds": 10, "delta_pct": 80.0, "verdict_label": "Slower"}})
+            "verdict": {"completed_rounds": 6, "confidence_pct": 96.9, "delta_pct": 80.0, "verdict_label": "Slower"}})
         };
         let skip = json!({"name": "stream", "head_ns": 7.0, "rounds": 0, "base_skipped": "no API"});
         let time = |r: &Value| regressions(r, "new", true, &[]).unwrap();
 
         assert_eq!(
             time(&receipt(json!([case("Faster")]))),
-            ["`new` is 80.0% slower"]
+            ["`new` is 80.0% slower (96.9% confidence)"]
         );
         assert!(time(&receipt(json!([case("Faster"), skip]))).is_empty());
         assert_eq!(
@@ -575,7 +565,7 @@ mod tests {
         let both = receipt(
             json!([case("Faster"), {"name": "x", "base_skipped": "a", "head_skipped": "a"}]),
         );
-        assert_eq!(time(&both), ["`new` is 80.0% slower"]);
+        assert_eq!(time(&both), ["`new` is 80.0% slower (96.9% confidence)"]);
 
         let metric = |name: &str| {
             regressions(
@@ -601,75 +591,63 @@ mod tests {
     }
 
     #[test]
-    fn a_short_run_has_no_clear_change_and_no_range() {
-        let mut short = case("parse", "Inconclusive", 27.0);
+    fn one_round_has_an_answer_and_no_range() {
+        let mut short = case("parse", "Slower", 27.0);
         short["rounds"] = json!(1);
+        short["confidence_pct"] = json!(0);
         let rows = receipt_cases(&json!({"cases": [short]})).unwrap();
         let mut out = json!({});
         add_cases(&mut out, rows, 1, false);
-        assert_eq!(out["cases_summary"]["no_clear_change"], 1);
-        assert_eq!(out["cases"][0]["verdict"], "Inconclusive");
-        assert!(out["cases"][0]["confidence_99"].is_null());
+        assert_eq!(out["cases_summary"]["slower"], 1);
+        assert_eq!(out["cases"][0]["verdict"], "Slower");
+        assert!(out["cases"][0]["range"].is_null());
+        assert_eq!(
+            range_json(
+                &json!({"ci99_low_pct": -4.0, "ci99_high_pct": -2.0, "confidence_pct": 96.9})
+            )["confidence_pct"],
+            96.9
+        );
     }
 
     #[test]
-    fn the_next_step_depends_on_the_worst_check() {
-        let step = |checks: Value, completed: u64| {
-            let mut out = json!({"checks": checks, "rounds": {"completed": completed}});
+    fn no_check_changes_the_next_step() {
+        let step = |checks: Value| {
+            let mut out =
+                json!({"checks": checks, "candidate": {}, "comparison": {"range": {"low_pct": 1}}});
             set_next_step(&mut out, &Value::Null);
             out["next_step"].clone()
         };
-        let problem =
-            json!({"id": "cold_start", "level": "problem", "title": "Round 1 is a cold start."});
-        let advice = json!({"id": "work_varies", "level": "advice", "title": "The work varies."});
-        let fix = step(json!([problem, advice]), 10);
-        assert_eq!(fix["action"], "fix_benchmark");
-        assert!(
-            fix["ask_user"]
-                .as_str()
-                .unwrap()
-                .contains("Round 1 is a cold start. Do you want")
+        let clean = step(json!([]));
+        assert_eq!(
+            clean,
+            json!({"action": "report_result", "reason": "Report the change, its range and the report link."})
         );
-        assert_eq!(step(json!([advice]), 1)["action"], "run_more_rounds");
-        let more = json!({"id": "more_rounds", "about": "result", "level": "advice", "detail": "A change of 1% needs about 40 rounds."});
-        let rounds = step(json!([advice, more]), 10);
-        assert_eq!(rounds["action"], "run_more_rounds");
-        assert!(
-            rounds["reason"]
-                .as_str()
-                .unwrap()
-                .contains("about 40 rounds")
+        let advice = json!({"id": "cold_start", "title": "Round 1 took much longer."});
+        // The user has nothing to decide about a point that is only about the result.
+        let note = json!({"id": "few_rounds", "about": "result", "title": "More rounds give a more exact answer."});
+        for checks in [json!([advice]), json!([note]), json!([note, advice])] {
+            let next = step(checks);
+            assert_eq!(next["action"], "report_result");
+            let reason = next["reason"].as_str().unwrap();
+            assert!(
+                reason.starts_with(clean["reason"].as_str().unwrap()),
+                "{reason}"
+            );
+            assert!(reason.contains("`checks`"), "{reason}");
+        }
+        assert_eq!(
+            step(json!([note, advice]))["ask_user"],
+            "The benchmark can be better. Round 1 took much longer. Do you want me to improve it?"
         );
-        assert_eq!(step(json!([problem, more]), 10)["action"], "fix_benchmark");
-        assert!(
-            step(json!([advice]), 10)["ask_user"]
-                .as_str()
-                .unwrap()
-                .contains("The work varies.")
-        );
-        assert!(step(json!([]), 10).get("ask_user").is_none());
+        assert!(step(json!([note])).get("ask_user").is_none());
 
-        // The user has nothing to decide about a result of a good benchmark.
-        let note = json!({"id": "metrics_worse", "about": "result", "level": "advice", "title": "One metric is worse."});
-        let only_note = step(json!([note]), 10);
-        assert!(only_note.get("ask_user").is_none(), "{only_note}");
-        assert!(
-            only_note["reason"]
-                .as_str()
-                .unwrap()
-                .contains("notes in `checks`")
-        );
-        let mut suite = json!({"checks": [note], "rounds": {"completed": 10}});
+        let mut suite = json!({"checks": [], "candidate": {}, "comparison": {}});
         let counts = json!({"total": 9, "faster": 5, "slower": 2, "mixed": true});
         set_next_step(&mut suite, &json!({"case_counts": counts}));
-        assert!(
-            suite["next_step"]["reason"]
-                .as_str()
-                .unwrap()
-                .starts_with("The candidate is faster in 5 of 9 cases, slower in 2. Report these")
+        assert_eq!(
+            suite["next_step"]["reason"],
+            "The candidate is faster in 5 of 9 cases, slower in 2. Report these numbers next to the total time. Report the change and the report link."
         );
-        let both = step(json!([note, advice]), 10);
-        assert!(!both["ask_user"].as_str().unwrap().contains("metric"));
     }
 
     #[test]
