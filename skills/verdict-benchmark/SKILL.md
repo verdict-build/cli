@@ -90,7 +90,7 @@ verdict bench main . --rounds 10 --detach --json   # returns run_id
 verdict wait <run_id> --json                       # prints the result
 ```
 
-A command with several candidates also has one `run_id`. To see the cases that an active run finished, use `verdict logs <run_id> --tail 5`. `verdict bench --follow` shows the output from the start. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. With MCP, poll `verdict_status`, then read `verdict_results`.
+A command with several candidates also has one `run_id`. To see the cases that an active run finished, use `verdict logs <run_id> --tail 5`. `verdict bench --follow` shows the output from the start. A log that has `lost_bytes` above 0 is not complete. You can stop and restart `verdict wait`. `verdict cancel <run_id>` stops one run, and `verdict cancel --group <NAME>` or `--label <TEXT>` stops all active runs with that name. With MCP, poll `verdict_status`, then read `verdict_results`.
 
 To find a lost run ID, use `verdict runs --json`. Filter with `verdict runs --repo <name>`. The name of `verdict bench --repo <name>` also selects the build cache: use the same name for the same project, also in worktrees, because a new name starts with an empty cache.
 
@@ -179,11 +179,11 @@ verdict logs <run_id> --side "candidate 2"    # with several candidates: the one
 
 You pay for the time of a failed build or round, so do not retry without a change. An infrastructure failure is not charged: run it again.
 
-With `--json`, errors go to stderr as `{"error", "error_code"}`. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
+With `--json`, errors go to stderr as `{"error", "error_code", "can_retry"}`. `can_retry: true` means that you can start the same command again: it can pass later, and it starts no second run. With `can_retry: false`, read the error first. `verdict bench`, `verdict results` and `verdict wait` give the same exit code for the same run:
 
 - 1: a build, benchmark, sign-in or config error, or one of several candidates failed.
 - 3: `--fail-on-regression` found a slower candidate, or `--fail-on-metric <name>` found a metric that is worse. A run that stopped early and has a report also gives this answer.
-- 4: there is no result, because the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. `error_code: "not_checked"` means that `--fail-on-regression` or `--fail-on-metric` found nothing, but a candidate has no result. After a lost connection the run is still active: check `verdict status <run_id>`. `error_code: "network"` means that the CLI could not reach Verdict, also after about one minute of new tries. The code did not fail. Check `verdict runs` before you start the run again.
+- 4: there is no result, because the run stopped early (credits, spending limit or plan limit), the infrastructure failed, or the connection was lost. `error_code: "not_checked"` means that `--fail-on-regression` or `--fail-on-metric` found nothing, but a candidate has no result. After a lost connection the run is still active: check `verdict status <run_id>`. `error_code: "network"` means that the CLI could not reach Verdict, also after about one minute of new tries. `error_code: "unavailable"` means that Verdict was busy or failed, also after new tries. In both cases the code did not fail.
 - 5: the time of `verdict wait --timeout` is over. Nothing failed, and the run continues.
 
 In all cases, stdout has the results that exist.

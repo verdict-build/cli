@@ -2103,7 +2103,7 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     let last: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
     assert_eq!(
         last,
-        json!({"error": WAITLIST_TEXT, "error_code": "waitlisted"})
+        json!({"error": WAITLIST_TEXT, "error_code": "waitlisted", "can_retry": false})
     );
     assert!(!creds.exists());
 

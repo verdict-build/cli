@@ -228,6 +228,7 @@ fn a_failed_upload_is_not_a_cancel_of_the_user() {
         "The files of run run_1 did not arrive, so it did not start and costs nothing. The bundle is empty."
     );
     assert_eq!(error["error_code"], "error");
+    assert_eq!(error["can_retry"], false);
     let cancels = requests(&seen, "POST /v1/jobs/run_1/cancel");
     assert_eq!(cancels.len(), 1);
     let body: Value = serde_json::from_slice(&cancels[0]).unwrap();
@@ -262,6 +263,93 @@ fn a_network_error_has_its_own_code_and_plain_words() {
         error["error"],
         "Could not reach Verdict to create the token: the connection was refused. Tried one time. Check your network connection, and any firewall or VPN. Then try again."
     );
+}
+
+#[test]
+fn a_start_runs_again_with_the_same_key_after_an_error_of_the_service() {
+    let dir = repo("busy");
+    let (addr, seen) = server(|request, before| match (request, before) {
+        ("POST /v1/jobs", 0) => Some(Reply::Json(500, json!({"error": "Internal server error."}))),
+        ("POST /v1/jobs", 1) => Some(Reply::Json(503, json!({"error": "Verdict is busy."}))),
+        _ => None,
+    });
+    let out = bench(addr, &dir, &["--json"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let keys: Vec<Value> = requests(&seen, "POST /v1/jobs")
+        .iter()
+        .map(|body| serde_json::from_slice::<Value>(body).unwrap()["idempotency_key"].clone())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert!(keys[0].is_string() && keys.iter().all(|key| *key == keys[0]));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_error_says_if_the_command_can_run_again() {
+    let (addr, seen) = server(|request, _| {
+        (request == "POST /v1/tokens")
+            .then(|| Reply::Json(500, json!({"error": "Internal server error."})))
+    });
+    let args = ["tokens", "create", "--name", "ci", "--json"];
+    let out = verdict(addr, Path::new("/"), &args).output().unwrap();
+    assert_eq!(out.status.code(), Some(4));
+    let error = json_error(&out);
+    assert_eq!(error["error_code"], "unavailable");
+    // The token can exist, so the CLI does not ask for a second one.
+    assert_eq!(error["can_retry"], false);
+    assert_eq!(requests(&seen, "POST /v1/tokens").len(), 1);
+}
+
+#[test]
+fn one_command_cancels_all_runs_of_a_name() {
+    let rule: fn(&str, usize) -> Option<Reply> = |request, _| {
+        (request == "POST /v1/jobs/cancel").then(|| {
+            Reply::Json(
+                200,
+                json!({"runs": [
+                    {"id": "run_2", "status": "cancelled", "group": "sweep", "label": null},
+                    {"id": "run_1", "status": "terminating", "group": "sweep", "label": "a"},
+                ]}),
+            )
+        })
+    };
+    let (addr, seen) = server(rule);
+    let wanted = json!({"runs": [
+        {"run_id": "run_2", "status": "cancelled", "group": "sweep"},
+        {"run_id": "run_1", "status": "terminating", "group": "sweep", "label": "a"},
+    ]});
+    let cancel = |args: &[&str]| {
+        let args = [&["cancel"], args].concat();
+        verdict(addr, Path::new("/"), &args).output().unwrap()
+    };
+    let out = cancel(&["--group", "sweep", "--json"]);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        wanted
+    );
+    let out = cancel(&["--label", "a", "--group", "sweep"]);
+    assert_eq!(
+        text(&out.stdout),
+        "Run run_2: cancelled\nRun run_1: terminating\nCancelled 2 runs.\n"
+    );
+    let told = call_tool(addr, "verdict_cancel", json!({"group": "sweep"}));
+    let said = told["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(said).unwrap(), wanted);
+    let sent: Vec<Value> = requests(&seen, "POST /v1/jobs/cancel")
+        .iter()
+        .map(|body| serde_json::from_slice(body).unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            json!({"label": null, "group": "sweep"}),
+            json!({"label": "a", "group": "sweep"}),
+            json!({"label": null, "group": "sweep"}),
+        ]
+    );
+    // One run or a name, but not both and not nothing.
+    assert_eq!(cancel(&[]).status.code(), Some(2));
+    assert_eq!(cancel(&["run_1", "--group", "x"]).status.code(), Some(2));
 }
 
 #[cfg(unix)]
@@ -327,7 +415,7 @@ fn mcp_gives_the_code_and_repeats_without_extra_output() {
     assert_eq!(failed["isError"], true);
     assert_eq!(
         failed["structuredContent"],
-        json!({"error_code": "network"})
+        json!({"error_code": "network", "can_retry": true})
     );
     let said = failed["content"][0]["text"].as_str().unwrap();
     assert!(

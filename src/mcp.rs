@@ -611,13 +611,18 @@ fn tool_ok(payload: Value) -> CallToolResult {
     result
 }
 
-/// A failed result. A network error also has the code that `--json` gives in the CLI, so that a
-/// client can see that a later call can pass.
+/// A failed result. As `--json` in the CLI, it says if the same call can pass later and does no
+/// harm, and it has a code when Verdict was busy or could not be reached.
 fn tool_err(message: impl Into<String>) -> CallToolResult {
     let message = message.into();
-    let code = crate::retry::is_network_error(&message).then(|| json!({ "error_code": "network" }));
+    let mut facts = json!({"can_retry": crate::retry::can_retry(&message)});
+    if crate::retry::is_network_error(&message) {
+        facts["error_code"] = json!("network");
+    } else if crate::retry::is_service_error(&message) {
+        facts["error_code"] = json!("unavailable");
+    }
     let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
-    result.structured_content = code;
+    result.structured_content = Some(facts);
     result
 }
 
@@ -1199,9 +1204,16 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_cancel",
             "Cancel Benchmark Run",
-            "Cancel a run that is waiting or running.",
+            "Cancel a run that is waiting or running, or all such runs of a label or a group. Pass `run_id`, or `label`, `group` or both.",
             [false, true, true, false],
-            run_id("The ID of the run to cancel."),
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "The ID of the run to cancel."},
+                    "label": {"type": "string", "description": "Cancel all active runs with this label. With `group`, a run must have both."},
+                    "group": {"type": "string", "description": "Cancel all active runs of this group."}
+                }
+            }),
         ),
         tool_def(
             "verdict_share",
@@ -2092,6 +2104,17 @@ fn dispatch_tool(
                 .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_cancel" => {
+            let text = |key: &str| args.get(key).and_then(Value::as_str);
+            let (label, group) = (text("label"), text("group"));
+            if label.is_some() || group.is_some() {
+                if args.get("run_id").is_some() {
+                    return Err(ToolDispatchErr::ToolError(
+                        "Pass `run_id`, or `label` and `group`, but not both.".into(),
+                    ));
+                }
+                return crate::compare::cancel_named(api, label, group)
+                    .map_err(ToolDispatchErr::ToolError);
+            }
             let id = run_id_arg()?;
             if let Ok(cur) = api.get_json::<Value>(&format!("/v1/jobs/{id}")) {
                 let st = cur["status"].as_str().unwrap_or("");
