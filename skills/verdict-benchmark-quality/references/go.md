@@ -104,21 +104,24 @@ To run only the main case on Verdict, use `-test.bench='^BenchmarkCountFields$/^
 
 ## Order of the functions
 
-When you change one function, the linker can put the other functions at other addresses. A short case can then get some percent faster or slower, although its own code is the same. In Go 1.23 or later, the linker option `-randlayout` puts the functions in a random order. Each number gives another order, and `0` turns it off:
+When you change one function, the linker can put the other functions at other addresses. A short case can then get some percent faster or slower, although its own code is the same. In Go 1.23 or later, the linker option `-randlayout` puts the functions in a random order. Each number gives another order, and `0` turns it off.
+
+Use another order in each round. Build one binary for each round. In each round, Verdict gives the number of the round to `bench` in the variable `VERDICT_ROUND`:
 
 ```toml
-build = "go version && go test -c -ldflags=-randlayout=${LAYOUT:-0} -o bin/ ./internal/parse"
+build = "go version && for i in $(seq 1 10); do go test -c -ldflags=-randlayout=$i -o bin/parse-$i.test ./internal/parse || exit 1; done"
+bench = "cd internal/parse && ../../bin/parse-$VERDICT_ROUND.test -test.run='^$' -test.bench='^BenchmarkParse$' -test.benchtime=2000x -test.count=1"
 ```
-
-Run the comparison with several numbers. Both versions get the same number:
 
 ```sh
-verdict bench main . --env LAYOUT=1
-verdict bench main . --env LAYOUT=2
-verdict bench main . --env LAYOUT=3
+verdict bench main main . --rounds 10
 ```
 
-If the change stays about the same in all runs, it is probably real. If it moves between faster and slower, it comes from the order.
+The second `main` is the control. All versions get the same number in the same round. The orders change from round to round, so the range includes their effect. If the range of a change is completely below or above zero, the change is probably real. The control shows how much two equal versions differ.
+
+- The first round is 1, and no round is a warm-up. The run that makes the profile comes after the last round and gets the number 1. `build` does not get the variable.
+- Build as many orders as you have rounds. If you use an order in more than one round, the range becomes too narrow.
+- The rounds of one version can differ more than usual, because each one has another order. Compare the versions in the same round.
 
 ## Profiling
 
