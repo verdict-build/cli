@@ -280,8 +280,8 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
 }
 
 /// The full result of one view of a run (see `crate::result_views`).
-fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
-    let [all_symbols, full_commands, all_cases] = all;
+fn result_json(view: &Value, receipt: &Value, all: [bool; 4]) -> Value {
+    let [all_symbols, full_commands, all_cases, round_times] = all;
     let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
     clean["status"] = view["status"].clone();
     crate::compare::add_names(&mut clean, view);
@@ -323,6 +323,9 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
         clean["cases"] = json!([]);
         crate::details::add_cases(&mut clean, rows, total, true);
         crate::details::add_cases_note(&mut clean, receipt);
+    }
+    if !round_times {
+        crate::details::drop_round_times(&mut clean);
     }
     clean
 }
@@ -1156,7 +1159,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "Include every function and every marked case of the profile. By default, you get the most important ones."},
                     "full_commands": {"type": "boolean", "default": false, "description": "Do not shorten long build and benchmark commands."},
-                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases."}
+                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases."},
+                    "round_times": {"type": "boolean", "default": false, "description": "Include the time of each round for each case and version, in `baseline_rounds_ns` and `candidate_rounds_ns`. Use it when a case has two states or a wide range."}
                 },
                 "required": ["run_id"]
             }),
@@ -1268,7 +1272,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_image",
             "List Installed Tools",
-            "List the operating system and the tools with their versions on the benchmark machines. Read this before you write a `build` command.",
+            "List the operating system and the tools with their versions on the benchmark machines. `machine` has the memory, the size and the file system of the work disk, and the read-ahead of the disks. Read this before you write a `build` command or plan a test with much data.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1864,14 +1868,15 @@ fn dispatch_tool(
                 })?,
             };
             let all_cases = args.get("cases").and_then(Value::as_bool) == Some(true);
+            let round_times = args.get("round_times").and_then(Value::as_bool) == Some(true);
+            let all = [all_symbols, full_commands, all_cases, round_times];
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{id}"))
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             let views = crate::views_of(&job, &id);
             let mut rows = Vec::with_capacity(views.len());
             for view in &views {
-                let row = view_receipt(api, view)?
-                    .map(|r| result_json(view, &r, [all_symbols, full_commands, all_cases]));
+                let row = view_receipt(api, view)?.map(|r| result_json(view, &r, all));
                 rows.push((view, row));
             }
             if rows.iter().any(|(_, row)| row.is_some()) {
