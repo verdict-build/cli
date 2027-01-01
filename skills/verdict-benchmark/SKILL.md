@@ -162,6 +162,7 @@ Add `--profile runtime,symbols` to a comparison.
   - The two values are nanoseconds since 1970: `time.time_ns()` in Python, `time.Now().UnixNano()` in Go, `SystemTime` in Rust, `performance.timeOrigin + performance.now()` in JavaScript (milliseconds, so multiply by 1e6), `${EPOCHREALTIME/./}000` in bash.
   - A case can have many parts, and several threads can print lines. Mark parts of a millisecond or more, not each operation. Print the lines after the measured work. The line can also have `ns` and `metrics`.
   - `profiling.covered_pct` is the part of the CPU time that the profile covers. If it is 100, no sample is in a marked part, and the check `profile_marks` says why.
+  - If a short case has too few samples, add `--profile-rate 10000`. The default is 1000 samples per second. The timed rounds do not change, but the extra run takes longer and costs more.
   - The marks change only the profile. The time of a round is still the time of the complete command.
   - Verdict counts CPU instructions only for a complete round. For the instructions of one case, run that case alone.
 - A renamed function shows as one `gone` row and one `new` row. Compare their milliseconds.
