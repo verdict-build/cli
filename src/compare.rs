@@ -220,7 +220,64 @@ pub fn csv(view: &Value) -> String {
 /// How many cases a comparison for an agent has when it does not ask for all of them.
 const SHOWN_CASES: usize = 20;
 
-/// Keeps the cases with the largest clear changes, and says how to get the others.
+/// The JSON of a comparison. Each candidate gets its own `name`, and the refs have no marks. A case
+/// that only one version ran has `null` in place of a change.
+pub fn for_json(view: &mut Value) {
+    let columns: Vec<&Value> = list(view, "candidates").iter().collect();
+    let names = column_names(view, &columns);
+    let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+    let refs: Vec<String> = std::iter::once(&view["base_ref"])
+        .chain(
+            columns
+                .iter()
+                .flat_map(|c| [&c["base_ref"], &c["head_ref"]]),
+        )
+        .map(text)
+        .collect();
+    let clean = |value: &mut Value| {
+        if let Some(label) = value.as_str() {
+            *value = json!(crate::versions::without_mark(label, &refs));
+        }
+    };
+    if let Some(base) = view.get_mut("base_ref") {
+        clean(base);
+    }
+    for (column, name) in items(view, "candidates").zip(names) {
+        column["name"] = json!(name);
+        for key in ["base_ref", "head_ref"] {
+            if let Some(value) = column.get_mut(key) {
+                clean(value);
+            }
+        }
+    }
+    for baseline in items(view, "baselines") {
+        clean(&mut baseline["ref"]);
+    }
+    for key in ["cases", "case_totals"] {
+        for value in items(view, key).flat_map(|case| items(case, "candidates")) {
+            if delta(value).is_none() {
+                for key in [
+                    "delta_pct",
+                    "ci99_low_pct",
+                    "ci99_high_pct",
+                    "verdict_label",
+                ] {
+                    value[key] = Value::Null;
+                }
+            }
+        }
+    }
+    view["cases_total"] = json!(list(view, "cases").len());
+    view["cases_truncated"] = json!(false);
+}
+
+fn items<'a>(from: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
+    let list = from.get_mut(key).and_then(Value::as_array_mut);
+    list.into_iter().flatten()
+}
+
+/// Keeps the cases with the largest clear changes, and says how to get the others. Call it after
+/// `for_json`.
 pub fn shorten_cases(view: &mut Value) {
     let Some(cases) = view["cases"].as_array_mut() else {
         return;
@@ -238,7 +295,7 @@ pub fn shorten_cases(view: &mut Value) {
     };
     cases.sort_by(|a, b| size(b).total_cmp(&size(a)));
     cases.truncate(SHOWN_CASES);
-    view["cases_total"] = json!(total);
+    view["cases_truncated"] = json!(true);
     view["how_to_read_more"] = json!(format!(
         "Showing the {SHOWN_CASES} cases with the largest clear changes, of {total}. For all cases, pass `cases: true`."
     ));
@@ -321,10 +378,33 @@ mod tests {
             "ci99_low_pct": i, "ci99_high_pct": i, "base_ns": 1.0, "head_ns": 2.0}]})
         };
         let mut view = json!({"cases": (0..30).map(case).collect::<Vec<_>>()});
+        for_json(&mut view);
+        assert_eq!(view["cases"].as_array().unwrap().len(), 30);
+        assert_eq!(view["cases_truncated"], false);
         shorten_cases(&mut view);
         assert_eq!(view["cases"].as_array().unwrap().len(), 20);
+        assert_eq!(view["cases_truncated"], true);
         assert_eq!(view["cases"][0]["name"], "c29");
         assert_eq!(view["cases_total"], 30);
         assert!(view["how_to_read_more"].is_string());
+    }
+
+    #[test]
+    fn the_json_has_names_plain_refs_and_null_for_a_skipped_case() {
+        let mut view = json!({"base_ref": "main",
+            "candidates": [column("run_a", Value::Null, "main (control)"), column("run_a_2", Value::Null, "feat"), column("run_b", json!("try"), "feat")],
+            "baselines": [{"run_id": "run_a", "ref": "main (control)"}],
+            "cases": [{"name": "put", "candidates": [{"run_id": "run_a", "verdict_label": "Inconclusive", "delta_pct": 0, "base_ns": 10.0, "head_ns": null, "head_skipped": "no put"}]}]});
+        for_json(&mut view);
+        let of = |key: &str| -> Vec<&str> {
+            let rows = list(&view, "candidates").iter();
+            rows.map(|c| c[key].as_str().unwrap()).collect()
+        };
+        assert_eq!(of("name"), ["main (control)", "feat", "try"]);
+        assert_eq!(of("head_ref"), ["main", "feat", "feat"]);
+        assert_eq!(view["baselines"][0]["ref"], "main");
+        let skipped = &view["cases"][0]["candidates"][0];
+        assert_eq!(skipped.get("delta_pct"), Some(&Value::Null));
+        assert_eq!(skipped["head_skipped"], "no put");
     }
 }
