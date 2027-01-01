@@ -433,6 +433,9 @@ fn sanitize_job_summary(job: &Value) -> Value {
     if let Some(pos) = job["queue_position"].as_u64() {
         obj["queue_position"] = json!(pos);
     }
+    if let Some(run) = job["waits_for_build"].as_str() {
+        obj["waits_for_build"] = json!(run);
+    }
     if let Some(cpu) = job["worker_cpu_model"].as_str().filter(|s| !s.is_empty()) {
         obj["cpu"] = Value::String(cpu.to_string());
         obj["hardware"] = json!({"cpu": cpu, "cores": job["cores"]});
@@ -1074,7 +1077,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_runs",
             "List Recent Runs",
-            "List recent runs with their status, cost and report link. A run that waits has its place in `queue_position`. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
+            "List recent runs with their status, cost and report link. A run that waits has its place in `queue_position`. `waits_for_build` is the run that makes the builds that this run needs: it starts after them, and it costs nothing until then. If `has_more` is true, there are older runs. To get them, pass `next_cursor` as `cursor`.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1904,6 +1907,10 @@ fn dispatch_tool(
             let st = view["status"].as_str().unwrap_or("unknown");
             let msg = match st {
                 "queued" => match job["queue_position"].as_u64() {
+                    _ if crate::build_wait(&job).is_some() => format!(
+                        "Run `{id}` is queued. {}. Call `verdict_status` until it is finished.",
+                        crate::build_wait(&job).unwrap_or_default()
+                    ),
                     Some(pos) => format!(
                         "Run `{id}` is queued (position {pos}). Call `verdict_status` until it is finished."
                     ),
