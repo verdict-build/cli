@@ -65,6 +65,22 @@ pub fn add_names(out: &mut Value, job: &Value) {
     }
 }
 
+/// Cancels each active run with this label, this group or both. Gives the runs that it cancelled.
+pub fn cancel_named(
+    api: &crate::api::ApiClient,
+    label: Option<&str>,
+    group: Option<&str>,
+) -> Result<Value, String> {
+    let done: Value = api.post_json("/v1/jobs/cancel", &json!({"label": label, "group": group}))?;
+    let row = |job: &Value| {
+        let mut row = json!({"run_id": job["id"], "status": job["status"]});
+        add_names(&mut row, job);
+        row
+    };
+    let runs: Vec<Value> = list(&done, "runs").iter().map(row).collect();
+    Ok(json!({"runs": runs}))
+}
+
 /// The entries of a list in an answer.
 pub fn list<'a>(from: &'a Value, key: &str) -> &'a [Value] {
     from[key].as_array().map_or(&[], Vec::as_slice)

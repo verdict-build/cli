@@ -373,6 +373,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
                 json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "dirty": label != "small", "build_ms": 5.0,
+                    "saved_build": if ok { "used" } else { "files_changed" },
                     "status": if ok { "succeeded" } else { "failed" },
                     "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
                     "has_report": ok})
@@ -380,7 +381,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             (
                 200,
                 json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
-                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": false,
+                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": true, "base_saved_build": "expired",
                 "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
                     candidate("run_many", "small", true),
                     candidate("run_many_2", "big", true),
@@ -578,7 +579,9 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             200,
             json!({"version": "2026-12-15-0a1b2c3d", "os": "Ubuntu", "first_used_at": 0,
                 "tools": [{"name": "GCC", "version": "13.3.0", "group": "C and C++"}],
-                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}]}),
+                "packages": [{"name": "zlib1g-dev", "version": "1:1.3"}],
+                "machine": {"sizes": [{"max_cores": 7, "memory_mib": 7168, "work_disk_mib": 16384, "work_disk_mib_per_version": 8192}],
+                    "work_file_system": "ext4", "work_read_ahead_kib": 128, "system_read_ahead_kib": 128}}),
         ),
         (
             "GET",
@@ -1371,6 +1374,7 @@ fn repo_config_defaults_mounts_and_image() {
         text.contains("C and C++\n  GCC  13.3.0") && text.contains("zlib1g-dev 1:1.3"),
         "{text}"
     );
+    assert!(text.contains("Memory            7 GiB\n"), "{text}");
     let old = run_verdict(api, TOKEN_PRO, &repo, &["image", "2020-01-01-00000000"]);
     assert!(stderr_of(&old).contains("No image found with version"));
     let _ = fs::remove_dir_all(&tmp);
@@ -1572,6 +1576,11 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         .collect();
     assert_eq!(refs, ["small", "big", "broken"]);
     assert_eq!(all["results"][2]["status"], "failed");
+    for (i, word) in ["used", "used", "files_changed"].iter().enumerate() {
+        let build = &all["results"][i]["build"];
+        assert_eq!(build["candidate_saved_build"], *word, "{build}");
+        assert_eq!(build["baseline_saved_build"], "expired", "{build}");
+    }
     assert_eq!(all["status"], "partial");
 
     // The ID of one candidate gives only its result.
@@ -1587,6 +1596,8 @@ fn a_run_with_several_candidates_shows_all_of_them() {
     assert_eq!(wait.status.code(), Some(1), "one candidate failed");
     assert_eq!(json_of(&wait)["results"], all["results"]);
     let status = json_of(&run(&["status", "run_many", "--json"]));
+    assert_eq!(status["build"]["baseline_saved_build"], "expired");
+    assert_eq!(status["candidates"][2]["saved_build"], "files_changed");
     assert_eq!(status["candidates"][1]["ref"], "big");
     assert_eq!(status["status"], "partial");
     let text = stdout_of(&run(&["status", "run_many"]));
@@ -2103,7 +2114,7 @@ fn soft_launch_answers_of_the_server_reach_the_human_unchanged() {
     let last: Value = serde_json::from_str(stderr.lines().last().unwrap()).unwrap();
     assert_eq!(
         last,
-        json!({"error": WAITLIST_TEXT, "error_code": "waitlisted"})
+        json!({"error": WAITLIST_TEXT, "error_code": "waitlisted", "can_retry": false})
     );
     assert!(!creds.exists());
 

@@ -280,8 +280,8 @@ fn format_clean_receipt_json_opts(r: &Value, all_symbols: bool, full_commands: b
 }
 
 /// The full result of one view of a run (see `crate::result_views`).
-fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
-    let [all_symbols, full_commands, all_cases] = all;
+fn result_json(view: &Value, receipt: &Value, all: [bool; 4]) -> Value {
+    let [all_symbols, full_commands, all_cases, round_times] = all;
     let mut clean = format_clean_receipt_json_opts(receipt, all_symbols, full_commands);
     clean["status"] = view["status"].clone();
     crate::compare::add_names(&mut clean, view);
@@ -317,6 +317,9 @@ fn result_json(view: &Value, receipt: &Value, all: [bool; 3]) -> Value {
     }
     if !all_cases {
         crate::details::shorten_cases(&mut clean);
+    }
+    if !round_times {
+        crate::details::drop_round_times(&mut clean);
     }
     clean
 }
@@ -611,13 +614,18 @@ fn tool_ok(payload: Value) -> CallToolResult {
     result
 }
 
-/// A failed result. A network error also has the code that `--json` gives in the CLI, so that a
-/// client can see that a later call can pass.
+/// A failed result. As `--json` in the CLI, it says if the same call can pass later and does no
+/// harm, and it has a code when Verdict was busy or could not be reached.
 fn tool_err(message: impl Into<String>) -> CallToolResult {
     let message = message.into();
-    let code = crate::retry::is_network_error(&message).then(|| json!({ "error_code": "network" }));
+    let mut facts = json!({"can_retry": crate::retry::can_retry(&message)});
+    if crate::retry::is_network_error(&message) {
+        facts["error_code"] = json!("network");
+    } else if crate::retry::is_service_error(&message) {
+        facts["error_code"] = json!("unavailable");
+    }
     let mut result = CallToolResult::error(vec![ContentBlock::text(message)]);
-    result.structured_content = code;
+    result.structured_content = Some(facts);
     result
 }
 
@@ -1146,7 +1154,8 @@ fn tool_definitions() -> Vec<Tool> {
                     "run_id": {"type": "string", "description": "Run ID, for example `run_9f0d39a5c5`."},
                     "all_symbols": {"type": "boolean", "default": false, "description": "Include every function and every marked case of the profile. By default, you get the most important ones."},
                     "full_commands": {"type": "boolean", "default": false, "description": "Do not shorten long build and benchmark commands."},
-                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases, and `cases_truncated` in `cases_summary` is true."}
+                    "cases": {"type": "boolean", "default": false, "description": "Return every benchmark case in the output. By default, a long list has only the most important cases, and `cases_truncated` in `cases_summary` is true."},
+                    "round_times": {"type": "boolean", "default": false, "description": "Include the time of each round for each case and version, in `baseline_rounds_ns` and `candidate_rounds_ns`. Use it when a case has two states or a wide range."}
                 },
                 "required": ["run_id"]
             }),
@@ -1199,9 +1208,16 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_cancel",
             "Cancel Benchmark Run",
-            "Cancel a run that is waiting or running.",
+            "Cancel a run that is waiting or running, or all such runs of a label or a group. Pass `run_id`, or `label`, `group` or both.",
             [false, true, true, false],
-            run_id("The ID of the run to cancel."),
+            json!({
+                "type": "object",
+                "properties": {
+                    "run_id": {"type": "string", "description": "The ID of the run to cancel."},
+                    "label": {"type": "string", "description": "Cancel all active runs with this label. With `group`, a run must have both."},
+                    "group": {"type": "string", "description": "Cancel all active runs of this group."}
+                }
+            }),
         ),
         tool_def(
             "verdict_share",
@@ -1258,7 +1274,7 @@ fn tool_definitions() -> Vec<Tool> {
         tool_def(
             "verdict_image",
             "List Installed Tools",
-            "List the operating system and the tools with their versions on the benchmark machines. Read this before you write a `build` command.",
+            "List the operating system and the tools with their versions on the benchmark machines. `machine` has the memory, the size and the file system of the work disk, and the read-ahead of the disks. Read this before you write a `build` command or plan a test with much data.",
             READ_ONLY,
             json!({
                 "type": "object",
@@ -1754,6 +1770,7 @@ fn dispatch_tool(
                     // A local run has no ID to read the other cases with.
                     if !is_local {
                         crate::details::shorten_cases(&mut parsed);
+                        crate::details::drop_round_times(&mut parsed);
                     }
                     if let Some(obj) = parsed.as_object_mut() {
                         obj.insert("error".into(), Value::String(mcp_words(&err_msg)));
@@ -1777,6 +1794,7 @@ fn dispatch_tool(
             })?;
             if !is_local {
                 crate::details::shorten_cases(&mut val);
+                crate::details::drop_round_times(&mut val);
             }
             if !wait_for_done
                 && !is_local
@@ -1865,14 +1883,15 @@ fn dispatch_tool(
                 })?,
             };
             let all_cases = args.get("cases").and_then(Value::as_bool) == Some(true);
+            let round_times = args.get("round_times").and_then(Value::as_bool) == Some(true);
+            let all = [all_symbols, full_commands, all_cases, round_times];
             let job: Value = api
                 .get_json(&format!("/v1/jobs/{id}"))
                 .map_err(|e| ToolDispatchErr::ToolError(crate::run_error(&id, e)))?;
             let views = crate::views_of(&job, &id);
             let mut rows = Vec::with_capacity(views.len());
             for view in &views {
-                let row = view_receipt(api, view)?
-                    .map(|r| result_json(view, &r, [all_symbols, full_commands, all_cases]));
+                let row = view_receipt(api, view)?.map(|r| result_json(view, &r, all));
                 rows.push((view, row));
             }
             if rows.iter().any(|(_, row)| row.is_some()) {
@@ -2092,6 +2111,17 @@ fn dispatch_tool(
                 .map_err(ToolDispatchErr::ToolError)
         }
         "verdict_cancel" => {
+            let text = |key: &str| args.get(key).and_then(Value::as_str);
+            let (label, group) = (text("label"), text("group"));
+            if label.is_some() || group.is_some() {
+                if args.get("run_id").is_some() {
+                    return Err(ToolDispatchErr::ToolError(
+                        "Pass `run_id`, or `label` and `group`, but not both.".into(),
+                    ));
+                }
+                return crate::compare::cancel_named(api, label, group)
+                    .map_err(ToolDispatchErr::ToolError);
+            }
             let id = run_id_arg()?;
             if let Ok(cur) = api.get_json::<Value>(&format!("/v1/jobs/{id}")) {
                 let st = cur["status"].as_str().unwrap_or("");

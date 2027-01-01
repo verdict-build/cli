@@ -428,10 +428,17 @@ enum Cmd {
         #[arg(long, value_name = "TOKEN")]
         revoke: Option<String>,
     },
-    /// Cancel a run that is waiting or running.
+    /// Cancel a run that is waiting or running, or all such runs of a label or a group.
     Cancel {
         /// Run ID, for example `run_9f0d39a5c5`.
-        run_id: String,
+        #[arg(required_unless_present_any = ["label", "group"], conflicts_with_all = ["label", "group"])]
+        run_id: Option<String>,
+        /// Cancel all active runs with this label. With `--group`, a run must have both.
+        #[arg(long, value_name = "TEXT")]
+        label: Option<String>,
+        /// Cancel all active runs of this group.
+        #[arg(long, value_name = "NAME")]
+        group: Option<String>,
     },
     /// Open a report or the dashboard in your browser.
     Open {
@@ -452,7 +459,7 @@ enum Cmd {
     Balance,
     /// Show the credits that are left, and the use of each day and repository in this period.
     Usage,
-    /// Show the operating system and the installed tools of the benchmark machines.
+    /// Show the operating system, the installed tools, the memory and the disks of the benchmark machines.
     Image {
         /// Version of the image, from the report of a run. Default: the image that runs use now.
         version: Option<String>,
@@ -1102,11 +1109,59 @@ fn client_without_sign_in(cli: &Cli) -> ApiClient {
     }
 }
 
+/// The memory and the disks of a run, from the facts that the service has.
+fn machine_lines(machine: &Value) -> Vec<(&'static str, String)> {
+    let gib = |mib: &Value| {
+        let gib = mib.as_f64().unwrap_or(0.0) / 1024.0;
+        format!("{} GiB", (gib * 10.0).round() / 10.0)
+    };
+    let sizes = machine["sizes"].as_array().cloned().unwrap_or_default();
+    let several = sizes.len() > 1;
+    let cores = |size: &Value| match several {
+        true => format!(" (up to {} cores)", size["max_cores"]),
+        false => String::new(),
+    };
+    let mut lines = Vec::new();
+    for size in &sizes {
+        lines.push((
+            "Memory",
+            format!("{}{}", gib(&size["memory_mib"]), cores(size)),
+        ));
+    }
+    for size in &sizes {
+        let each = gib(&size["work_disk_mib_per_version"]);
+        let least = gib(&size["work_disk_mib"]);
+        let text = format!(
+            "{each} for each version with the baseline, at least {least}{}",
+            cores(size)
+        );
+        lines.push(("Work disk", text));
+    }
+    if let Some(name) = machine["work_file_system"].as_str() {
+        lines.push(("File system", format!("{name} on the work disk")));
+    }
+    let disks = [
+        ("work_read_ahead_kib", "work disk"),
+        ("system_read_ahead_kib", "system disk"),
+    ];
+    let ahead: Vec<String> = disks
+        .iter()
+        .filter_map(|(key, disk)| Some(format!("{} KiB on the {disk}", machine[*key].as_u64()?)))
+        .collect();
+    if !ahead.is_empty() {
+        lines.push(("Read-ahead", ahead.join(", ")));
+    }
+    lines
+}
+
 fn print_image(image: &Value) {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let list = |key: &str| image[key].as_array().cloned().unwrap_or_default();
     outln!("{:<18}{}", "Image version", text(&image["version"]));
     outln!("{:<18}{}", "Operating system", text(&image["os"]));
+    for (title, line) in machine_lines(&image["machine"]) {
+        outln!("{title:<18}{line}");
+    }
     let tools = list("tools");
     let width = tools
         .iter()
@@ -1735,7 +1790,34 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Cmd::Cancel { run_id } => {
+        Cmd::Cancel {
+            run_id: None,
+            label,
+            group,
+        } => {
+            let api = resolve_client(&cli)?;
+            let done =
+                verdict_cli::compare::cancel_named(&api, label.as_deref(), group.as_deref())?;
+            if cli.json {
+                outln!("{}", serde_json::to_string_pretty(&done).unwrap());
+                return Ok(());
+            }
+            let runs = verdict_cli::compare::list(&done, "runs");
+            for run in runs {
+                let text = |key: &str| run[key].as_str().unwrap_or("-");
+                outln!("Run {}: {}", text("run_id"), text("status"));
+            }
+            match runs.len() {
+                0 => outln!("No run with this name is active."),
+                1 => outln!("Cancelled 1 run."),
+                n => outln!("Cancelled {n} runs."),
+            }
+            Ok(())
+        }
+        Cmd::Cancel {
+            run_id: Some(run_id),
+            ..
+        } => {
             if !run_id
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
@@ -3751,19 +3833,23 @@ fn run(cli: Cli) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(8));
                 };
 
-                let results = fetch_results(&api, &final_job, &job_id).map_err(|e| {
+                let finished = |e: String| {
                     format!(
                         "{e} The run is finished. Get its result with `verdict results {job_id}`."
                     )
-                })?;
+                };
+                let results = fetch_results(&api, &final_job, &job_id).map_err(finished)?;
                 let has_report = results.iter().any(|(_, receipt)| receipt.is_some());
                 let share = match share_wire.filter(|_| has_report) {
-                    Some(level) => Some(create_share(
-                        &api,
-                        &final_job,
-                        &job_id,
-                        &json!({"disclosure_level": level, "label": "cli"}),
-                    )?),
+                    Some(level) => Some(
+                        create_share(
+                            &api,
+                            &final_job,
+                            &job_id,
+                            &json!({"disclosure_level": level, "label": "cli"}),
+                        )
+                        .map_err(finished)?,
+                    ),
                     None => None,
                 };
                 // The result is complete without the files, so an error here does not fail the run.
@@ -5365,19 +5451,57 @@ fn one_side(r: &Value) -> Option<&str> {
 fn advice_lines(r: &Value) -> Vec<String> {
     let checks = r["checks"].as_array().into_iter().flatten();
     let line = |c: &Value| {
-        let parts: Vec<&str> = ["title", "detail", "fix"]
-            .iter()
-            .filter(|key| **key != "title" || c["id"] != "cases_one_side")
-            .filter_map(|key| Some(c[*key].as_str()?.trim()))
-            .filter(|text| !text.is_empty())
-            .collect();
-        (!parts.is_empty()).then(|| format!("  • {}", parts.join(" ")))
+        let text = check_text(c, &["title", "detail", "fix"]);
+        (!text.is_empty()).then(|| format!("  • {text}"))
     };
-    let mut lines: Vec<String> = checks.filter_map(line).collect();
+    with_advice_title(checks.filter_map(line).collect())
+}
+
+fn with_advice_title(mut lines: Vec<String>) -> Vec<String> {
     if !lines.is_empty() {
         lines.insert(0, "Advice (https://verdict.build/docs/checks)".into());
     }
     lines
+}
+
+fn check_text(c: &Value, keys: &[&str]) -> String {
+    let parts: Vec<&str> = keys
+        .iter()
+        .filter(|key| **key != "title" || c["id"] != "cases_one_side")
+        .filter_map(|key| Some(c[*key].as_str()?.trim()))
+        .filter(|text| !text.is_empty())
+        .collect();
+    parts.join(" ")
+}
+
+/// The advice for several candidates. A check that says the same for all candidates that have it is
+/// one line. If not, each candidate has its own line, so that the reader knows whose problem it is.
+fn several_advice_lines(candidates: &[(String, &Value)]) -> Vec<String> {
+    let mut found: Vec<(&Value, Vec<(&str, &Value)>)> = Vec::new();
+    for (name, receipt) in candidates {
+        for check in receipt["checks"].as_array().into_iter().flatten() {
+            match found.iter_mut().find(|(id, _)| **id == check["id"]) {
+                Some((_, same)) => same.push((name, check)),
+                None => found.push((&check["id"], vec![(name, check)])),
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    for (_, checks) in found {
+        let text = |check: &Value| check_text(check, &["title", "detail"]);
+        let first = checks[0].1;
+        if checks.iter().all(|(_, check)| text(check) == text(first)) {
+            let text = check_text(first, &["title", "detail", "fix"]);
+            lines.extend((!text.is_empty()).then(|| format!("  • {text}")));
+            continue;
+        }
+        for (i, (name, check)) in checks.iter().enumerate() {
+            let mark = if i == 0 { "•" } else { " " };
+            lines.push(format!("  {mark} {name}: {}", text(check)));
+        }
+        lines.push(format!("    {}", check_text(first, &["fix"])));
+    }
+    with_advice_title(lines)
 }
 
 fn print_advice(lines: &[String]) {
@@ -6802,18 +6926,14 @@ fn print_run(job: &Value, results: &[RunResult], share: Option<&Value>, show_log
         return;
     }
     let run_id = job["id"].as_str();
-    // Each check once, although each candidate has its own list.
-    let mut checks: Vec<Value> = Vec::new();
-    for check in results
+    let reports: Vec<(String, &Value)> = results
         .iter()
-        .filter_map(|(_, receipt)| receipt.as_ref()?["checks"].as_array())
-        .flatten()
-    {
-        if !checks.iter().any(|c| c["id"] == check["id"]) {
-            checks.push(check.clone());
-        }
-    }
-    let advice = advice_lines(&json!({"checks": checks}));
+        .filter_map(|(view, receipt)| {
+            let name = short_label(verdict_cli::candidate_name(view), 40);
+            Some((name, receipt.as_ref()?))
+        })
+        .collect();
+    let advice = several_advice_lines(&reports);
 
     let mut sorted: Vec<&RunResult> = results.iter().collect();
     let delta = |(_, receipt): &RunResult| {
@@ -7059,6 +7179,7 @@ const WAITLISTED: &str = "\u{1}waitlisted\u{1}";
 /// - `4` (`stopped_early` / `infra_error` / `connection_lost` / `network`): the code of the customer
 ///   did not fail, but there is no result: the run stopped early, or Verdict could not be reached.
 ///   `connection_lost` means that a run is active and continues
+/// - `4` (`unavailable`): Verdict was busy or failed, also after new tries
 /// - `4` (`not_checked`): `--fail-on-regression` or `--fail-on-metric` found no regression, but a
 ///   candidate has no result
 /// - `130` (`cancelled`): user-confirmed Ctrl-C / SIGINT / SIGTERM cancellation
@@ -7089,6 +7210,8 @@ fn classify_cli_error(e: &str) -> (u8, &'static str) {
         (1, "run_failed")
     } else if retry::is_network_error(e) {
         (4, "network")
+    } else if retry::is_service_error(e) {
+        (4, "unavailable")
     } else {
         (1, "error")
     }
@@ -7207,8 +7330,12 @@ fn main() -> ExitCode {
             if as_json {
                 errln!(
                     "{}",
-                    serde_json::to_string(&json!({"error": text, "error_code": kind}))
-                        .unwrap_or_default()
+                    json!({
+                        "error": text,
+                        "error_code": kind,
+                        // To wait again is always safe.
+                        "can_retry": kind == "wait_timeout" || retry::can_retry(&e),
+                    })
                 );
             } else if notice.is_some() {
                 errln!("{}", text);
@@ -7422,6 +7549,59 @@ mod result_tests {
         );
         let none = json!({"verdict": {}, "hardware": {}});
         assert!(advice_lines(&none).is_empty());
+    }
+
+    #[test]
+    fn the_advice_for_several_candidates_says_whose_problem_it_is() {
+        let report = |checks: Value| json!({ "checks": checks });
+        let cold = |of: &str| json!({"id": "cold_start", "title": format!("Round 1 of {of} took much longer."), "detail": "D.", "fix": "F."});
+        let short = json!({"id": "short_rounds", "title": "Short.", "detail": "", "fix": "G."});
+        let (rocksdb, bolt) = (
+            report(json!([cold("rocksdb"), short])),
+            report(json!([cold("bolt"), short])),
+        );
+        let clean = report(json!([]));
+        let all = [
+            ("kvlite".to_string(), &clean),
+            ("rocksdb".to_string(), &rocksdb),
+            ("bolt".to_string(), &bolt),
+        ];
+        assert_eq!(
+            super::several_advice_lines(&all),
+            [
+                "Advice (https://verdict.build/docs/checks)",
+                "  • rocksdb: Round 1 of rocksdb took much longer. D.",
+                "    bolt: Round 1 of bolt took much longer. D.",
+                "    F.",
+                "  • Short. G.",
+            ]
+        );
+        assert!(super::several_advice_lines(&all[..1]).is_empty());
+    }
+
+    #[test]
+    fn the_machine_of_an_image_is_in_its_text() {
+        let size = json!({"max_cores": 7, "memory_mib": 7168, "work_disk_mib": 16384, "work_disk_mib_per_version": 8192});
+        let machine = json!({"sizes": [size], "work_file_system": "ext4", "work_read_ahead_kib": 128, "system_read_ahead_kib": null});
+        let lines: Vec<String> = super::machine_lines(&machine)
+            .iter()
+            .map(|(title, line)| format!("{title}: {line}"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Memory: 7 GiB",
+                "Work disk: 8 GiB for each version with the baseline, at least 16 GiB",
+                "File system: ext4 on the work disk",
+                "Read-ahead: 128 KiB on the work disk",
+            ]
+        );
+        assert!(super::machine_lines(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn a_report_without_checks_has_an_empty_list() {
+        let none = json!({"verdict": {}, "hardware": {}});
         assert_eq!(bench_checks(&none), json!([]));
         assert!(advice_lines(&json!({"checks": []})).is_empty());
     }

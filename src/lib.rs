@@ -369,6 +369,9 @@ pub fn add_candidates(out: &mut Value, job: &Value, reason: impl Fn(&str) -> Str
         if view["status"] == "failed" {
             row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
         }
+        if view["candidate"]["saved_build"].is_string() {
+            row["saved_build"] = view["candidate"]["saved_build"].clone();
+        }
         if let Some(url) = report(view) {
             row["report_url"] = json!(url);
         }
@@ -426,6 +429,9 @@ pub fn several_results(
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);
             }
+            if let Some(build) = build_json(view) {
+                row["build"] = build;
+            }
             row
         });
         if let Some(fields) = row.as_object_mut() {
@@ -452,25 +458,72 @@ pub fn several_results(
     out
 }
 
+/// Why a run started with an empty cache, or why a version needed a new build.
+fn cache_reason(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "new_name" => {
+            "The machine has no record of this repository name: the name is new, or its cache was deleted."
+        }
+        "not_saved" => {
+            "No earlier run with this repository name saved its cache. A run saves it at its end, but not when it stops during the build."
+        }
+        "not_available" => "The saved files could not be used.",
+        "damaged" => "The saved cache was not complete, so Verdict did not use it.",
+        "no_space" => "There was no space to keep it.",
+        "no_saved_build" => "The cache has no finished build yet.",
+        "files_changed" => "The cache has no finished build of the same files.",
+        "build_command_changed" => "The build command or a value of `--env` changed.",
+        "tools_changed" => "An update of the machine changed the installed tools.",
+        "position_changed" => {
+            "The commands use Docker, so a finished build works only at the same position in the run."
+        }
+        "expired" => "The finished build of the same files is more than 2 hours old.",
+        "build_failed" => "The last build of the same files failed.",
+        _ => return None,
+    })
+}
+
+/// The `cache_note` of a run: why it built, and how to read the build times.
+fn cache_note(view: &Value, hit: bool) -> String {
+    let reason = |word: &Value| word.as_str().and_then(cache_reason);
+    let mut note = Vec::new();
+    if let Some(why) = reason(&view["build_cache_miss"]) {
+        note.push(format!("The run started with an empty cache. {why}"));
+    } else if !hit {
+        note.push("The run started with an empty cache.".into());
+    } else {
+        let candidate = &view["candidate"];
+        for (side, word) in [
+            ("baseline", &view["base_saved_build"]),
+            ("candidate", &candidate["saved_build"]),
+        ] {
+            if let Some(why) = reason(word) {
+                note.push(format!("The {side} needed a new build. {why}"));
+            }
+        }
+    }
+    note.push("Do not compare `baseline_ms` with `candidate_ms`: a version with a saved build has 0, and a build can use files that an earlier build cached.".into());
+    note.join(" ")
+}
+
 /// The `build` object of a run in JSON output: the time of each side and the cache state.
 /// `None` when the run has no build data. Only a view of a candidate has `candidate_ms`.
+/// `cache_miss` says why the cache was empty. `baseline_saved_build` and `candidate_saved_build` are
+/// `used`, or the reason of a new build.
 pub fn build_json(view: &Value) -> Option<Value> {
     let hit = view["build_cache_hit"].as_bool();
     let candidate = &view["candidate"];
     if !view["build_base_ms"].is_number() && !candidate["build_ms"].is_number() && hit.is_none() {
         return None;
     }
-    let mut build = json!({"baseline_ms": view["build_base_ms"], "cache_hit": hit});
+    let mut build = json!({"baseline_ms": view["build_base_ms"], "cache_hit": hit, "cache_miss": view["build_cache_miss"], "baseline_saved_build": view["base_saved_build"]});
     if candidate.is_null() {
         return Some(build);
     }
     build["candidate_ms"] = candidate["build_ms"].clone();
+    build["candidate_saved_build"] = candidate["saved_build"].clone();
     if let Some(hit) = hit {
-        build["cache_note"] = json!(if hit {
-            "The run started with a saved cache of this repository. `baseline_ms` is 0 when the baseline build came from that cache."
-        } else {
-            "The run started without a saved cache. Do not compare `baseline_ms` with `candidate_ms`: the candidate can use files that the baseline build cached."
-        });
+        build["cache_note"] = json!(cache_note(view, hit));
     }
     Some(build)
 }
@@ -1222,22 +1275,24 @@ BenchA 11 ns/op
     #[test]
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
-        let cold =
-            build_json(&json!({"build_base_ms": 42000, "build_cache_hit": false, "candidate": {}}))
-                .unwrap();
-        assert!(
-            cold["cache_note"]
-                .as_str()
-                .unwrap()
-                .contains("without a saved cache")
-        );
-        let warm = build_json(&json!({"build_cache_hit": true, "candidate": {}})).unwrap();
-        assert!(
-            warm["cache_note"]
-                .as_str()
-                .unwrap()
-                .contains("with a saved cache")
-        );
+        let cold = build_json(&json!({
+            "build_base_ms": 42000, "build_cache_hit": false, "build_cache_miss": "new_name",
+            "base_saved_build": "new_name", "candidate": {"saved_build": "new_name"},
+        }))
+        .unwrap();
+        assert_eq!(cold["cache_miss"], "new_name");
+        let note = cold["cache_note"].as_str().unwrap();
+        assert!(note.starts_with("The run started with an empty cache. The machine has no record"));
+        assert!(!note.contains("needed a new build"));
+        let warm = build_json(&json!({
+            "build_cache_hit": true, "base_saved_build": "used", "candidate": {"saved_build": "expired"},
+        }))
+        .unwrap();
+        assert_eq!(warm["baseline_saved_build"], "used");
+        assert_eq!(warm["candidate_saved_build"], "expired");
+        let note = warm["cache_note"].as_str().unwrap();
+        assert!(note.starts_with("The candidate needed a new build. The finished build"));
+        assert!(!note.contains("The baseline needed"));
         assert!(
             build_json(&json!({"build_base_ms": 5}))
                 .unwrap()
