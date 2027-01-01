@@ -373,6 +373,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
         ("GET", "/v1/jobs/run_many" | "/v1/jobs/run_many_2") => {
             let candidate = |id: &str, label: &str, ok: bool| {
                 json!({"id": id, "ref": label, "label": label, "commit_sha": "c1", "dirty": label != "small", "build_ms": 5.0,
+                    "saved_build": if ok { "used" } else { "files_changed" },
                     "status": if ok { "succeeded" } else { "failed" },
                     "status_reason": if ok { "" } else { "round 3/10 (candidate 3) failed (exit 2)" },
                     "has_report": ok})
@@ -380,7 +381,7 @@ fn handle_conn(mut stream: std::net::TcpStream, uploaded_bytes: Arc<AtomicUsize>
             (
                 200,
                 json!({"id": "run_many", "repo": "kv", "status": "succeeded", "status_reason": "", "charged_microusd": 1_250_000,
-                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": false,
+                "has_report": false, "created_at": 0, "base_label": "main", "base_dirty": true, "build_base_ms": 5.0, "build_cache_hit": true, "base_saved_build": "expired",
                 "bench_cmd": "./kv.test", "cores": 1, "rounds": 10, "candidates": [
                     candidate("run_many", "small", true),
                     candidate("run_many_2", "big", true),
@@ -1572,6 +1573,11 @@ fn a_run_with_several_candidates_shows_all_of_them() {
         .collect();
     assert_eq!(refs, ["small", "big", "broken"]);
     assert_eq!(all["results"][2]["status"], "failed");
+    for (i, word) in ["used", "used", "files_changed"].iter().enumerate() {
+        let build = &all["results"][i]["build"];
+        assert_eq!(build["candidate_saved_build"], *word, "{build}");
+        assert_eq!(build["baseline_saved_build"], "expired", "{build}");
+    }
     assert_eq!(all["status"], "partial");
 
     // The ID of one candidate gives only its result.
@@ -1587,6 +1593,8 @@ fn a_run_with_several_candidates_shows_all_of_them() {
     assert_eq!(wait.status.code(), Some(1), "one candidate failed");
     assert_eq!(json_of(&wait)["results"], all["results"]);
     let status = json_of(&run(&["status", "run_many", "--json"]));
+    assert_eq!(status["build"]["baseline_saved_build"], "expired");
+    assert_eq!(status["candidates"][2]["saved_build"], "files_changed");
     assert_eq!(status["candidates"][1]["ref"], "big");
     assert_eq!(status["status"], "partial");
     let text = stdout_of(&run(&["status", "run_many"]));

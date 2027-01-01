@@ -429,6 +429,9 @@ pub fn several_results(
                 row["status_reason"] = json!(reason(view["status_reason"].as_str().unwrap_or("")));
                 row["stopped_early"] = json!(true);
             }
+            if let Some(build) = build_json(view) {
+                row["build"] = build;
+            }
             row
         });
         if let Some(fields) = row.as_object_mut() {
@@ -459,9 +462,8 @@ pub fn several_results(
 fn cache_reason(word: &str) -> Option<&'static str> {
     Some(match word {
         "new_name" => {
-            "The machine has no record of this repository name. A new name starts with an empty cache."
+            "The machine has no record of this repository name: the name is new, or its cache was deleted."
         }
-        "deleted" => "You deleted the cache of this repository, and no later run saved a new one.",
         "not_saved" => {
             "No earlier run with this repository name saved its cache. A run saves it at its end, but not when it stops during the build."
         }
@@ -1274,13 +1276,13 @@ BenchA 11 ns/op
     fn build_json_explains_the_cache_state() {
         assert!(build_json(&json!({"build_cache_hit": null})).is_none());
         let cold = build_json(&json!({
-            "build_base_ms": 42000, "build_cache_hit": false, "build_cache_miss": "deleted",
-            "base_saved_build": "deleted", "candidate": {"saved_build": "deleted"},
+            "build_base_ms": 42000, "build_cache_hit": false, "build_cache_miss": "new_name",
+            "base_saved_build": "new_name", "candidate": {"saved_build": "new_name"},
         }))
         .unwrap();
-        assert_eq!(cold["cache_miss"], "deleted");
+        assert_eq!(cold["cache_miss"], "new_name");
         let note = cold["cache_note"].as_str().unwrap();
-        assert!(note.starts_with("The run started with an empty cache. You deleted"));
+        assert!(note.starts_with("The run started with an empty cache. The machine has no record"));
         assert!(!note.contains("needed a new build"));
         let warm = build_json(&json!({
             "build_cache_hit": true, "base_saved_build": "used", "candidate": {"saved_build": "expired"},
