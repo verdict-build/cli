@@ -4,6 +4,10 @@ One line for each version, newest first. The line says what a user or an agent c
 not possible before. The CLI shows it one time after an update, and the release has the same text.
 The build fails when the version in `Cargo.toml` has no line here.
 
+## 0.22.0
+
+A profile with marked parts shows the processor counters of each case: instructions, cycles, branch misses and cache misses. They say why one case got slower.
+
 ## 0.21.0
 
 Runs that need the same builds no longer build them again. One run builds, and the others wait without cost and show `Waits for the build of run_x`. Two versions with the same files in one run, such as a control, need only one build.
