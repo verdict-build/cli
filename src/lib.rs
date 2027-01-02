@@ -709,7 +709,7 @@ pub fn fmt_profile_change(base_ms: f64, head_ms: f64, delta_pct: f64) -> String 
 }
 
 /// The names of the hardware counts that a run can have for each round of each side.
-const ROUND_COUNTS: [&str; 7] = [
+const ROUND_COUNTS: [&str; 9] = [
     "instructions",
     "cycles",
     "branch_misses",
@@ -717,11 +717,13 @@ const ROUND_COUNTS: [&str; 7] = [
     "disk_reads",
     "disk_read_bytes",
     "disk_read_ms",
+    "syncs",
+    "synced_bytes",
 ];
 
 /// Adds the hardware counts of each round to the two sides of a result, if the run has them:
-/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark, and its
-/// reads of the disk. `disk_read_mean_us` is the mean time of one disk read in all rounds of the side, so that
+/// the instructions, the CPU cycles, the branch misses and the cache misses of the benchmark, its
+/// reads of the disk, and its syncs with their data. `disk_read_mean_us` is the mean time of one disk read in all rounds of the side, so that
 /// two runs can be compared.
 pub fn add_round_counts(out: &mut serde_json::Value, verdict: &serde_json::Value) {
     for (side, prefix) in [("baseline", "base"), ("candidate", "head")] {
@@ -1421,12 +1423,16 @@ mod round_count_tests {
         let verdict = json!({
             "base_disk_reads": [2000, 2000], "base_disk_read_ms": [300, 500],
             "head_disk_reads": [0, 0], "head_disk_read_ms": [0, 0],
+            "base_syncs": [5, 5], "base_synced_bytes": [20480, 20480],
         });
         let mut out = json!({"baseline": {}, "candidate": {}});
         add_round_counts(&mut out, &verdict);
         assert_eq!(out["baseline"]["disk_read_mean_us"], 200.0);
         assert_eq!(out["baseline"]["disk_reads"], json!([2000, 2000]));
         assert!(out["candidate"].get("disk_read_mean_us").is_none());
+        assert_eq!(out["baseline"]["syncs"], json!([5, 5]));
+        assert_eq!(out["baseline"]["synced_bytes"], json!([20480, 20480]));
+        assert!(out["candidate"].get("syncs").is_none());
     }
 
     #[test]
